@@ -1,3 +1,5 @@
+import asyncio
+import contextlib
 import logging
 from contextlib import asynccontextmanager
 
@@ -7,21 +9,37 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.v1 import api_router
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal, engine
+from app.services.email_ingestor import sync_owner_mailbox
 from app.services.seed_service import bootstrap_owner_and_defaults
 
 logger = logging.getLogger(__name__)
 
 
+async def _imap_poll_loop() -> None:
+    while True:
+        await asyncio.sleep(max(30, settings.IMAP_POLL_INTERVAL_SECONDS))
+        await sync_owner_mailbox(AsyncSessionLocal)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    poll_task: asyncio.Task[None] | None = None
     if settings.APP_ENV != "test":
         try:
             async with AsyncSessionLocal() as session:
                 await bootstrap_owner_and_defaults(session)
         except Exception as exc:
             logger.warning("Startup seed skipped due to database error: %s", exc)
-    yield
-    await engine.dispose()
+        if settings.IMAP_ENABLED:
+            poll_task = asyncio.create_task(_imap_poll_loop())
+    try:
+        yield
+    finally:
+        if poll_task is not None:
+            poll_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await poll_task
+        await engine.dispose()
 
 
 def create_app() -> FastAPI:

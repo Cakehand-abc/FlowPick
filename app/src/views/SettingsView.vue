@@ -83,6 +83,7 @@ async function handleLogout(): Promise<void> {
     </van-cell-group>
 
     <van-cell-group inset title="账务管理与数据" style="margin-top: 14px">
+      <van-cell title="自动记账与待确认账单" is-link to="/pending" />
       <van-cell title="账户管理（含银行卡尾号）" is-link to="/manage/accounts" />
       <van-cell title="分类管理" is-link to="/manage/categories" />
       <van-cell title="预算管理" is-link to="/manage/budgets" />

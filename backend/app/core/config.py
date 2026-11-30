@@ -30,6 +30,20 @@ class Settings(BaseSettings):
 
     CORS_ORIGINS: str = "*"
 
+    # Phase 4A: Optional IMAP bank email auto-ingestion
+    IMAP_ENABLED: bool = False
+    IMAP_HOST: str = ""
+    IMAP_PORT: int = 993
+    IMAP_USERNAME: str = ""
+    IMAP_PASSWORD: str = ""
+    IMAP_SENDER_ALLOWLIST: str = ""
+    IMAP_POLL_INTERVAL_SECONDS: int = 120
+
+    # Optional OpenAI-compatible LLM fallback for email parsing
+    LLM_API_BASE_URL: str = ""
+    LLM_API_KEY: str = ""
+    LLM_MODEL: str = ""
+
     @property
     def cors_origin_list(self) -> list[str]:
         if self.CORS_ORIGINS.strip() == "*":

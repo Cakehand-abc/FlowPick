@@ -5,6 +5,7 @@ import { showConfirmDialog, showToast } from 'vant'
 
 import { fetchBudgetsApi, type BudgetProgressOut } from '@/api/analytics'
 import type { TransactionItem, TransactionType } from '@/api/bookkeeping'
+import { fetchPendingListApi } from '@/api/pending'
 import { useAuthStore } from '@/stores/auth'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
 import { resolveAccountIcon, resolveCategoryIcon } from '@/utils/icons'
@@ -14,6 +15,7 @@ const router = useRouter()
 const authStore = useAuthStore()
 const store = useBookkeepingStore()
 const totalBudget = ref<BudgetProgressOut | null>(null)
+const pendingCount = ref<number>(0)
 
 function budgetColor(status: BudgetProgressOut['status']): string {
   if (status === 'exceeded') {
@@ -27,8 +29,12 @@ function budgetColor(status: BudgetProgressOut['status']): string {
 
 async function loadBudgetBar(): Promise<void> {
   try {
-    const res = await fetchBudgetsApi(store.yearMonth)
-    totalBudget.value = res.total_budget
+    const [bRes, pRes] = await Promise.all([
+      fetchBudgetsApi(store.yearMonth),
+      fetchPendingListApi('pending'),
+    ])
+    totalBudget.value = bRes.total_budget
+    pendingCount.value = pRes.pending_count
   } catch {
     totalBudget.value = null
   }
@@ -231,6 +237,15 @@ onMounted(async () => {
       <div v-else class="budget-mini-empty">本月尚未设置预算，点击快速设置 ›</div>
     </div>
 
+    <div
+      v-if="pendingCount > 0"
+      class="pending-banner"
+      @click="router.push('/pending')"
+    >
+      <span>有 {{ pendingCount }} 笔自动捕获账单待确认</span>
+      <span>去处理 ›</span>
+    </div>
+
     <div class="filter-bar">
       <van-search
         v-model="store.filterKeyword"
@@ -414,6 +429,21 @@ onMounted(async () => {
   font-size: 12px;
   color: #86909c;
   text-align: center;
+}
+
+.pending-banner {
+  margin-top: 10px;
+  background: #fff7e6;
+  color: #d46b08;
+  border: 1px solid #ffd591;
+  border-radius: 12px;
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  cursor: pointer;
 }
 
 .filter-bar {

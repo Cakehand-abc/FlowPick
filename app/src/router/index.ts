@@ -8,6 +8,7 @@ import BudgetsManageView from '@/views/BudgetsManageView.vue'
 import CategoriesManageView from '@/views/CategoriesManageView.vue'
 import HomeView from '@/views/HomeView.vue'
 import LoginView from '@/views/LoginView.vue'
+import PendingInboxView from '@/views/PendingInboxView.vue'
 import RecordView from '@/views/RecordView.vue'
 import SettingsView from '@/views/SettingsView.vue'
 import StatsView from '@/views/StatsView.vue'
@@ -37,6 +38,12 @@ export const router = createRouter({
       path: '/manage/budgets',
       name: 'manage-budgets',
       component: BudgetsManageView,
+      meta: { hideTabbar: true },
+    },
+    {
+      path: '/pending',
+      name: 'pending-inbox',
+      component: PendingInboxView,
       meta: { hideTabbar: true },
     },
   ],

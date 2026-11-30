@@ -1,0 +1,192 @@
+import json
+import logging
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta, timezone
+
+import httpx
+
+from app.core.config import settings
+
+logger = logging.getLogger(__name__)
+SHANGHAI_TZ = timezone(timedelta(hours=8), name="Asia/Shanghai")
+MAX_AMOUNT_CENTS = 9_999_999_999
+
+_AMOUNT_RE = re.compile(
+    r"(?:人民币|RMB|CNY|¥|￥)\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)"
+    r"|([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)\s*元",
+    re.IGNORECASE,
+)
+_CARD_LAST4_RE = re.compile(r"(?:尾号(?:为)?|\*{2,}|卡号[^\d]{0,6})(\d{4})")
+_DATETIME_RE = re.compile(
+    r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})[日\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?"
+)
+_MERCHANT_RE = re.compile(
+    r"(?:商户|交易地点|对方户名|消费商户|摘要)[：:\s]+([^\s，,。；;\n]{2,40})"
+)
+
+_INCOME_KEYWORDS = ("存入", "入账", "收入", "转入", "退款", "返现", "工资", "奖金", "代发")
+_EXPENSE_KEYWORDS = ("消费", "支出", "扣款", "付款", "支付", "转出", "取现", "快捷支付")
+
+_CATEGORY_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (
+        ("美团", "饿了么", "瑞幸", "星巴克", "肯德基", "麦当劳", "餐饮", "饭店", "面馆", "奶茶"),
+        "餐饮",
+    ),
+    (("滴滴", "高德", "地铁", "公交", "12306", "铁路", "中石化", "加油", "打车", "出行"), "交通"),
+    (("京东", "淘宝", "天猫", "拼多多", "山姆", "盒马", "超市", "百货", "商城"), "购物"),
+    (("电费", "水费", "燃气", "物业", "房租", "宽带"), "住房"),
+    (("移动", "联通", "电信", "话费", "流量"), "通讯"),
+    (("医院", "药房", "药店", "诊所", "体检"), "医疗"),
+    (("电影", "网易云", "腾讯视频", "爱奇艺", "游戏", "ktv"), "娱乐"),
+)
+
+
+@dataclass
+class ParsedCandidate:
+    type: str
+    amount_cents: int
+    occurred_at: datetime
+    card_last4: str | None
+    merchant: str
+    suggested_category_name: str
+
+
+def _parse_amount_to_cents(raw: str) -> int | None:
+    cleaned = raw.replace(",", "").strip()
+    if not re.match(r"^\d+(\.\d{1,2})?$", cleaned):
+        return None
+    parts = cleaned.split(".")
+    yuan = int(parts[0])
+    fen = int(parts[1].ljust(2, "0")) if len(parts) > 1 else 0
+    cents = yuan * 100 + fen
+    if cents <= 0 or cents > MAX_AMOUNT_CENTS:
+        return None
+    return cents
+
+
+def suggest_category_name(tx_type: str, text: str) -> str:
+    if tx_type == "income":
+        if "工资" in text or "代发" in text:
+            return "工资"
+        if "奖金" in text:
+            return "奖金"
+        return "其他收入"
+    for keywords, cat_name in _CATEGORY_KEYWORDS:
+        if any(kw.lower() in text.lower() for kw in keywords):
+            return cat_name
+    return "其他支出"
+
+
+def parse_by_regex(
+    raw_subject: str,
+    raw_text: str,
+    fallback_occurred_at: datetime | None = None,
+) -> ParsedCandidate | None:
+    combined = f"{raw_subject}\n{raw_text}"
+    amt_match = _AMOUNT_RE.search(combined)
+    if not amt_match:
+        return None
+    raw_amt = amt_match.group(1) or amt_match.group(2)
+    amount_cents = _parse_amount_to_cents(raw_amt)
+    if amount_cents is None:
+        return None
+
+    tx_type = "expense"
+    if any(k in combined for k in _INCOME_KEYWORDS) and not any(
+        k in combined for k in _EXPENSE_KEYWORDS
+    ):
+        tx_type = "income"
+
+    card_match = _CARD_LAST4_RE.search(combined)
+    card_last4 = card_match.group(1) if card_match else None
+
+    occurred_at = fallback_occurred_at or datetime.now(UTC)
+    dt_match = _DATETIME_RE.search(combined)
+    if dt_match:
+        try:
+            y, m, d, hh, mm = (int(dt_match.group(i)) for i in range(1, 6))
+            ss = int(dt_match.group(6) or 0)
+            occurred_at = datetime(y, m, d, hh, mm, ss, tzinfo=SHANGHAI_TZ).astimezone(UTC)
+        except ValueError:
+            pass
+
+    merchant = ""
+    m_match = _MERCHANT_RE.search(combined)
+    if m_match:
+        merchant = m_match.group(1).strip()[:128]
+    elif raw_subject.strip():
+        merchant = raw_subject.strip()[:64]
+
+    return ParsedCandidate(
+        type=tx_type,
+        amount_cents=amount_cents,
+        occurred_at=occurred_at,
+        card_last4=card_last4,
+        merchant=merchant,
+        suggested_category_name=suggest_category_name(tx_type, combined),
+    )
+
+
+async def parse_by_llm_fallback(
+    raw_subject: str,
+    raw_text: str,
+    fallback_occurred_at: datetime | None = None,
+) -> ParsedCandidate | None:
+    if not (settings.LLM_API_KEY and settings.LLM_API_BASE_URL and settings.LLM_MODEL):
+        return None
+
+    prompt = (
+        "Extract bank transaction JSON with keys: "
+        '{"type":"expense|income","amount_cents":int,"card_last4":str|null,"merchant":str}. '
+        f"Subject: {raw_subject[:200]}\nBody: {raw_text[:800]}"
+    )
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                f"{settings.LLM_API_BASE_URL.rstrip('/')}/chat/completions",
+                headers={"Authorization": f"Bearer {settings.LLM_API_KEY}"},
+                json={
+                    "model": settings.LLM_MODEL,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "response_format": {"type": "json_object"},
+                    "temperature": 0,
+                },
+            )
+            resp.raise_for_status()
+            content = resp.json()["choices"][0]["message"]["content"]
+            data = json.loads(content)
+            tx_type = data.get("type")
+            amount_cents = int(data.get("amount_cents", 0))
+            if (
+                tx_type not in {"expense", "income"}
+                or amount_cents <= 0
+                or amount_cents > MAX_AMOUNT_CENTS
+            ):
+                return None
+            card_last4 = data.get("card_last4")
+            if card_last4 is not None and not re.match(r"^\d{4}$", str(card_last4)):
+                card_last4 = None
+            merchant = str(data.get("merchant") or "")[:128]
+            return ParsedCandidate(
+                type=tx_type,
+                amount_cents=amount_cents,
+                occurred_at=fallback_occurred_at or datetime.now(UTC),
+                card_last4=card_last4,
+                merchant=merchant,
+                suggested_category_name=suggest_category_name(tx_type, f"{raw_subject} {merchant}"),
+            )
+    except Exception as exc:
+        logger.warning("LLM email parse fallback failed: %s", exc)
+        return None
+
+
+async def parse_candidate(
+    raw_subject: str,
+    raw_text: str,
+    fallback_occurred_at: datetime | None = None,
+) -> ParsedCandidate | None:
+    parsed = parse_by_regex(raw_subject, raw_text, fallback_occurred_at)
+    if parsed is not None:
+        return parsed
+    return await parse_by_llm_fallback(raw_subject, raw_text, fallback_occurred_at)
