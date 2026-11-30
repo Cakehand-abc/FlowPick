@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,7 +10,6 @@ from app.schemas.pending import (
     PendingConfirmRequest,
     PendingIngestRequest,
     PendingListResponse,
-    PendingStatus,
     PendingTransactionOut,
 )
 from app.schemas.transaction import TransactionOut
@@ -23,7 +22,10 @@ router = APIRouter()
 async def list_pending(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
-    status_filter: Annotated[PendingStatus | str, Query(alias="status")] = "pending",
+    status_filter: Annotated[
+        Literal["pending", "confirmed", "ignored", "merged", "all"],
+        Query(alias="status"),
+    ] = "pending",
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> PendingListResponse:
     return await pending_service.list_pending(

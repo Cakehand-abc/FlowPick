@@ -3,7 +3,9 @@ import uuid
 from datetime import timedelta
 
 from fastapi import HTTPException, status
+from pydantic import ValidationError
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.account import Account
@@ -232,7 +234,24 @@ async def ingest_candidate(
         raw_excerpt=payload.raw_text[:500],
     )
     db.add(pending)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        if payload.external_id:
+            raced = await db.scalar(
+                select(PendingTransaction).where(
+                    PendingTransaction.user_id == user_id,
+                    PendingTransaction.source == payload.source,
+                    PendingTransaction.external_id == payload.external_id,
+                )
+            )
+            if raced is not None:
+                return await _to_pending_out(db, raced), "skipped"
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid pending transaction data",
+        ) from exc
     await db.refresh(pending)
     return await _to_pending_out(db, pending), "created"
 
@@ -256,15 +275,52 @@ async def list_pending(
         or 0
     )
 
-    stmt = select(PendingTransaction).where(PendingTransaction.user_id == user_id)
+    stmt = (
+        select(
+            PendingTransaction,
+            Account.name.label("matched_account_name"),
+            Category.name.label("suggested_category_name"),
+            Category.icon.label("suggested_category_icon"),
+        )
+        .outerjoin(Account, PendingTransaction.matched_account_id == Account.id)
+        .outerjoin(Category, PendingTransaction.suggested_category_id == Category.id)
+        .where(PendingTransaction.user_id == user_id)
+    )
     if status_filter != "all":
         stmt = stmt.where(PendingTransaction.status == status_filter)
     stmt = stmt.order_by(PendingTransaction.occurred_at.desc(), PendingTransaction.id.desc()).limit(
         limit
     )
 
-    rows = (await db.scalars(stmt)).all()
-    items = [await _to_pending_out(db, row) for row in rows]
+    rows = (await db.execute(stmt)).all()
+    items = [
+        PendingTransactionOut(
+            id=p.id,
+            user_id=p.user_id,
+            ledger_id=p.ledger_id,
+            source=p.source,
+            external_id=p.external_id,
+            fingerprint=p.fingerprint,
+            status=p.status,
+            type=p.type,
+            amount_cents=p.amount_cents,
+            occurred_at=p.occurred_at,
+            card_last4=p.card_last4,
+            matched_account_id=p.matched_account_id,
+            matched_account_name=acc_name,
+            suggested_category_id=p.suggested_category_id,
+            suggested_category_name=cat_name,
+            suggested_category_icon=cat_icon,
+            merchant=p.merchant,
+            raw_subject=p.raw_subject,
+            raw_excerpt=p.raw_excerpt,
+            confirmed_tx_id=p.confirmed_tx_id,
+            merged_into_id=p.merged_into_id,
+            created_at=p.created_at,
+            updated_at=p.updated_at,
+        )
+        for p, acc_name, cat_name, cat_icon in rows
+    ]
     return PendingListResponse(pending_count=int(pending_count), items=items)
 
 
@@ -296,19 +352,27 @@ async def confirm_pending(
         if payload.category_id is not None
         else pending.suggested_category_id
     )
-    tx_payload = TransactionCreate(
-        client_tx_id=uuid.uuid5(uuid.NAMESPACE_URL, f"flowpick:pending:{pending.id}"),
-        ledger_id=pending.ledger_id,
-        type=tx_type,
-        amount_cents=payload.amount_cents or pending.amount_cents,
-        account_id=payload.account_id,
-        target_account_id=payload.target_account_id,
-        category_id=None if tx_type == "transfer" else category_id,
-        occurred_at=payload.occurred_at or pending.occurred_at,
-        note=(payload.note if payload.note is not None else pending.merchant).strip(),
-    )
+    try:
+        tx_payload = TransactionCreate(
+            client_tx_id=uuid.uuid5(uuid.NAMESPACE_URL, f"flowpick:pending:{pending.id}"),
+            ledger_id=pending.ledger_id,
+            type=tx_type,
+            amount_cents=payload.amount_cents or pending.amount_cents,
+            account_id=payload.account_id,
+            target_account_id=payload.target_account_id,
+            category_id=None if tx_type == "transfer" else category_id,
+            occurred_at=payload.occurred_at or pending.occurred_at,
+            note=(payload.note if payload.note is not None else pending.merchant).strip(),
+        )
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=[{"msg": err.get("msg", "Invalid transaction data")} for err in exc.errors()],
+        ) from exc
 
-    tx_out, _ = await transaction_service.create_transaction(db, user_id, tx_payload)
+    tx_out, _ = await transaction_service.create_transaction(
+        db, user_id, tx_payload, auto_commit=False
+    )
     pending.status = "confirmed"
     pending.confirmed_tx_id = tx_out.id
     await db.commit()

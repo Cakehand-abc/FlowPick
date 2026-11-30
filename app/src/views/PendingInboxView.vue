@@ -30,6 +30,13 @@ const mockBody = ref('您尾号8848的信用卡于2026-11-30 12:30:00消费人�
 const selectedAccounts = ref<Record<number, number>>({})
 const selectedCategories = ref<Record<number, number | null>>({})
 const editedNotes = ref<Record<number, string>>({})
+const processingIds = ref<Record<number, boolean>>({})
+
+function formatLocalTime(iso: string): string {
+  const d = new Date(iso)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
 
 async function loadData(): Promise<void> {
   try {
@@ -45,7 +52,11 @@ async function loadData(): Promise<void> {
           item.matched_account_id ?? store.accounts[0]?.id ?? 0
       }
       if (selectedCategories.value[item.id] === undefined) {
-        selectedCategories.value[item.id] = item.suggested_category_id
+        const fallbackCat =
+          item.type === 'income'
+            ? store.incomeCategories[0]?.id ?? null
+            : store.expenseCategories[0]?.id ?? null
+        selectedCategories.value[item.id] = item.suggested_category_id ?? fallbackCat
       }
       if (editedNotes.value[item.id] === undefined) {
         editedNotes.value[item.id] = item.merchant
@@ -85,11 +96,15 @@ async function handleMockIngest(): Promise<void> {
 }
 
 async function handleConfirm(item: PendingTransactionItem): Promise<void> {
+  if (processingIds.value[item.id]) {
+    return
+  }
   const accountId = selectedAccounts.value[item.id]
   if (!accountId) {
     showToast('请先选择入账账户')
     return
   }
+  processingIds.value[item.id] = true
   try {
     await confirmPendingApi(item.id, {
       account_id: accountId,
@@ -100,16 +115,24 @@ async function handleConfirm(item: PendingTransactionItem): Promise<void> {
     await Promise.all([loadData(), store.loadAll()])
   } catch {
     showToast('确认入账失败')
+  } finally {
+    processingIds.value[item.id] = false
   }
 }
 
 async function handleIgnore(item: PendingTransactionItem): Promise<void> {
+  if (processingIds.value[item.id]) {
+    return
+  }
+  processingIds.value[item.id] = true
   try {
     await ignorePendingApi(item.id)
     showToast('已忽略')
     await loadData()
   } catch {
     showToast('操作失败')
+  } finally {
+    processingIds.value[item.id] = false
   }
 }
 
@@ -161,7 +184,16 @@ onMounted(async () => {
       </div>
 
       <div class="card-title">{{ item.merchant || item.raw_subject || '未知商户' }}</div>
+      <div class="card-time">{{ formatLocalTime(item.occurred_at) }}</div>
       <div class="card-sub">{{ item.raw_excerpt }}</div>
+
+      <input
+        v-model="editedNotes[item.id]"
+        type="text"
+        maxlength="255"
+        placeholder="备注（可选）"
+        class="note-input"
+      />
 
       <div class="card-controls">
         <select v-model="selectedAccounts[item.id]" class="mini-select">
@@ -181,10 +213,24 @@ onMounted(async () => {
       </div>
 
       <div class="card-actions">
-        <van-button size="small" plain type="default" round @click="handleIgnore(item)">
+        <van-button
+          size="small"
+          plain
+          type="default"
+          round
+          :disabled="processingIds[item.id]"
+          @click="handleIgnore(item)"
+        >
           忽略
         </van-button>
-        <van-button size="small" type="primary" round @click="handleConfirm(item)">
+        <van-button
+          size="small"
+          type="primary"
+          round
+          :loading="processingIds[item.id]"
+          :disabled="processingIds[item.id]"
+          @click="handleConfirm(item)"
+        >
           <van-icon
             v-if="item.suggested_category_icon"
             :name="resolveCategoryIcon(item.suggested_category_icon).icon"
@@ -261,6 +307,24 @@ onMounted(async () => {
   font-size: 15px;
   font-weight: 600;
   margin-top: 8px;
+}
+
+.card-time {
+  font-size: 11px;
+  color: #4e5969;
+  margin-top: 2px;
+}
+
+.note-input {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 8px;
+  border: 1px solid #e5e6eb;
+  border-radius: 8px;
+  padding: 6px 8px;
+  font-size: 12px;
+  background: #f7f8fa;
+  outline: none;
 }
 
 .card-sub {

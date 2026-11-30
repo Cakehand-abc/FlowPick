@@ -220,6 +220,8 @@ async def create_transaction(
     db: AsyncSession,
     user_id: int,
     payload: TransactionCreate,
+    *,
+    auto_commit: bool = True,
 ) -> tuple[TransactionOut, bool]:
     existing = await _get_existing_by_client_tx_id(db, payload.client_tx_id)
     if existing is not None:
@@ -266,9 +268,14 @@ async def create_transaction(
     )
 
     try:
-        await db.commit()
+        if auto_commit:
+            await db.commit()
+        else:
+            async with db.begin_nested():
+                await db.flush()
     except IntegrityError as exc:
-        await db.rollback()
+        if auto_commit:
+            await db.rollback()
         race_existing = await _get_existing_by_client_tx_id(db, payload.client_tx_id)
         if race_existing is not None:
             if race_existing.user_id != user_id:

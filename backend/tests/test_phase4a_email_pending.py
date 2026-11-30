@@ -191,3 +191,142 @@ async def test_mock_imap_sync_and_cross_user_isolation(
     assert uuid.UUID(
         str(uuid.uuid5(uuid.NAMESPACE_URL, f"flowpick:pending:{pending_id}"))
     )
+
+    # Non-owner cannot access /email-sync/* (403)
+    assert (
+        await async_client.get("/api/v1/email-sync/status", headers=headers2)
+    ).status_code == 403
+    assert (
+        await async_client.post("/api/v1/email-sync/trigger", headers=headers2)
+    ).status_code == 403
+
+
+def test_parser_negative_amount_refund_and_html_cleanup() -> None:
+    neg = parse_by_regex("消费提醒", "您尾号8848消费RMB-38.50元，商户：瑞幸咖啡")
+    assert neg is not None
+    assert neg.type == "expense"
+    assert neg.amount_cents == 3850
+
+    refund = parse_by_regex("退款通知", "微信快捷支付退款人民币28.00元")
+    assert refund is not None
+    assert refund.type == "income"
+    assert refund.amount_cents == 2800
+
+    cleaned = email_ingestor._clean_html("<style>body{color:red}</style>&yen;&nbsp;55.20")
+    html_parsed = parse_by_regex("银行提醒", cleaned)
+    assert html_parsed is not None
+    assert html_parsed.amount_cents == 5520
+
+
+async def test_phase4a_edge_cases_idempotency_422_and_empty_imap(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = await _auth_headers(async_client, db_session)
+    acc = (await async_client.get("/api/v1/accounts", headers=headers)).json()["items"][0]
+    exp_cat = next(
+        c
+        for c in (await async_client.get("/api/v1/categories", headers=headers)).json()
+        if c["type"] == "expense"
+    )
+
+    # 1. Duplicate external_id idempotent replay -> 200 and count unchanged
+    p1 = await async_client.post(
+        "/api/v1/pending/ingest",
+        headers=headers,
+        json={
+            "source": "email_imap",
+            "external_id": "dup-ext-1",
+            "raw_subject": "消费",
+            "raw_text": "消费人民币19.90元",
+            "occurred_at": "2026-11-10T10:00:00+08:00",
+        },
+    )
+    assert p1.status_code == 201
+    p1_dup = await async_client.post(
+        "/api/v1/pending/ingest",
+        headers=headers,
+        json={
+            "source": "email_imap",
+            "external_id": "dup-ext-1",
+            "raw_subject": "消费",
+            "raw_text": "消费人民币19.90元",
+            "occurred_at": "2026-11-10T10:00:00+08:00",
+        },
+    )
+    assert p1_dup.status_code == 200
+    assert (await async_client.get("/api/v1/pending", headers=headers)).json()["pending_count"] == 1
+
+    # 2. Dedup against existing confirmed Transaction within ±5 min
+    await async_client.post(
+        "/api/v1/transactions",
+        headers=headers,
+        json={
+            "client_tx_id": str(uuid.uuid4()),
+            "type": "expense",
+            "amount_cents": 4500,
+            "account_id": acc["id"],
+            "category_id": exp_cat["id"],
+            "occurred_at": "2026-11-12T10:00:00+08:00",
+        },
+    )
+    merged_with_tx = await async_client.post(
+        "/api/v1/pending/ingest",
+        headers=headers,
+        json={
+            "source": "email_imap",
+            "external_id": "match-tx-1",
+            "raw_subject": "消费",
+            "raw_text": "消费人民币45.00元",
+            "occurred_at": "2026-11-12T10:02:00+08:00",
+        },
+    )
+    assert merged_with_tx.status_code == 200
+    assert merged_with_tx.json()["status"] == "merged"
+    assert (await async_client.get("/api/v1/pending", headers=headers)).json()["pending_count"] == 1
+
+    # 3. Invalid ingest (no amount) -> 422; invalid status -> 422
+    assert (
+        await async_client.post(
+            "/api/v1/pending/ingest",
+            headers=headers,
+            json={"source": "manual_import", "raw_subject": "hi", "raw_text": "no amount here"},
+        )
+    ).status_code == 422
+    assert (
+        await async_client.get("/api/v1/pending", headers=headers, params={"status": "foo"})
+    ).status_code == 422
+
+    # 4. Confirm transfer missing target_account_id -> 422 (not 500)
+    assert (
+        await async_client.post(
+            f"/api/v1/pending/{p1.json()['id']}/confirm",
+            headers=headers,
+            json={"account_id": acc["id"], "type": "transfer"},
+        )
+    ).status_code == 422
+
+    # 5. IMAP batch with empty body does not abort subsequent valid email
+    monkeypatch.setattr(settings, "IMAP_ENABLED", True)
+    monkeypatch.setattr(settings, "IMAP_HOST", "imap.example.com")
+    monkeypatch.setattr(
+        email_ingestor,
+        "_fetch_imap_messages_sync",
+        lambda _uid, _uv: (
+            202,
+            1000,
+            [
+                {"external_id": "empty-1", "subject": "", "body": "", "occurred_at": None},
+                {
+                    "external_id": "valid-2",
+                    "subject": "消费提醒",
+                    "body": "消费人民币12.00元",
+                    "occurred_at": None,
+                },
+            ],
+        ),
+    )
+    trig = await async_client.post("/api/v1/email-sync/trigger", headers=headers)
+    assert trig.status_code == 200
+    assert trig.json() == {"fetched": 2, "created": 1, "merged": 0, "skipped": 1}

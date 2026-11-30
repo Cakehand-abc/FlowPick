@@ -1,5 +1,6 @@
 import asyncio
 import email
+import html as html_lib
 import imaplib
 import logging
 import re
@@ -8,6 +9,7 @@ from email.header import decode_header
 from email.utils import parsedate_to_datetime
 
 from fastapi import HTTPException, status
+from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,6 +37,17 @@ def _decode_mime_header(raw: str | None) -> str:
     return "".join(decoded).strip()
 
 
+def _clean_html(raw_html: str) -> str:
+    no_blocks = re.sub(
+        r"<(script|style)[^>]*>.*?</\1>",
+        " ",
+        raw_html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    no_tags = re.sub(r"<[^>]+>", " ", no_blocks)
+    return html_lib.unescape(no_tags)
+
+
 def _extract_body_text(msg: email.message.Message) -> str:
     if msg.is_multipart():
         for part in msg.walk():
@@ -47,8 +60,10 @@ def _extract_body_text(msg: email.message.Message) -> str:
             if part.get_content_type() == "text/html":
                 payload = part.get_payload(decode=True)
                 if payload:
-                    html = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
-                    return re.sub(r"<[^>]+>", " ", html)
+                    raw_html = payload.decode(
+                        part.get_content_charset() or "utf-8", errors="replace"
+                    )
+                    return _clean_html(raw_html)
         return ""
 
     payload = msg.get_payload(decode=True)
@@ -56,7 +71,7 @@ def _extract_body_text(msg: email.message.Message) -> str:
         return ""
     text = payload.decode(msg.get_content_charset() or "utf-8", errors="replace")
     if msg.get_content_type() == "text/html":
-        return re.sub(r"<[^>]+>", " ", text)
+        return _clean_html(text)
     return text
 
 
@@ -69,7 +84,7 @@ def _fetch_imap_messages_sync(
         for item in settings.IMAP_SENDER_ALLOWLIST.split(",")
         if item.strip()
     ]
-    client = imaplib.IMAP4_SSL(settings.IMAP_HOST, settings.IMAP_PORT)
+    client = imaplib.IMAP4_SSL(settings.IMAP_HOST, settings.IMAP_PORT, timeout=15)
     try:
         client.login(settings.IMAP_USERNAME, settings.IMAP_PASSWORD)
         typ, _ = client.select("INBOX", readonly=True)
@@ -88,6 +103,8 @@ def _fetch_imap_messages_sync(
             return effective_last_uid, current_uv, []
 
         uids = [int(u) for u in msg_ids[0].split() if int(u) > effective_last_uid]
+        if effective_last_uid == 0 and len(uids) > 50:
+            uids = uids[-50:]
         results: list[dict] = []
         max_uid = effective_last_uid
         for uid in uids[:50]:
@@ -181,6 +198,10 @@ async def sync_user_mailbox(db: AsyncSession, user_id: int) -> EmailSyncTriggerO
         merged = 0
         skipped = 0
         for item in messages:
+            raw_text = (item["body"] or item["subject"] or "").strip()
+            if not raw_text:
+                skipped += 1
+                continue
             try:
                 _, action = await ingest_candidate(
                     db,
@@ -189,7 +210,7 @@ async def sync_user_mailbox(db: AsyncSession, user_id: int) -> EmailSyncTriggerO
                         source="email_imap",
                         external_id=item["external_id"],
                         raw_subject=item["subject"],
-                        raw_text=item["body"],
+                        raw_text=raw_text,
                         occurred_at=item["occurred_at"],
                     ),
                 )
@@ -199,7 +220,7 @@ async def sync_user_mailbox(db: AsyncSession, user_id: int) -> EmailSyncTriggerO
                     merged += 1
                 else:
                     skipped += 1
-            except HTTPException:
+            except (HTTPException, ValidationError):
                 skipped += 1
 
         state.last_uid = new_uid

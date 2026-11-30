@@ -29,14 +29,19 @@ function budgetColor(status: BudgetProgressOut['status']): string {
 
 async function loadBudgetBar(): Promise<void> {
   try {
-    const [bRes, pRes] = await Promise.all([
-      fetchBudgetsApi(store.yearMonth),
-      fetchPendingListApi('pending'),
-    ])
+    const bRes = await fetchBudgetsApi(store.yearMonth)
     totalBudget.value = bRes.total_budget
-    pendingCount.value = pRes.pending_count
   } catch {
     totalBudget.value = null
+  }
+}
+
+async function loadPendingCount(): Promise<void> {
+  try {
+    const pRes = await fetchPendingListApi('pending')
+    pendingCount.value = pRes.pending_count
+  } catch {
+    // keep previous count on transient failure
   }
 }
 
@@ -190,7 +195,7 @@ async function handleDelete(tx: TransactionItem): Promise<void> {
 
 onMounted(async () => {
   try {
-    await Promise.all([store.loadAll(), loadBudgetBar()])
+    await Promise.all([store.loadAll(), loadBudgetBar(), loadPendingCount()])
   } catch {
     showToast('拉取账务数据失败，请检查后端连接')
   }

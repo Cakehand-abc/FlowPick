@@ -13,8 +13,9 @@ SHANGHAI_TZ = timezone(timedelta(hours=8), name="Asia/Shanghai")
 MAX_AMOUNT_CENTS = 9_999_999_999
 
 _AMOUNT_RE = re.compile(
-    r"(?:人民币|RMB|CNY|¥|￥)\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)"
-    r"|([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)\s*元",
+    r"(?:人民币|RMB|CNY|¥|￥)\s*[+-]?\s*"
+    r"([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)"
+    r"|[+-]?\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)\s*元",
     re.IGNORECASE,
 )
 _CARD_LAST4_RE = re.compile(r"(?:尾号(?:为)?|\*{2,}|卡号[^\d]{0,6})(\d{4})")
@@ -25,7 +26,8 @@ _MERCHANT_RE = re.compile(
     r"(?:商户|交易地点|对方户名|消费商户|摘要)[：:\s]+([^\s，,。；;\n]{2,40})"
 )
 
-_INCOME_KEYWORDS = ("存入", "入账", "收入", "转入", "退款", "返现", "工资", "奖金", "代发")
+_REFUND_KEYWORDS = ("退款", "返现", "退货")
+_INCOME_KEYWORDS = ("存入", "入账", "收入", "转入", "工资", "奖金", "代发")
 _EXPENSE_KEYWORDS = ("消费", "支出", "扣款", "付款", "支付", "转出", "取现", "快捷支付")
 
 _CATEGORY_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
@@ -93,8 +95,9 @@ def parse_by_regex(
         return None
 
     tx_type = "expense"
-    if any(k in combined for k in _INCOME_KEYWORDS) and not any(
-        k in combined for k in _EXPENSE_KEYWORDS
+    if any(k in combined for k in _REFUND_KEYWORDS) or (
+        any(k in combined for k in _INCOME_KEYWORDS)
+        and not any(k in combined for k in _EXPENSE_KEYWORDS)
     ):
         tx_type = "income"
 
@@ -136,10 +139,12 @@ async def parse_by_llm_fallback(
     if not (settings.LLM_API_KEY and settings.LLM_API_BASE_URL and settings.LLM_MODEL):
         return None
 
+    masked_subject = re.sub(r"\d{10,}", "***", raw_subject[:200])
+    masked_body = re.sub(r"\d{10,}", "***", raw_text[:800])
     prompt = (
         "Extract bank transaction JSON with keys: "
         '{"type":"expense|income","amount_cents":int,"card_last4":str|null,"merchant":str}. '
-        f"Subject: {raw_subject[:200]}\nBody: {raw_text[:800]}"
+        f"Subject: {masked_subject}\nBody: {masked_body}"
     )
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
