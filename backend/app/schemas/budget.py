@@ -11,7 +11,7 @@ class BudgetUpsertRequest(BaseModel):
     ledger_id: int | None = None
     year_month: str
     category_id: int | None = None
-    limit_cents: int = Field(ge=0)
+    limit_cents: int = Field(ge=0, le=9_999_999_999)
 
     @field_validator("year_month")
     @classmethod

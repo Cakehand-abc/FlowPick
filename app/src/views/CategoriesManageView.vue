@@ -1,16 +1,17 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { showToast } from 'vant'
+import { showConfirmDialog, showToast } from 'vant'
 
 import { createCategoryApi, updateCategoryApi } from '@/api/analytics'
-import type { CategoryItem, CategoryType } from '@/api/bookkeeping'
+import { fetchCategoriesApi, type CategoryItem, type CategoryType } from '@/api/bookkeeping'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
 import { resolveCategoryIcon } from '@/utils/icons'
 
 const router = useRouter()
 const store = useBookkeepingStore()
 
+const allCategories = ref<CategoryItem[]>([])
 const activeType = ref<CategoryType>('expense')
 const showForm = ref(false)
 const editingId = ref<number | null>(null)
@@ -36,8 +37,12 @@ const iconOptions = [
 ]
 
 const filteredCategories = computed(() =>
-  store.categories.filter((c) => c.type === activeType.value),
+  allCategories.value.filter((c) => c.type === activeType.value),
 )
+
+async function loadList(): Promise<void> {
+  allCategories.value = await fetchCategoriesApi(undefined, true)
+}
 
 function openCreate(): void {
   editingId.value = null
@@ -81,7 +86,7 @@ async function handleSave(): Promise<void> {
       showToast('已更新分类')
     }
     showForm.value = false
-    await store.loadCategories()
+    await Promise.all([loadList(), store.loadCategories()])
   } catch {
     showToast('保存失败')
   } finally {
@@ -89,20 +94,28 @@ async function handleSave(): Promise<void> {
   }
 }
 
-async function handleArchive(cat: CategoryItem): Promise<void> {
+async function handleToggleArchive(cat: CategoryItem): Promise<void> {
+  if (!cat.is_archived) {
+    try {
+      await showConfirmDialog({
+        title: '确认归档',
+        message: `归档「${cat.name}」后，记账页将不再显示该分类（历史流水不受影响），确定继续？`,
+      })
+    } catch {
+      return
+    }
+  }
   try {
-    await updateCategoryApi(cat.id, { is_archived: true })
-    showToast('已归档分类')
-    await store.loadCategories()
+    await updateCategoryApi(cat.id, { is_archived: !cat.is_archived })
+    showToast(cat.is_archived ? '已恢复分类' : '已归档分类')
+    await Promise.all([loadList(), store.loadCategories()])
   } catch {
-    showToast('归档失败')
+    showToast('操作失败')
   }
 }
 
-onMounted(async () => {
-  if (store.categories.length === 0) {
-    await store.loadCategories()
-  }
+onMounted(() => {
+  void loadList()
 })
 </script>
 
@@ -120,6 +133,7 @@ onMounted(async () => {
         v-for="cat in filteredCategories"
         :key="cat.id"
         :title="cat.name"
+        :label="cat.is_archived ? '已归档' : undefined"
         clickable
         @click="openEdit(cat)"
       >
@@ -137,10 +151,10 @@ onMounted(async () => {
             v-else
             size="mini"
             plain
-            type="warning"
-            @click.stop="handleArchive(cat)"
+            :type="cat.is_archived ? 'primary' : 'warning'"
+            @click.stop="handleToggleArchive(cat)"
           >
-            归档
+            {{ cat.is_archived ? '恢复' : '归档' }}
           </van-button>
         </template>
       </van-cell>

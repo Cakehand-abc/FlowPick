@@ -11,7 +11,7 @@ _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 def _sanitize_csv_cell(value: str | None) -> str:
     if not value:
         return ""
-    if value.lstrip().startswith(_FORMULA_PREFIXES):
+    if value.startswith(_FORMULA_PREFIXES) or value.lstrip().startswith(("=", "+", "-", "@")):
         return f"'{value}"
     return value
 

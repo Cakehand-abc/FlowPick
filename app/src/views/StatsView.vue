@@ -32,6 +32,7 @@ const trendEl = ref<HTMLElement | null>(null)
 let pieChart: echarts.ECharts | null = null
 let dailyChart: echarts.ECharts | null = null
 let trendChart: echarts.ECharts | null = null
+let reqSeq = 0
 
 const formattedMonthTitle = computed(() => {
   const [y, m] = store.yearMonth.split('-')
@@ -129,7 +130,8 @@ function renderTrendChart(): void {
   })
 }
 
-async function loadStats(): Promise<void> {
+async function loadStats(): Promise<boolean> {
+  const currentSeq = ++reqSeq
   loading.value = true
   try {
     const [mRes, tRes, bRes] = await Promise.all([
@@ -137,6 +139,9 @@ async function loadStats(): Promise<void> {
       fetchTrendStatsApi(store.yearMonth, 6),
       fetchBudgetsApi(store.yearMonth),
     ])
+    if (currentSeq !== reqSeq) {
+      return true
+    }
     monthlyStats.value = mRes
     trendItems.value = tRes.items
     totalBudget.value = bRes.total_budget
@@ -144,19 +149,24 @@ async function loadStats(): Promise<void> {
     renderPieChart()
     renderDailyChart()
     renderTrendChart()
+    return true
   } catch {
-    showToast('加载统计数据失败')
+    if (currentSeq === reqSeq) {
+      showToast('加载统计数据失败')
+    }
+    return false
   } finally {
-    loading.value = false
+    if (currentSeq === reqSeq) {
+      loading.value = false
+    }
   }
 }
 
 async function handleChangeMonth(delta: number): Promise<void> {
-  try {
-    await store.changeMonth(delta)
-    await loadStats()
-  } catch {
-    showToast('切换月份失败')
+  store.stepYearMonth(delta)
+  const ok = await loadStats()
+  if (!ok) {
+    store.stepYearMonth(-delta)
   }
 }
 

@@ -22,7 +22,7 @@ def _normalize_card_last4(value: str | None) -> str | None:
 class AccountCreate(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     type: AccountType
-    balance_cents: int = 0
+    balance_cents: int = Field(default=0, ge=-9_999_999_999, le=9_999_999_999)
     card_last4: str | None = None
     sort_order: int = 0
 

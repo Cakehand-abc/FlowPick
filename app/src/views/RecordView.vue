@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'vant'
 
@@ -126,9 +126,8 @@ onMounted(async () => {
     note.value = existing.note
     occurredAtLocal.value = toLocalDatetimeInput(existing.occurred_at)
     amountExpr.value = centsToEditableString(existing.amount_cents)
-    setTimeout(() => {
-      isHydrating.value = false
-    }, 0)
+    await nextTick()
+    isHydrating.value = false
   } else {
     ensureDefaults()
   }

@@ -39,14 +39,24 @@ function budgetColor(status: BudgetProgressOut['status']): string {
   return '#1677ff'
 }
 
-async function loadBudgets(): Promise<void> {
+async function loadBudgets(): Promise<boolean> {
   try {
     const res = await fetchBudgetsApi(store.yearMonth)
     totalBudget.value = res.total_budget
     categoryBudgets.value = res.category_budgets
     totalLimitInput.value = res.total_budget ? formatCents(res.total_budget.limit_cents) : ''
+    return true
   } catch {
     showToast('加载预算失败')
+    return false
+  }
+}
+
+async function handleChangeMonth(delta: number): Promise<void> {
+  store.stepYearMonth(delta)
+  const ok = await loadBudgets()
+  if (!ok) {
+    store.stepYearMonth(-delta)
   }
 }
 
@@ -56,8 +66,14 @@ async function saveTotalBudget(): Promise<void> {
     showToast('请输入总预算金额')
     return
   }
+  let cents: number
   try {
-    const cents = yuanToCents(raw)
+    cents = yuanToCents(raw)
+  } catch {
+    showToast('金额格式无效或超出上限')
+    return
+  }
+  try {
     await upsertBudgetApi({
       year_month: store.yearMonth,
       category_id: null,
@@ -66,7 +82,7 @@ async function saveTotalBudget(): Promise<void> {
     showToast('已保存本月总预算')
     await loadBudgets()
   } catch {
-    showToast('金额格式无效')
+    showToast('保存失败，请检查网络')
   }
 }
 
@@ -91,8 +107,14 @@ async function saveCategoryBudget(): Promise<void> {
     showToast('请选择分类并输入金额')
     return
   }
+  let cents: number
   try {
-    const cents = yuanToCents(catLimitInput.value.trim())
+    cents = yuanToCents(catLimitInput.value.trim())
+  } catch {
+    showToast('金额格式无效或超出上限')
+    return
+  }
+  try {
     await upsertBudgetApi({
       year_month: store.yearMonth,
       category_id: selectedCatId.value,
@@ -102,7 +124,7 @@ async function saveCategoryBudget(): Promise<void> {
     showToast('已保存分类预算')
     await loadBudgets()
   } catch {
-    showToast('保存失败，请检查金额格式')
+    showToast('保存失败，请检查网络')
   }
 }
 
@@ -119,9 +141,9 @@ onMounted(async () => {
     <van-nav-bar title="预算管理" left-arrow @click-left="router.back()" />
 
     <div class="month-bar">
-      <van-button size="mini" icon="arrow-left" round @click="store.changeMonth(-1).then(loadBudgets)" />
+      <van-button size="mini" icon="arrow-left" round @click="handleChangeMonth(-1)" />
       <span class="month-title">{{ formattedMonthTitle }}</span>
-      <van-button size="mini" icon="arrow" round @click="store.changeMonth(1).then(loadBudgets)" />
+      <van-button size="mini" icon="arrow" round @click="handleChangeMonth(1)" />
     </div>
 
     <van-cell-group inset title="本月总预算">

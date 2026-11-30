@@ -96,9 +96,15 @@ export async function fetchAccountsApi(includeArchived = false): Promise<Account
   return data
 }
 
-export async function fetchCategoriesApi(type?: CategoryType): Promise<CategoryItem[]> {
+export async function fetchCategoriesApi(
+  type?: CategoryType,
+  includeArchived = false,
+): Promise<CategoryItem[]> {
   const { data } = await apiClient.get<CategoryItem[]>('/api/v1/categories', {
-    params: type ? { type } : undefined,
+    params: {
+      ...(type ? { type } : {}),
+      ...(includeArchived ? { include_archived: true } : {}),
+    },
   })
   return data
 }

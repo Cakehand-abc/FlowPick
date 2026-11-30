@@ -7,7 +7,7 @@ import { createAccountApi, updateAccountApi } from '@/api/analytics'
 import { fetchAccountsApi, type AccountItem, type AccountType } from '@/api/bookkeeping'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
 import { resolveAccountIcon } from '@/utils/icons'
-import { formatCents, yuanToCents } from '@/utils/money'
+import { formatCents, signedYuanToCents } from '@/utils/money'
 
 const router = useRouter()
 const store = useBookkeepingStore()
@@ -67,7 +67,16 @@ async function handleSave(): Promise<void> {
   saving.value = true
   try {
     if (editingId.value === null) {
-      const balanceCents = formBalance.value.trim() ? yuanToCents(formBalance.value.trim()) : 0
+      let balanceCents = 0
+      if (formBalance.value.trim()) {
+        try {
+          balanceCents = signedYuanToCents(formBalance.value.trim())
+        } catch {
+          showToast('初始余额格式无效或超出范围')
+          saving.value = false
+          return
+        }
+      }
       await createAccountApi({
         name,
         type: formType.value,
@@ -167,7 +176,7 @@ onMounted(() => {
             v-if="editingId === null"
             v-model="formBalance"
             label="初始余额"
-            placeholder="0.00"
+            placeholder="0.00（信用卡欠款可填负数）"
           />
           <van-field
             v-model="formCardLast4"

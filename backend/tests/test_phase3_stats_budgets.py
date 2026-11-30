@@ -1,12 +1,16 @@
 import uuid
+from datetime import UTC, datetime
 
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.security import create_access_token, hash_password
 from app.models.ledger import Ledger
+from app.models.transaction import Transaction
 from app.models.user import User
+from app.services.export_service import _sanitize_csv_cell
 from app.services.seed_service import bootstrap_owner_and_defaults
 
 
@@ -271,3 +275,376 @@ async def test_csv_export_bom_and_formula_injection_protection(
     text = resp.content.decode("utf-8-sig")
     assert "12.34" in text
     assert "'=CMD('calc')" in text
+
+
+async def test_category_budget_thresholds_and_zero_limit(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    headers = await _auth_headers(async_client, db_session)
+    acc = (await async_client.get("/api/v1/accounts", headers=headers)).json()["items"][0]
+    cats = (await async_client.get("/api/v1/categories", headers=headers)).json()
+    exp_cats = [c for c in cats if c["type"] == "expense"]
+    cat1, cat2 = exp_cats[0], exp_cats[1]
+
+    # Zero-limit budget: normal when spent=0, exceeded when spent>0
+    b_zero = (
+        await async_client.put(
+            "/api/v1/budgets",
+            headers=headers,
+            json={"year_month": "2026-11", "category_id": cat1["id"], "limit_cents": 0},
+        )
+    ).json()
+    assert b_zero["status"] == "normal"
+
+    await async_client.post(
+        "/api/v1/transactions",
+        headers=headers,
+        json={
+            "client_tx_id": str(uuid.uuid4()),
+            "type": "expense",
+            "amount_cents": 100,
+            "account_id": acc["id"],
+            "category_id": cat1["id"],
+            "occurred_at": "2026-11-10T10:00:00Z",
+        },
+    )
+    b_zero_list = (
+        await async_client.get("/api/v1/budgets", headers=headers, params={"year_month": "2026-11"})
+    ).json()
+    assert b_zero_list["category_budgets"][0]["status"] == "exceeded"
+
+    # Exact 80.0% -> warning, exact 100.0% -> exceeded
+    await async_client.put(
+        "/api/v1/budgets",
+        headers=headers,
+        json={"year_month": "2026-11", "category_id": cat2["id"], "limit_cents": 10000},
+    )
+    await async_client.post(
+        "/api/v1/transactions",
+        headers=headers,
+        json={
+            "client_tx_id": str(uuid.uuid4()),
+            "type": "expense",
+            "amount_cents": 8000,
+            "account_id": acc["id"],
+            "category_id": cat2["id"],
+            "occurred_at": "2026-11-10T11:00:00Z",
+        },
+    )
+    b_80 = (
+        await async_client.get("/api/v1/budgets", headers=headers, params={"year_month": "2026-11"})
+    ).json()
+    c2_80 = next(b for b in b_80["category_budgets"] if b["category_id"] == cat2["id"])
+    assert c2_80["usage_percent"] == 80.0
+    assert c2_80["status"] == "warning"
+
+    await async_client.post(
+        "/api/v1/transactions",
+        headers=headers,
+        json={
+            "client_tx_id": str(uuid.uuid4()),
+            "type": "expense",
+            "amount_cents": 2000,
+            "account_id": acc["id"],
+            "category_id": cat2["id"],
+            "occurred_at": "2026-11-10T12:00:00Z",
+        },
+    )
+    b_100 = (
+        await async_client.get("/api/v1/budgets", headers=headers, params={"year_month": "2026-11"})
+    ).json()
+    c2_100 = next(b for b in b_100["category_budgets"] if b["category_id"] == cat2["id"])
+    assert c2_100["usage_percent"] == 100.0
+    assert c2_100["status"] == "exceeded"
+
+    # Archived custom category cannot have new budget set (404)
+    custom = (
+        await async_client.post(
+            "/api/v1/categories",
+            headers=headers,
+            json={"type": "expense", "name": "归档测试", "icon": "food"},
+        )
+    ).json()
+    await async_client.patch(
+        f"/api/v1/categories/{custom['id']}",
+        headers=headers,
+        json={"is_archived": True},
+    )
+    arch_budget = await async_client.put(
+        "/api/v1/budgets",
+        headers=headers,
+        json={"year_month": "2026-11", "category_id": custom["id"], "limit_cents": 5000},
+    )
+    assert arch_budget.status_code == 404
+
+
+async def test_soft_delete_exclusion_cross_year_trend_and_multi_category_sort(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    headers = await _auth_headers(async_client, db_session)
+    acc = (await async_client.get("/api/v1/accounts", headers=headers)).json()["items"][0]
+    exp_cats = [
+        c for c in (await async_client.get("/api/v1/categories", headers=headers)).json()
+        if c["type"] == "expense"
+    ]
+    cat1, cat2 = exp_cats[0], exp_cats[1]
+
+    await async_client.put(
+        "/api/v1/budgets",
+        headers=headers,
+        json={"year_month": "2026-02", "category_id": None, "limit_cents": 10000},
+    )
+    await async_client.post(
+        "/api/v1/transactions",
+        headers=headers,
+        json={
+            "client_tx_id": str(uuid.uuid4()),
+            "type": "expense",
+            "amount_cents": 3000,
+            "account_id": acc["id"],
+            "category_id": cat1["id"],
+            "occurred_at": "2026-02-10T10:00:00Z",
+        },
+    )
+    await async_client.post(
+        "/api/v1/transactions",
+        headers=headers,
+        json={
+            "client_tx_id": str(uuid.uuid4()),
+            "type": "expense",
+            "amount_cents": 7000,
+            "account_id": acc["id"],
+            "category_id": cat2["id"],
+            "occurred_at": "2026-02-11T10:00:00Z",
+        },
+    )
+    deleted_tx = (
+        await async_client.post(
+            "/api/v1/transactions",
+            headers=headers,
+            json={
+                "client_tx_id": str(uuid.uuid4()),
+                "type": "expense",
+                "amount_cents": 9000,
+                "account_id": acc["id"],
+                "category_id": cat1["id"],
+                "occurred_at": "2026-02-12T10:00:00Z",
+                "note": "Should be excluded",
+            },
+        )
+    ).json()
+    await async_client.delete(f"/api/v1/transactions/{deleted_tx['id']}", headers=headers)
+
+    stats = (
+        await async_client.get(
+            "/api/v1/stats/monthly", headers=headers, params={"year_month": "2026-02"}
+        )
+    ).json()
+    assert stats["total_expense_cents"] == 10000
+    assert stats["tx_count"] == 2
+    assert [c["category_id"] for c in stats["expense_by_category"]] == [cat2["id"], cat1["id"]]
+    assert sum(c["ratio_bp"] for c in stats["expense_by_category"]) == 10000
+
+    budgets = (
+        await async_client.get("/api/v1/budgets", headers=headers, params={"year_month": "2026-02"})
+    ).json()
+    assert budgets["total_budget"]["spent_cents"] == 10000
+
+    csv_resp = await async_client.get(
+        "/api/v1/transactions/export", headers=headers, params={"year_month": "2026-02"}
+    )
+    assert "Should be excluded" not in csv_resp.content.decode("utf-8-sig")
+
+    trend = (
+        await async_client.get(
+            "/api/v1/stats/trend",
+            headers=headers,
+            params={"end_month": "2026-02", "months": 6},
+        )
+    ).json()
+    assert [i["year_month"] for i in trend["items"]] == [
+        "2025-09",
+        "2025-10",
+        "2025-11",
+        "2025-12",
+        "2026-01",
+        "2026-02",
+    ]
+    assert trend["items"][5]["expense_cents"] == 10000
+
+    assert (
+        await async_client.get("/api/v1/stats/trend", headers=headers, params={"months": 2})
+    ).status_code == 422
+    assert (
+        await async_client.get(
+            "/api/v1/stats/monthly", headers=headers, params={"year_month": "2026-13"}
+        )
+    ).status_code == 422
+
+
+async def test_isolation_csv_prefixes_overflow_bounds_and_category_restore(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    headers1 = await _auth_headers(async_client, db_session)
+    accounts = (await async_client.get("/api/v1/accounts", headers=headers1)).json()["items"]
+    acc1, acc2 = accounts[0], accounts[1]
+    exp_cat = next(
+        c
+        for c in (await async_client.get("/api/v1/categories", headers=headers1)).json()
+        if c["type"] == "expense"
+    )
+
+    # Leading \t, \r, +, -, @ CSV sanitization + transfer row
+    assert _sanitize_csv_cell("\tabc") == "'\tabc"
+    assert _sanitize_csv_cell("\rabc") == "'\rabc"
+
+    ledger = await db_session.scalar(select(Ledger).where(Ledger.is_default.is_(True)).limit(1))
+    assert ledger is not None
+    for raw_note in ("\tabc", "\rabc"):
+        db_session.add(
+            Transaction(
+                client_tx_id=uuid.uuid4(),
+                ledger_id=ledger.id,
+                user_id=ledger.owner_id,
+                account_id=acc1["id"],
+                category_id=exp_cat["id"],
+                type="expense",
+                amount_cents=100,
+                occurred_at=datetime(2026, 11, 10, 10, 0, tzinfo=UTC),
+                note=raw_note,
+            )
+        )
+    await db_session.flush()
+
+    for note in ("+123", "-456", "@SUM"):
+        await async_client.post(
+            "/api/v1/transactions",
+            headers=headers1,
+            json={
+                "client_tx_id": str(uuid.uuid4()),
+                "type": "expense",
+                "amount_cents": 100,
+                "account_id": acc1["id"],
+                "category_id": exp_cat["id"],
+                "occurred_at": "2026-11-10T10:00:00Z",
+                "note": note,
+            },
+        )
+    await async_client.post(
+        "/api/v1/transactions",
+        headers=headers1,
+        json={
+            "client_tx_id": str(uuid.uuid4()),
+            "type": "transfer",
+            "amount_cents": 500,
+            "account_id": acc1["id"],
+            "target_account_id": acc2["id"],
+            "occurred_at": "2026-11-10T11:00:00Z",
+            "note": "Transfer note",
+        },
+    )
+    csv_text = (
+        await async_client.get(
+            "/api/v1/transactions/export", headers=headers1, params={"year_month": "2026-11"}
+        )
+    ).content.decode("utf-8-sig")
+    for expected in ("'\tabc", "'\rabc", "'+123", "'-456", "'@SUM", "转账"):
+        assert expected in csv_text
+
+    # Huge integers rejected with 422 (no 500 DataError)
+    huge = 10**20
+    assert (
+        await async_client.put(
+            "/api/v1/budgets",
+            headers=headers1,
+            json={"year_month": "2026-11", "category_id": None, "limit_cents": huge},
+        )
+    ).status_code == 422
+    assert (
+        await async_client.post(
+            "/api/v1/accounts",
+            headers=headers1,
+            json={"name": "Big", "type": "bank", "balance_cents": huge},
+        )
+    ).status_code == 422
+    assert (
+        await async_client.post(
+            "/api/v1/transactions",
+            headers=headers1,
+            json={
+                "client_tx_id": str(uuid.uuid4()),
+                "type": "expense",
+                "amount_cents": huge,
+                "account_id": acc1["id"],
+                "category_id": exp_cat["id"],
+            },
+        )
+    ).status_code == 422
+
+    # Archive and restore custom category via include_archived=true
+    custom = (
+        await async_client.post(
+            "/api/v1/categories",
+            headers=headers1,
+            json={"type": "expense", "name": "可恢复分类", "icon": "food"},
+        )
+    ).json()
+    await async_client.patch(
+        f"/api/v1/categories/{custom['id']}", headers=headers1, json={"is_archived": True}
+    )
+    active_ids = {
+        c["id"] for c in (await async_client.get("/api/v1/categories", headers=headers1)).json()
+    }
+    all_ids = {
+        c["id"]
+        for c in (
+            await async_client.get(
+                "/api/v1/categories", headers=headers1, params={"include_archived": True}
+            )
+        ).json()
+    }
+    assert custom["id"] not in active_ids
+    assert custom["id"] in all_ids
+
+    restored = await async_client.patch(
+        f"/api/v1/categories/{custom['id']}", headers=headers1, json={"is_archived": False}
+    )
+    assert restored.status_code == 200
+    assert restored.json()["is_archived"] is False
+
+    # Cross-user isolation on stats/budgets/export
+    user2 = User(
+        username="phase3_other",
+        password_hash=hash_password("other-pass-123"),
+        display_name="Other",
+        is_active=True,
+    )
+    db_session.add(user2)
+    await db_session.flush()
+    db_session.add(Ledger(owner_id=user2.id, name="Other", currency="CNY", is_default=True))
+    await db_session.flush()
+    headers2 = {"Authorization": f"Bearer {create_access_token(user2.id)}"}
+
+    assert (
+        await async_client.get(
+            "/api/v1/stats/monthly", headers=headers2, params={"year_month": "2026-11"}
+        )
+    ).json()["total_expense_cents"] == 0
+    assert (
+        await async_client.get(
+            "/api/v1/stats/trend", headers=headers2, params={"end_month": "2026-11"}
+        )
+    ).json()["items"][5]["expense_cents"] == 0
+    assert (
+        await async_client.get(
+            "/api/v1/budgets", headers=headers2, params={"year_month": "2026-11"}
+        )
+    ).json()["total_budget"] is None
+    assert "Transfer note" not in (
+        await async_client.get(
+            "/api/v1/transactions/export", headers=headers2, params={"year_month": "2026-11"}
+        )
+    ).content.decode("utf-8-sig")

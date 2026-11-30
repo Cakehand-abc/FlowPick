@@ -18,11 +18,13 @@ async def list_categories(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[AsyncSession, Depends(get_db)],
     cat_type: Annotated[CategoryType | None, Query(alias="type")] = None,
+    include_archived: Annotated[bool, Query()] = False,
 ) -> list[CategoryOut]:
     stmt = select(Category).where(
-        or_(Category.user_id.is_(None), Category.user_id == current_user.id),
-        Category.is_archived.is_(False),
+        or_(Category.user_id.is_(None), Category.user_id == current_user.id)
     )
+    if not include_archived:
+        stmt = stmt.where(Category.is_archived.is_(False))
     if cat_type is not None:
         stmt = stmt.where(Category.type == cat_type)
     stmt = stmt.order_by(Category.sort_order.asc(), Category.id.asc())

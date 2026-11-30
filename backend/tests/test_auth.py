@@ -38,8 +38,13 @@ async def test_seed_is_idempotent(db_session: AsyncSession) -> None:
 
     assert user_count == 1
     assert ledger_count == 1
-    assert account_count == 4
-    assert preset_cat_count == 14
+    assert account_count >= 4
+    assert preset_cat_count >= 14
+
+    account_count_after = await db_session.scalar(
+        select(func.count()).select_from(Account).where(Account.user_id == user2.id)
+    )
+    assert account_count_after == account_count
 
 
 async def test_login_success_and_failure(

@@ -93,6 +93,15 @@ export const useBookkeepingStore = defineStore('bookkeeping', () => {
     await Promise.all([loadAccounts(), loadCategories(), loadTransactions()])
   }
 
+  function stepYearMonth(delta: number): void {
+    yearMonth.value = shiftYearMonth(yearMonth.value, delta)
+  }
+
+  function clearFilters(): void {
+    filterKeyword.value = ''
+    filterType.value = ''
+  }
+
   async function changeMonth(delta: number): Promise<void> {
     const prev = yearMonth.value
     yearMonth.value = shiftYearMonth(prev, delta)
@@ -107,6 +116,7 @@ export const useBookkeepingStore = defineStore('bookkeeping', () => {
   async function createTransaction(payload: TransactionCreatePayload): Promise<TransactionItem> {
     const created = await createTransactionApi(payload)
     rememberAccount(payload.account_id)
+    clearFilters()
     await Promise.all([loadAccounts(), loadTransactions()])
     return created
   }
@@ -147,6 +157,8 @@ export const useBookkeepingStore = defineStore('bookkeeping', () => {
     loadCategories,
     loadTransactions,
     loadAll,
+    stepYearMonth,
+    clearFilters,
     changeMonth,
     createTransaction,
     updateTransaction,

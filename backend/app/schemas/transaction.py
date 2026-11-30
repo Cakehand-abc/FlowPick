@@ -20,7 +20,7 @@ class TransactionCreate(BaseModel):
     client_tx_id: uuid.UUID
     ledger_id: int | None = None
     type: TransactionType
-    amount_cents: int = Field(gt=0)
+    amount_cents: int = Field(gt=0, le=9_999_999_999)
     account_id: int
     target_account_id: int | None = None
     category_id: int | None = None
@@ -52,7 +52,7 @@ class TransactionCreate(BaseModel):
 class TransactionUpdate(BaseModel):
     ledger_id: int | None = None
     type: TransactionType | None = None
-    amount_cents: int | None = Field(default=None, gt=0)
+    amount_cents: int | None = Field(default=None, gt=0, le=9_999_999_999)
     account_id: int | None = None
     target_account_id: int | None = None
     category_id: int | None = None

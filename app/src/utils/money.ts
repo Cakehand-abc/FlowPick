@@ -10,6 +10,8 @@ export function formatCents(cents: number): string {
   return `${sign}${yuan}.${fen}`
 }
 
+export const MAX_AMOUNT_CENTS = 9_999_999_999
+
 /**
  * Convert decimal yuan input string (e.g., "18.5" or "18.50") to integer cents.
  */
@@ -20,5 +22,23 @@ export function yuanToCents(input: string): number {
   }
   const [yuanPart, fenPart = ''] = normalized.split('.')
   const paddedFen = fenPart.padEnd(2, '0')
-  return Number(yuanPart) * 100 + Number(paddedFen)
+  const cents = Number(yuanPart) * 100 + Number(paddedFen)
+  if (!Number.isSafeInteger(cents) || cents > MAX_AMOUNT_CENTS) {
+    throw new Error(`Amount out of range: ${input}`)
+  }
+  return cents
+}
+
+/**
+ * Convert signed decimal yuan input string (e.g., "-1200.50" for credit cards) to integer cents.
+ */
+export function signedYuanToCents(input: string): number {
+  const normalized = input.trim()
+  if (!/^-?\d+(\.\d{1,2})?$/.test(normalized)) {
+    throw new Error(`Invalid amount format: ${input}`)
+  }
+  const isNeg = normalized.startsWith('-')
+  const unsigned = isNeg ? normalized.slice(1) : normalized
+  const cents = yuanToCents(unsigned)
+  return isNeg ? -cents : cents
 }

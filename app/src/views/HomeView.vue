@@ -4,7 +4,7 @@ import { useRouter } from 'vue-router'
 import { showConfirmDialog, showToast } from 'vant'
 
 import { fetchBudgetsApi, type BudgetProgressOut } from '@/api/analytics'
-import type { TransactionItem } from '@/api/bookkeeping'
+import type { TransactionItem, TransactionType } from '@/api/bookkeeping'
 import { useAuthStore } from '@/stores/auth'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
 import { resolveAccountIcon, resolveCategoryIcon } from '@/utils/icons'
@@ -134,12 +134,33 @@ async function handleChangeMonth(delta: number): Promise<void> {
   }
 }
 
+const isFiltered = computed(
+  () => Boolean(store.filterKeyword.trim() || store.filterType),
+)
+
+const filterOptions: { value: TransactionType | ''; label: string }[] = [
+  { value: '', label: '全部' },
+  { value: 'expense', label: '支出' },
+  { value: 'income', label: '收入' },
+  { value: 'transfer', label: '转账' },
+]
+
 async function handleFilterSearch(): Promise<void> {
   try {
     await store.loadTransactions()
   } catch {
     showToast('筛选流水失败')
   }
+}
+
+async function handleSelectType(val: TransactionType | ''): Promise<void> {
+  store.filterType = val
+  await handleFilterSearch()
+}
+
+async function handleResetFilters(): Promise<void> {
+  store.clearFilters()
+  await handleFilterSearch()
 }
 
 async function handleDelete(tx: TransactionItem): Promise<void> {
@@ -183,7 +204,7 @@ onMounted(async () => {
         <span>日常账本 · {{ authStore.me?.username ?? '离线模式' }}</span>
         <span>净资产 ¥ {{ formatCents(store.totalBalanceCents) }}</span>
       </div>
-      <div class="summary-expense-label">本月支出</div>
+      <div class="summary-expense-label">{{ isFiltered ? '筛选结果支出' : '本月支出' }}</div>
       <div class="summary-amount">¥ {{ formatCents(store.summary.total_expense_cents) }}</div>
       <div class="summary-bottom">
         <span>收入 ¥ {{ formatCents(store.summary.total_income_cents) }}</span>
@@ -220,6 +241,22 @@ onMounted(async () => {
         @search="handleFilterSearch"
         @clear="handleFilterSearch"
       />
+      <van-button v-if="isFiltered" size="mini" plain round @click="handleResetFilters">
+        清空
+      </van-button>
+    </div>
+
+    <div class="filter-pills">
+      <van-tag
+        v-for="opt in filterOptions"
+        :key="opt.value || 'all'"
+        :type="store.filterType === opt.value ? 'primary' : 'default'"
+        size="medium"
+        style="cursor: pointer"
+        @click="handleSelectType(opt.value)"
+      >
+        {{ opt.label }}
+      </van-tag>
     </div>
 
     <div v-if="store.accounts.length > 0" class="account-strip">
@@ -382,7 +419,15 @@ onMounted(async () => {
 .filter-bar {
   display: flex;
   align-items: center;
+  gap: 8px;
   margin-top: 8px;
+}
+
+.filter-pills {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
 }
 
 .account-chip {
