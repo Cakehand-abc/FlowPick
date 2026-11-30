@@ -8,7 +8,12 @@ const appStore = useAppStore()
 const serverInput = ref<string>(appStore.apiBaseUrl)
 
 async function handleSaveAndTest(): Promise<void> {
-  appStore.updateApiBaseUrl(serverInput.value)
+  try {
+    appStore.updateApiBaseUrl(serverInput.value)
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'API 地址格式无效')
+    return
+  }
   await appStore.pingBackend()
   if (appStore.backendStatus === 'ok') {
     showToast('保存成功，后端连接正常')

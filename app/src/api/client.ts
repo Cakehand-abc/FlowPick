@@ -11,9 +11,12 @@ export function setStoredApiBaseUrl(url: string): void {
   const clean = url.trim().replace(/\/+$/, '')
   if (!clean) {
     localStorage.removeItem(API_BASE_STORAGE_KEY)
-  } else {
-    localStorage.setItem(API_BASE_STORAGE_KEY, clean)
+    return
   }
+  if (!/^https?:\/\//i.test(clean)) {
+    throw new Error('API 地址必须以 http:// 或 https:// 开头')
+  }
+  localStorage.setItem(API_BASE_STORAGE_KEY, clean)
 }
 
 export const apiClient = axios.create({

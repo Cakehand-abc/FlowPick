@@ -13,7 +13,7 @@ services:
     volumes:
       - flowpick_pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-flowpick} -d${POSTGRES_DB:-flowpick}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-flowpick} -d ${POSTGRES_DB:-flowpick}"]
       interval: 5s
       timeout: 5s
       retries: 10

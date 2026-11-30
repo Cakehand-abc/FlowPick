@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -34,6 +35,18 @@ class Settings(BaseSettings):
         if self.CORS_ORIGINS.strip() == "*":
             return ["*"]
         return [item.strip() for item in self.CORS_ORIGINS.split(",") if item.strip()]
+
+    @model_validator(mode="after")
+    def validate_production_secrets(self) -> "Settings":
+        if self.APP_ENV != "development":
+            if self.JWT_SECRET_KEY in {
+                "dev-insecure-secret-key-change-me",
+                "change-this-to-a-long-random-secret",
+            }:
+                raise ValueError("JWT_SECRET_KEY must be customized outside development")
+            if self.OWNER_PASSWORD == "change-me-123456":
+                raise ValueError("OWNER_PASSWORD must be customized outside development")
+        return self
 
 
 @lru_cache
