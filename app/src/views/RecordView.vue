@@ -32,6 +32,7 @@ const targetAccountId = ref<number | null>(null)
 const note = ref('')
 const amountExpr = ref('0')
 const submitting = ref(false)
+const isHydrating = ref(false)
 const clientTxId = ref(generateUuidV4())
 
 const showAccountPicker = ref(false)
@@ -96,7 +97,9 @@ function ensureDefaults(): void {
 }
 
 watch(activeType, () => {
-  ensureDefaults()
+  if (!isHydrating.value) {
+    ensureDefaults()
+  }
 })
 
 onMounted(async () => {
@@ -115,6 +118,7 @@ onMounted(async () => {
         return
       }
     }
+    isHydrating.value = true
     activeType.value = existing.type
     selectedAccountId.value = existing.account_id
     targetAccountId.value = existing.target_account_id
@@ -122,6 +126,9 @@ onMounted(async () => {
     note.value = existing.note
     occurredAtLocal.value = toLocalDatetimeInput(existing.occurred_at)
     amountExpr.value = centsToEditableString(existing.amount_cents)
+    setTimeout(() => {
+      isHydrating.value = false
+    }, 0)
   } else {
     ensureDefaults()
   }

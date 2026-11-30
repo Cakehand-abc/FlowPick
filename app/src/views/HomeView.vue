@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { showConfirmDialog, showToast } from 'vant'
 
+import { fetchBudgetsApi, type BudgetProgressOut } from '@/api/analytics'
 import type { TransactionItem } from '@/api/bookkeeping'
 import { useAuthStore } from '@/stores/auth'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
@@ -12,6 +13,26 @@ import { formatCents } from '@/utils/money'
 const router = useRouter()
 const authStore = useAuthStore()
 const store = useBookkeepingStore()
+const totalBudget = ref<BudgetProgressOut | null>(null)
+
+function budgetColor(status: BudgetProgressOut['status']): string {
+  if (status === 'exceeded') {
+    return '#f5222d'
+  }
+  if (status === 'warning') {
+    return '#fa8c16'
+  }
+  return '#1677ff'
+}
+
+async function loadBudgetBar(): Promise<void> {
+  try {
+    const res = await fetchBudgetsApi(store.yearMonth)
+    totalBudget.value = res.total_budget
+  } catch {
+    totalBudget.value = null
+  }
+}
 
 const formattedMonthTitle = computed(() => {
   const [y, m] = store.yearMonth.split('-')
@@ -107,8 +128,17 @@ function txAmountText(tx: TransactionItem): string {
 async function handleChangeMonth(delta: number): Promise<void> {
   try {
     await store.changeMonth(delta)
+    await loadBudgetBar()
   } catch {
     showToast('切换月份失败，请重试')
+  }
+}
+
+async function handleFilterSearch(): Promise<void> {
+  try {
+    await store.loadTransactions()
+  } catch {
+    showToast('筛选流水失败')
   }
 }
 
@@ -124,6 +154,7 @@ async function handleDelete(tx: TransactionItem): Promise<void> {
 
   try {
     await store.deleteTransaction(tx.id)
+    await loadBudgetBar()
     showToast('已删除')
   } catch {
     showToast('删除失败，请重试')
@@ -132,7 +163,7 @@ async function handleDelete(tx: TransactionItem): Promise<void> {
 
 onMounted(async () => {
   try {
-    await store.loadAll()
+    await Promise.all([store.loadAll(), loadBudgetBar()])
   } catch {
     showToast('拉取账务数据失败，请检查后端连接')
   }
@@ -158,6 +189,37 @@ onMounted(async () => {
         <span>收入 ¥ {{ formatCents(store.summary.total_income_cents) }}</span>
         <span>结余 ¥ {{ formatCents(store.summary.net_cents) }}</span>
       </div>
+    </div>
+
+    <div class="budget-mini" @click="router.push('/manage/budgets')">
+      <template v-if="totalBudget">
+        <div class="budget-mini-top">
+          <span>本月预算 ¥{{ formatCents(totalBudget.spent_cents) }} / ¥{{ formatCents(totalBudget.limit_cents) }}</span>
+          <span :style="{ color: budgetColor(totalBudget.status), fontWeight: 600 }">
+            {{ totalBudget.usage_percent }}%
+          </span>
+        </div>
+        <van-progress
+          :percentage="Math.min(100, totalBudget.usage_percent)"
+          :color="budgetColor(totalBudget.status)"
+          :show-pivot="false"
+          stroke-width="6"
+          style="margin-top: 6px"
+        />
+      </template>
+      <div v-else class="budget-mini-empty">本月尚未设置预算，点击快速设置 ›</div>
+    </div>
+
+    <div class="filter-bar">
+      <van-search
+        v-model="store.filterKeyword"
+        placeholder="搜索备注关键词"
+        shape="round"
+        background="transparent"
+        style="flex: 1; padding: 0"
+        @search="handleFilterSearch"
+        @clear="handleFilterSearch"
+      />
     </div>
 
     <div v-if="store.accounts.length > 0" class="account-strip">
@@ -294,6 +356,33 @@ onMounted(async () => {
   gap: 10px;
   overflow-x: auto;
   padding: 12px 0 4px;
+}
+
+.budget-mini {
+  background: #ffffff;
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin-top: 10px;
+  cursor: pointer;
+}
+
+.budget-mini-top {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: #4e5969;
+}
+
+.budget-mini-empty {
+  font-size: 12px;
+  color: #86909c;
+  text-align: center;
+}
+
+.filter-bar {
+  display: flex;
+  align-items: center;
+  margin-top: 8px;
 }
 
 .account-chip {

@@ -3,6 +3,9 @@ import { createRouter, createWebHashHistory } from 'vue-router'
 
 import { registerUnauthorizedHandler } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
+import AccountsManageView from '@/views/AccountsManageView.vue'
+import BudgetsManageView from '@/views/BudgetsManageView.vue'
+import CategoriesManageView from '@/views/CategoriesManageView.vue'
 import HomeView from '@/views/HomeView.vue'
 import LoginView from '@/views/LoginView.vue'
 import RecordView from '@/views/RecordView.vue'
@@ -18,6 +21,24 @@ export const router = createRouter({
     { path: '/record/:id', name: 'record-edit', component: RecordView, meta: { hideTabbar: true } },
     { path: '/stats', name: 'stats', component: StatsView },
     { path: '/settings', name: 'settings', component: SettingsView },
+    {
+      path: '/manage/accounts',
+      name: 'manage-accounts',
+      component: AccountsManageView,
+      meta: { hideTabbar: true },
+    },
+    {
+      path: '/manage/categories',
+      name: 'manage-categories',
+      component: CategoriesManageView,
+      meta: { hideTabbar: true },
+    },
+    {
+      path: '/manage/budgets',
+      name: 'manage-budgets',
+      component: BudgetsManageView,
+      meta: { hideTabbar: true },
+    },
   ],
 })
 

@@ -13,7 +13,7 @@ from app.schemas.transaction import (
     TransactionType,
     TransactionUpdate,
 )
-from app.services import transaction_service
+from app.services import export_service, transaction_service
 
 router = APIRouter()
 
@@ -55,6 +55,34 @@ async def create_transaction(
     tx_out, created = await transaction_service.create_transaction(db, current_user.id, payload)
     response.status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
     return tx_out
+
+
+@router.get("/export")
+async def export_transactions(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    year_month: Annotated[str | None, Query()] = None,
+    ledger_id: Annotated[int | None, Query()] = None,
+    tx_type: Annotated[TransactionType | None, Query(alias="type")] = None,
+    account_id: Annotated[int | None, Query()] = None,
+    category_id: Annotated[int | None, Query()] = None,
+    keyword: Annotated[str | None, Query()] = None,
+) -> Response:
+    filename, csv_bytes = await export_service.export_transactions_csv(
+        db,
+        current_user.id,
+        year_month=year_month,
+        ledger_id=ledger_id,
+        tx_type=tx_type,
+        account_id=account_id,
+        category_id=category_id,
+        keyword=keyword,
+    )
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.get("/{tx_id}", response_model=TransactionOut)

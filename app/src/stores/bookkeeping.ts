@@ -13,6 +13,7 @@ import {
   type TransactionCreatePayload,
   type TransactionItem,
   type TransactionSummary,
+  type TransactionType,
   type TransactionUpdatePayload,
 } from '@/api/bookkeeping'
 
@@ -44,6 +45,8 @@ export const useBookkeepingStore = defineStore('bookkeeping', () => {
   })
   const totalCount = ref<number>(0)
   const loading = ref<boolean>(false)
+  const filterKeyword = ref<string>('')
+  const filterType = ref<TransactionType | ''>('')
   const lastAccountId = ref<number | null>(
     Number(localStorage.getItem(LAST_ACCOUNT_KEY)) || null,
   )
@@ -73,7 +76,11 @@ export const useBookkeepingStore = defineStore('bookkeeping', () => {
   async function loadTransactions(): Promise<void> {
     loading.value = true
     try {
-      const res = await fetchTransactionsApi({ year_month: yearMonth.value })
+      const res = await fetchTransactionsApi({
+        year_month: yearMonth.value,
+        type: filterType.value || undefined,
+        keyword: filterKeyword.value.trim() || undefined,
+      })
       transactions.value = res.items
       summary.value = res.summary
       totalCount.value = res.total_count
@@ -132,6 +139,8 @@ export const useBookkeepingStore = defineStore('bookkeeping', () => {
     summary,
     totalCount,
     loading,
+    filterKeyword,
+    filterType,
     lastAccountId,
     rememberAccount,
     loadAccounts,
