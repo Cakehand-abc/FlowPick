@@ -1,6 +1,6 @@
 import asyncio
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -41,6 +41,8 @@ DEFAULT_INCOME_CATEGORIES: tuple[tuple[str, str], ...] = (
 
 async def bootstrap_owner_and_defaults(session: AsyncSession) -> User:
     """Idempotently initialize the owner user, default ledger, accounts, and preset categories."""
+    await session.execute(text("SELECT pg_advisory_xact_lock(918273645)"))
+
     user_result = await session.execute(
         select(User).where(User.username == settings.OWNER_USERNAME)
     )

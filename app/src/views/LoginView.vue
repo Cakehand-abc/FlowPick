@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import axios from 'axios'
 import { ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'vant'
@@ -26,6 +27,16 @@ function saveServerUrl(): boolean {
   }
 }
 
+function resolveSafeRedirect(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    return '/'
+  }
+  if (!raw.startsWith('/') || raw.startsWith('//') || raw === '/login' || raw.startsWith('/login?')) {
+    return '/'
+  }
+  return raw
+}
+
 async function handleLogin(): Promise<void> {
   if (!saveServerUrl()) {
     return
@@ -33,10 +44,13 @@ async function handleLogin(): Promise<void> {
   try {
     await authStore.login(username.value.trim(), password.value)
     showToast('登录成功')
-    const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/'
-    await router.replace(redirect)
-  } catch {
-    showToast('账号或密码错误，或后端不可达')
+    await router.replace(resolveSafeRedirect(route.query.redirect))
+  } catch (err) {
+    if (axios.isAxiosError(err) && err.response?.status === 401) {
+      showToast('账号或密码错误')
+    } else {
+      showToast('无法连接后端，请检查网络或服务器地址')
+    }
   }
 }
 </script>

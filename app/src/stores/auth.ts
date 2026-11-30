@@ -24,7 +24,12 @@ export const useAuthStore = defineStore('auth', () => {
       const res = await loginApi(username, password)
       setStoredToken(res.access_token)
       token.value = res.access_token
-      await fetchMe()
+      try {
+        await fetchMe()
+      } catch (err) {
+        logout()
+        throw err
+      }
     } finally {
       loading.value = false
     }

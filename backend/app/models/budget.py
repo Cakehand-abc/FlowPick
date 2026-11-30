@@ -11,6 +11,10 @@ class Budget(Base, TimestampMixin):
     __tablename__ = "budgets"
     __table_args__ = (
         CheckConstraint("limit_cents >= 0", name="ck_budgets_limit_non_negative"),
+        CheckConstraint(
+            "year_month ~ '^[0-9]{4}-(0[1-9]|1[0-2])$'",
+            name="ck_budgets_year_month_format",
+        ),
         Index(
             "uq_budgets_ledger_month_total",
             "ledger_id",

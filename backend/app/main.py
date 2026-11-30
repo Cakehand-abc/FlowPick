@@ -1,3 +1,4 @@
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -8,12 +9,17 @@ from app.core.config import settings
 from app.core.database import AsyncSessionLocal, engine
 from app.services.seed_service import bootstrap_owner_and_defaults
 
+logger = logging.getLogger(__name__)
+
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     if settings.APP_ENV != "test":
-        async with AsyncSessionLocal() as session:
-            await bootstrap_owner_and_defaults(session)
+        try:
+            async with AsyncSessionLocal() as session:
+                await bootstrap_owner_and_defaults(session)
+        except Exception as exc:
+            logger.warning("Startup seed skipped due to database error: %s", exc)
     yield
     await engine.dispose()
 

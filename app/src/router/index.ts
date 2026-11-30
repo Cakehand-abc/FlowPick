@@ -1,3 +1,4 @@
+import axios from 'axios'
 import { createRouter, createWebHashHistory } from 'vue-router'
 
 import { registerUnauthorizedHandler } from '@/api/client'
@@ -47,9 +48,12 @@ router.beforeEach(async (to) => {
   if (!authStore.me) {
     try {
       await authStore.fetchMe()
-    } catch {
-      authStore.logout()
-      return { name: 'login', query: { redirect: to.fullPath } }
+    } catch (err) {
+      if (axios.isAxiosError(err) && err.response?.status === 401) {
+        authStore.logout()
+        return { name: 'login', query: { redirect: to.fullPath } }
+      }
+      // Keep token on network/5xx errors so offline or restarting backends don't kick users out
     }
   }
 

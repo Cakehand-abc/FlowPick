@@ -1,145 +1,130 @@
-Phase 0 审查修复已全部闭环并提交，当前仓库基线干净、前后端与数据库全链路绿灯，可以正式进入 Phase 1：6 张核心业务表落库、Alembic 异步迁移与单人自用鉴权闭环。
+审查结论：主干闭环达标，存在 2 处高优先级逻辑/测试缺陷 与 4 处中优先级边界隐患
 
-下面给出可直接交给 Antigravity 实施的完整架构设计与分步计划（也可以让我直接批量写入骨架文件）。
+ed9cd72 的整体实现结构清晰：PostgreSQL 部分唯一索引、整型分金额规范、Argon2id + PyJWT 校验以及 create_savepoint 回滚隔离思路都落地得很扎实。但逐行核对上下文后，以下问题建议在进入 Phase 2（核心记账事务）前先做一轮小步加固提交。
 
-一、核心数据模型与 PostgreSQL 约束设计
+一、高优先级问题（直接影响测试稳定性与移动端体验）
+1. backend/app/main.py:13-18 —— lifespan 在单测期误触真实开发库，且数据库离线会导致无依赖单测崩溃（High / 逻辑与测试缺陷）
 
-所有表统一使用 BIGINT 自增主键和带时区的时间戳（TIMESTAMP WITH TIME ZONE），金额字段全部使用 BIGINT 存储「分」，严禁浮点类型。
+现状：lifespan 仅通过 if settings.APP_ENV != "test": 跳过种子初始化，但 backend/tests/conftest.py 和 backend/tests/test_health.py 并未将 APP_ENV 覆盖为 "test"。
 
-表名	核心字段	关键索引与防坑约束
-users	id, username (varchar 64), password_hash (varchar 255), display_name (varchar 64), is_active (bool), created_at, updated_at	username 建唯一索引；密码使用 pwdlib 的 Argon2id 哈希
-ledgers	id, owner_id (FK users.id), name (varchar 64), currency (varchar 8, 默认 CNY), is_default (bool), 时间戳	增加部分唯一索引：postgresql_where=text("is_default IS TRUE") 保证每个 owner_id 最多只有一个默认账本
-accounts	id, user_id (FK users.id), name (varchar 64), type (varchar 32), balance_cents (bigint, 默认 0), sort_order (int), is_archived (bool), 时间戳	type 约束为 wechat / alipay / bank / cash / credit / other；支持软归档而非硬删，避免破坏历史流水外键
-categories	id, user_id (FK users.id, 可空), type (varchar 16), name (varchar 32), icon (varchar 64), sort_order (int), is_archived (bool), 时间戳	user_id IS NULL 代表系统预设分类；type 约束为 expense / income
-transactions	id, client_tx_id (UUID, 非空唯一), ledger_id (FK), user_id (FK), account_id (FK), target_account_id (FK, 可空), category_id (FK, 可空), type (varchar 16), amount_cents (bigint), occurred_at (timestamptz), note (varchar 255), is_deleted (bool), 时间戳	
+后果：
 
-1. CheckConstraint("amount_cents > 0") 杜绝负金额/零金额脏数据
+每次执行 test_health.py（with TestClient(app)）时，都会在 lifespan 中连接并直接提交写入你的真实本地开发数据库；
+
+一旦本地 Docker PostgreSQL 停机，连本应不依赖数据库的 test_health_check_returns_ok 和 test_readiness_check_returns_503_when_db_down 都会在 lifespan 阶段直接报错崩溃，失去离线单元测试能力。
+
+修复建议：
+
+在 backend/tests/conftest.py 顶部（导入 app.main 之前）设置 os.environ.setdefault("APP_ENV", "test")，或通过 monkeypatch 隔离；
+
+在 main.py 的 lifespan 中捕获启动期初始化异常并记录清晰日志（或由启动脚本/迁移流程显式调用 seed_service，而非在每次重启都隐式建库写数据）。
+
+2. app/src/router/index.ts:47-54 —— 断网或后端短暂不可达时会直接清空有效 Token 并踢回登录页（High / 移动端边界 Bug）
+
+现状：
+
+TypeScript
+if (!authStore.me) {
+  try {
+    await authStore.fetchMe()
+  } catch {
+    authStore.logout()
+    return { name: 'login', query: { redirect: to.fullPath } }
+  }
+}
 
 
+后果：这是自用手机 App 的高频坑点——你已经登录并持有 7 天有效 JWT，在地铁断网、切 Wi-Fi 或家里电脑/自建后端刚重启时打开 App，fetchMe() 抛出网络超时（非 401），这段 catch 会无差别执行 authStore.logout() 把本地有效 Token 删掉并踢回登录页。后续 Phase 4 引入本地离线 SQLite 时，这段逻辑会直接破坏离线打开体验。
 
+修复建议：真正的 401 失效已由 client.ts 响应拦截器统一登出；路由守卫的 catch 应区分错误类型：仅在 error.response?.status === 401 时登出跳 /login，遇到网络错误或 5xx 时保留 Token、放行进入页面并由首页/全局状态提示「后端离线，点击重试」。
 
-2. type 约束为 expense / income / transfer，且 transfer 时必须有 target_account_id 且 target_account_id != account_id
+二、中优先级问题（边界条件、并发幂等与安全细节）
+3. app/src/stores/auth.ts:24-27 —— login() 在 fetchMe() 失败后残留脏 Token（Medium / 状态一致性 Bug）
 
+现状：loginApi 成功后立即写入 localStorage 和 token.value，再调用 await fetchMe()。如果 fetchMe() 异常，页面停留在 /login 并弹出失败提示，但本地已经存上了 access_token（isAuthenticated 变成 true）。
 
+修复建议：在 login() 的 catch 中若 fetchMe() 失败则清理已写入的 Token（或把 setStoredToken 放到登录流程确认完整成功之后），并在 LoginView.vue 中区分「401 账号密码错误」与「网络不可达/服务端异常」两种提示文案。
 
+4. app/src/views/LoginView.vue:36-37 & app/src/api/client.ts:56-59 —— 登录后 redirect 缺少路径校验，且登录接口 401 触发全局登出回调（Medium / 边界与安全）
 
-3. 联合索引 (user_id, ledger_id, occurred_at) 加速按月分页与汇总
+现状：
 
+LoginView.vue 直接把 route.query.redirect 传给 router.replace(redirect)，未过滤 //... 或 /login 自身路径。
 
+client.ts 响应拦截器对任意 401（包括 POST /api/v1/auth/login 输错密码）都会触发 clearStoredToken() + unauthorizedHandler()。
 
+修复建议：
 
-4. client_tx_id 为 Phase 4 离线记账与支付通知去重做幂等键
+校验 redirect 必须以单个 / 开头且不是 /login（否则回退 '/'）；
 
+在 client.ts 中跳过 /api/v1/auth/login 的 unauthorizedHandler 回调。
 
-budgets	id, ledger_id (FK), category_id (FK, 可空), year_month (varchar 7, 如 2026-11), limit_cents (bigint), 时间戳	PostgreSQL NULL 唯一性避坑：拆成两个部分唯一索引——category_id IS NULL 时 (ledger_id, year_month) 唯一；category_id IS NOT NULL 时 (ledger_id, category_id, year_month) 唯一，防止同月重复建多个总预算；CheckConstraint("limit_cents >= 0")
-二、Phase 1 接口契约（Auth 与冷启动状态）
+5. backend/app/models/transaction.py:31-35 & backend/app/models/budget.py:42 —— 数据库约束存在两处边界缺口（Medium / 数据完整性）
 
-鉴权统一采用 Authorization: Bearer <access_token> 请求头，不依赖 Cookie。
+现状：
 
-接口	方法	鉴权	请求 / 响应要点
-/api/v1/auth/login	POST	公开	请求 { "username": "...", "password": "..." }；校验通过返回 { "access_token", "token_type": "bearer", "expires_in", "user": { "id", "username", "display_name" } }；失败统一返回 401（不区分用户名不存在或密码错误）
-/api/v1/auth/me	GET	需 JWT	返回当前用户信息及 default_ledger_id、account_count、category_count，用于前端启动时验证 Token 有效性并拉取基础上下文
-/api/v1/auth/change-password	POST	需 JWT	请求 { "old_password", "new_password" }（新密码不少于 8 位）；验证旧密码后更新 Argon2 哈希，返回 204
-三、分步实施文件清单与改动思路
-1. 后端：ORM 模型与 Alembic 异步迁移
+Transaction 的 ck_transactions_transfer_target 仅限制了 type == 'transfer' 时必须有合法 target_account_id，但允许 expense / income 流水写入非空 target_account_id，在 Phase 2 写余额原子联动逻辑时容易造成账目歧义。
 
-新建 backend/app/models/base.py：封装 TimestampMixin（UTC 带时区 created_at / updated_at）。
+Budget.year_month 仅限制了 String(7)，没有格式检查（如 "2026-99" 或 "invalid" 均可落库）。
 
-新建 backend/app/models/{user,ledger,account,category,transaction,budget}.py：落地上述 6 张表，并在 backend/app/models/__init__.py 统一导出，确保 Alembic target_metadata = Base.metadata 完整识别。
+修复建议：在下一份 Alembic 迁移中收紧为：
 
-新建 backend/alembic.ini 与 backend/alembic/env.py：
+(type = 'transfer' AND target_account_id IS NOT NULL AND target_account_id != account_id) OR (type != 'transfer' AND target_account_id IS NULL)；
 
-alembic.ini 中不硬编码数据库密码，在 alembic/env.py 里直接读取 settings.DATABASE_URL。
+Budget 增加 CheckConstraint("year_month ~ '^[0-9]{4}-(0[1-9]|1[0-2])$'", name="ck_budgets_year_month_format")。
 
-使用 SQLAlchemy 异步模式（async_engine_from_config + asyncio.run）执行迁移。
+6. backend/app/services/seed_service.py:71-109 & backend/app/api/v1/auth.py:96-110 —— 种子初始化非并发安全 & 改密后旧 JWT 仍有效（Medium / 并发与安全）
 
-运行自动生成命令产出首个迁移脚本 backend/alembic/versions/0001_initial_schema.py。
+并发幂等：seed_service.py 通过先 count() 再批量插入初始化账户和分类；如果多 worker 同时启动，会因缺少唯一索引或行锁导致插入重复账户/分类（单人单 worker 自用风险低，但加上 pg_advisory_xact_lock 或按 (user_id, name) / 系统分类 (type, name) 做唯一约束会更稳健）。
 
-2. 后端：Argon2 + JWT 安全层与幂等种子服务
+改密失效：change_password 修改密码后不会使旧的 7 天有效 JWT 失效；如果后续部署到公网自建服务器，建议在 users 表加一个 token_version（整数，改密时自增）并写入 JWT payload，在 get_current_user 中比对即可零成本实现全端立即踢下线。
 
-新建 backend/app/core/security.py：
+三、遗漏测试清单（backend/tests/test_auth.py）
 
-使用 pwdlib.PasswordHash.recommended() 实现 hash_password() / verify_password()。
+当前 5 个集成用例覆盖了主路径，但以下关键边界尚未覆盖：
 
-使用 PyJWT 实现 create_access_token(user_id) / decode_access_token(token)（校验 exp、sub 与 type == "access"）。
+改密失败分支：旧密码错误应返回 400；新密码少于 8 位（或空白）应返回 422。
 
-新建 backend/app/api/deps.py：基于 HTTPBearer 实现 get_current_user 依赖注入，拦截缺失、伪造、过期 Token 或已停用账号并统一抛 401。
+JWT 异常分支：过期 Token（exp 在过去）、错误 type（非 "access"）、用户被禁用（is_active=False）均应返回 401。
 
-新建 backend/app/services/seed_service.py：
+剩余数据库约束覆盖：
 
-实现幂等的 bootstrap_owner_and_defaults(session)：
+Transaction：amount_cents == 0、自转账（account_id == target_account_id）、转账缺失 target_account_id、普通支出误填 target_account_id（加约束后）；
 
-若无 OWNER_USERNAME，用 .env 中的 OWNER_USERNAME / OWNER_PASSWORD 创建唯一自用账号；
+Budget：负预算（limit_cents < 0）、同账本同月同分类重复预算（category_id IS NOT NULL 分支）；
 
-确保该用户拥有默认账本「日常账本」；
+Ledger：同一用户创建两个 is_default=True 默认账本应被部分唯一索引拦截。
 
-若该用户尚无账户，初始化 4 个常用账户（微信零钱、支付宝、储蓄卡、现金，初始余额均为 0 分）；
+四、加固实施清单与验证命令
 
-若系统预设分类为空，写入 10 个支出分类（餐饮、交通、购物、日用、住房、娱乐、医疗、通讯、学习、其他支出）与 4 个收入分类（工资、奖金、理财、其他收入）。
+建议在开 Phase 2 前先做一个轻量 fix(phase1) 提交收口上述高/中优先级问题：
 
-支持命令行独立运行 python -m app.services.seed_service，同时在 app/main.py 的 lifespan 中仅当 settings.APP_ENV != "test" 时安全执行（避免单测强依赖外部进程）。
+目标文件	改动思路
+backend/tests/conftest.py	顶部设置 os.environ.setdefault("APP_ENV", "test")，确保 test_health.py 不触碰真实开发库
+backend/tests/test_auth.py	补齐改密失败、过期/禁用 Token、零金额/自转账/重复分类预算/重复默认账本等约束测试
+backend/app/models/{transaction,budget}.py	收紧非转账 target_account_id IS NULL 约束与 year_month 正则约束，并生成 0002 小迁移
+app/src/api/client.ts	跳过 /api/v1/auth/login 的 unauthorizedHandler 触发
+app/src/stores/auth.ts	login() 内若 fetchMe() 失败则回滚清空 Token
+app/src/router/index.ts	fetchMe() 捕获非 401 网络异常时保留 Token，不踢回登录页
+app/src/views/LoginView.vue	校验 redirect 仅允许站内非 /login 相对路径，细化 401 与网络错误提示
 
-新建 backend/app/schemas/auth.py 与 backend/app/api/v1/auth.py：实现 3 个鉴权接口并在 backend/app/api/v1/__init__.py 注册路由。
-
-3. 后端：补齐数据库与鉴权集成测试
-
-新建 backend/tests/conftest.py 与 backend/tests/test_auth.py：
-
-复用本地 Docker PostgreSQL（通过事务回滚或独立测试库隔离数据，避免用 SQLite 掩盖 PostgreSQL 的 UUID 和部分唯一索引行为）。
-
-覆盖用例：种子初始化幂等性（执行两次不重复生成数据）、正确/错误凭据登录、/auth/me 携带有效/无效/缺失 Token 的状态码校验、修改密码后旧密码失效且新密码可登录、数据库约束拦截负金额与同月重复总预算。
-
-4. 客户端（Vue 3 + Capacitor）：登录闭环与 401 守卫
-
-修改 app/src/api/client.ts：
-
-导出 getStoredToken / setStoredToken / clearStoredToken。
-
-新增响应拦截器：捕获 401 时自动清空本地 Token 并触发已注册的登出回调（通过回调注册避免 client.ts 与 router 循环引用）。
-
-新建 app/src/api/auth.ts 与 app/src/stores/auth.ts：封装登录、拉取 /auth/me 与退出登录状态管理。
-
-新建 app/src/views/LoginView.vue：
-
-Vant 4 移动端登录表单（账号 + 密码）。
-
-自用 Android 关键体验：在登录页下方折叠提供一个「后端服务器地址」配置入口（复用 setStoredApiBaseUrl 校验逻辑），确保新装 APK 在登录前就能先填入局域网或自建服务器 IP。
-
-修改 app/src/router/index.ts、app/src/App.vue、app/src/views/SettingsView.vue、app/src/views/HomeView.vue：
-
-添加 /login（meta: { public: true }）与全局 router.beforeEach 路由守卫，未登录自动跳转登录页；登录页隐藏底部 van-tabbar。
-
-在「设置」页展示当前登录账号并增加「退出登录」按钮；在「首页」展示默认账本名称与已初始化的账户/分类计数，直观验收闭环。
-
-四、验收与验证命令
-
-实施完成后按以下顺序验证，全部通过即宣告 Phase 1 达标：
+验证命令：
 
 PowerShell
-# 1. 执行数据库迁移与幂等种子初始化（在 backend/ 目录）
+# 1. 应用新增约束迁移并跑后端测试与规范检查
 cd backend
 .\.venv\Scripts\Activate.ps1
 alembic upgrade head
-python -m app.services.seed_service
-# 再次执行验证幂等性（不应报错或产生重复记录）
-python -m app.services.seed_service
-
-# 2. 后端全量测试与代码规范检查
 pytest -v
 ruff check .
 
-# 3. 前端类型检查与生产构建（在 app/ 目录）
+# 2. 停掉后端服务或模拟断网验证：已登录状态下刷新前端页面，应保留 Token 而非被踢回 /login
 cd ..\app
 pnpm typecheck
 pnpm build
 
 
-端到端人工验收点：
+修完这轮小加固后，就可以直接切入 Phase 2（3 秒极速记账闭环：流水增删改查与账户余额原子事务、计算器数字键盘 CalcKeypad.vue、分类图标网格与首页按日分组流水列表）。
 
-浏览器访问 http://localhost:5173，未登录时自动重定向到 /login 且底部导航栏隐藏。
-
-输入错误密码提示登录失败；输入 .env 中的 OWNER_USERNAME / OWNER_PASSWORD 成功后进入首页，首页显示当前账号、默认「日常账本」、4 个账户与 14 个预设分类计数。
-
-刷新页面仍保持登录态；手动清除 localStorage 中的 Token 或点击「设置 → 退出登录」后回到 /login。
-
-你可以直接把这份计划交给本地 Antigravity 实施，完成后把 git diff 贴回给我做独立审查；或者如果你希望由我直接通过批量工具生成 Phase 1 的初始代码文件，告诉我一声即可开建。
+加固完成后，需要我直接给出 Phase 2（极速记账事务与计算器键盘）的详细架构方案吗？
+是

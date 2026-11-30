@@ -14,6 +14,9 @@ const mockEvent = ref<CapturedPaymentEvent | null>(null)
 async function handlePing(): Promise<void> {
   await appStore.pingBackend()
   if (appStore.backendStatus === 'ok') {
+    if (authStore.isAuthenticated && !authStore.me) {
+      await authStore.fetchMe().catch(() => {})
+    }
     showToast(`后端正常，数据库: ${appStore.dbStatus}`)
   } else {
     showToast(`连接失败: ${appStore.lastError}`)
@@ -34,7 +37,12 @@ function handleMockCapture(): void {
       </div>
       <div class="summary-amount">¥ {{ formatCents(0) }}</div>
       <div class="summary-sub">
-        当前账号: {{ authStore.me?.username ?? '-' }} · Phase 1 鉴权闭环已就绪
+        <template v-if="authStore.me">
+          当前账号: {{ authStore.me.username }} · Phase 1 鉴权闭环已就绪
+        </template>
+        <template v-else>
+          后端离线或未同步上下文，已保留本地登录态（点击下方按钮重试）
+        </template>
       </div>
     </div>
 

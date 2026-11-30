@@ -38,7 +38,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_secrets(self) -> "Settings":
-        if self.APP_ENV != "development":
+        if self.APP_ENV not in {"development", "test"}:
             if self.JWT_SECRET_KEY in {
                 "dev-insecure-secret-key-change-me",
                 "change-this-to-a-long-random-secret",

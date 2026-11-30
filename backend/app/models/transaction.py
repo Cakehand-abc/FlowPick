@@ -29,8 +29,9 @@ class Transaction(Base, TimestampMixin):
             name="ck_transactions_type",
         ),
         CheckConstraint(
-            "type != 'transfer' OR "
-            "(target_account_id IS NOT NULL AND target_account_id != account_id)",
+            "(type = 'transfer' AND target_account_id IS NOT NULL "
+            "AND target_account_id != account_id) "
+            "OR (type != 'transfer' AND target_account_id IS NULL)",
             name="ck_transactions_transfer_target",
         ),
         Index("ix_transactions_user_ledger_occurred", "user_id", "ledger_id", "occurred_at"),
