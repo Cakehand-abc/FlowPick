@@ -13,6 +13,7 @@ import {
   type TrendMonthPoint,
 } from '@/api/analytics'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
+import { formatYearMonthTitle, getBudgetColor } from '@/utils/formatters'
 import { resolveCategoryIcon } from '@/utils/icons'
 import { formatCents } from '@/utils/money'
 
@@ -34,10 +35,7 @@ let dailyChart: echarts.ECharts | null = null
 let trendChart: echarts.ECharts | null = null
 let reqSeq = 0
 
-const formattedMonthTitle = computed(() => {
-  const [y, m] = store.yearMonth.split('-')
-  return `${y}年${m}月`
-})
+const formattedMonthTitle = computed(() => formatYearMonthTitle(store.yearMonth))
 
 const activeCategoryList = computed(() => {
   if (!monthlyStats.value) {
@@ -47,16 +45,6 @@ const activeCategoryList = computed(() => {
     ? monthlyStats.value.expense_by_category
     : monthlyStats.value.income_by_category
 })
-
-function budgetColor(status: BudgetProgressOut['status']): string {
-  if (status === 'exceeded') {
-    return '#f5222d'
-  }
-  if (status === 'warning') {
-    return '#fa8c16'
-  }
-  return '#1677ff'
-}
 
 function renderPieChart(): void {
   if (!pieEl.value) {
@@ -233,12 +221,12 @@ onBeforeUnmount(() => {
         </div>
         <van-progress
           :percentage="Math.min(100, totalBudget.usage_percent)"
-          :color="budgetColor(totalBudget.status)"
+          :color="getBudgetColor(totalBudget.status)"
           :pivot-text="`${totalBudget.usage_percent}%`"
           stroke-width="8"
           style="margin-top: 10px"
         />
-        <div class="budget-hint" :style="{ color: budgetColor(totalBudget.status) }">
+        <div class="budget-hint" :style="{ color: getBudgetColor(totalBudget.status) }">
           {{
             totalBudget.status === 'exceeded'
               ? `已超支 ¥${formatCents(Math.abs(totalBudget.remaining_cents))}`

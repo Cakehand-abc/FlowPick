@@ -1,7 +1,7 @@
 import re
 import uuid
 from collections.abc import Iterable
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime
 
 from fastapi import HTTPException, status
 from sqlalchemy import case, func, or_, select
@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from app.core.constants import SHANGHAI_TZ
 from app.models.account import Account
 from app.models.category import Category
 from app.models.ledger import Ledger
@@ -21,7 +22,6 @@ from app.schemas.transaction import (
     TransactionUpdate,
 )
 
-SHANGHAI_TZ = timezone(timedelta(hours=8), name="Asia/Shanghai")
 _YEAR_MONTH_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
 
 
@@ -168,25 +168,13 @@ def _apply_delta(
         accounts_map[target_account_id].balance_cents += sign * amount_cents
 
 
-async def _build_transaction_out(db: AsyncSession, tx: Transaction) -> TransactionOut:
-    src_acc = aliased(Account)
-    dst_acc = aliased(Account)
-    row = (
-        await db.execute(
-            select(
-                Transaction,
-                Category.name.label("category_name"),
-                Category.icon.label("category_icon"),
-                src_acc.name.label("account_name"),
-                dst_acc.name.label("target_account_name"),
-            )
-            .join(src_acc, Transaction.account_id == src_acc.id)
-            .outerjoin(dst_acc, Transaction.target_account_id == dst_acc.id)
-            .outerjoin(Category, Transaction.category_id == Category.id)
-            .where(Transaction.id == tx.id)
-        )
-    ).one()
-    tx_obj, cat_name, cat_icon, acc_name, target_acc_name = row
+def _row_to_transaction_out(
+    tx_obj: Transaction,
+    cat_name: str | None,
+    cat_icon: str | None,
+    acc_name: str,
+    target_acc_name: str | None,
+) -> TransactionOut:
     return TransactionOut(
         id=tx_obj.id,
         client_tx_id=tx_obj.client_tx_id,
@@ -207,6 +195,27 @@ async def _build_transaction_out(db: AsyncSession, tx: Transaction) -> Transacti
         account_name=acc_name,
         target_account_name=target_acc_name,
     )
+
+
+async def _build_transaction_out(db: AsyncSession, tx: Transaction) -> TransactionOut:
+    src_acc = aliased(Account)
+    dst_acc = aliased(Account)
+    row = (
+        await db.execute(
+            select(
+                Transaction,
+                Category.name.label("category_name"),
+                Category.icon.label("category_icon"),
+                src_acc.name.label("account_name"),
+                dst_acc.name.label("target_account_name"),
+            )
+            .join(src_acc, Transaction.account_id == src_acc.id)
+            .outerjoin(dst_acc, Transaction.target_account_id == dst_acc.id)
+            .outerjoin(Category, Transaction.category_id == Category.id)
+            .where(Transaction.id == tx.id)
+        )
+    ).one()
+    return _row_to_transaction_out(*row)
 
 
 async def _get_existing_by_client_tx_id(
@@ -258,24 +267,41 @@ async def create_transaction(
         occurred_at=payload.occurred_at or datetime.now(UTC),
         note=payload.note.strip(),
     )
-    db.add(tx)
-    _apply_delta(
-        accounts_map,
-        tx.type,
-        tx.amount_cents,
-        tx.account_id,
-        tx.target_account_id,
-    )
 
     try:
         if auto_commit:
+            db.add(tx)
+            _apply_delta(
+                accounts_map,
+                tx.type,
+                tx.amount_cents,
+                tx.account_id,
+                tx.target_account_id,
+            )
             await db.commit()
         else:
             async with db.begin_nested():
+                db.add(tx)
+                _apply_delta(
+                    accounts_map,
+                    tx.type,
+                    tx.amount_cents,
+                    tx.account_id,
+                    tx.target_account_id,
+                )
                 await db.flush()
     except IntegrityError as exc:
         if auto_commit:
             await db.rollback()
+        else:
+            _apply_delta(
+                accounts_map,
+                tx.type,
+                tx.amount_cents,
+                tx.account_id,
+                tx.target_account_id,
+                reverse=True,
+            )
         race_existing = await _get_existing_by_client_tx_id(db, payload.client_tx_id)
         if race_existing is not None:
             if race_existing.user_id != user_id:
@@ -531,29 +557,7 @@ async def list_transactions(
         )
     ).all()
 
-    items = [
-        TransactionOut(
-            id=tx_obj.id,
-            client_tx_id=tx_obj.client_tx_id,
-            ledger_id=tx_obj.ledger_id,
-            user_id=tx_obj.user_id,
-            account_id=tx_obj.account_id,
-            target_account_id=tx_obj.target_account_id,
-            category_id=tx_obj.category_id,
-            type=tx_obj.type,
-            amount_cents=tx_obj.amount_cents,
-            occurred_at=tx_obj.occurred_at,
-            note=tx_obj.note,
-            is_deleted=tx_obj.is_deleted,
-            created_at=tx_obj.created_at,
-            updated_at=tx_obj.updated_at,
-            category_name=cat_name,
-            category_icon=cat_icon,
-            account_name=acc_name,
-            target_account_name=target_acc_name,
-        )
-        for tx_obj, cat_name, cat_icon, acc_name, target_acc_name in rows
-    ]
+    items = [_row_to_transaction_out(*row) for row in rows]
 
     return TransactionListResponse(
         year_month=resolved_ym,

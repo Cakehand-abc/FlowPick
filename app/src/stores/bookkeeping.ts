@@ -17,14 +17,9 @@ import {
   type TransactionUpdatePayload,
 } from '@/api/bookkeeping'
 
-const LAST_ACCOUNT_KEY = 'flowpick_last_account_id'
+import { getShanghaiYearMonth } from '@/utils/formatters'
 
-function getCurrentYearMonth(): string {
-  const now = new Date()
-  const y = now.getFullYear()
-  const m = String(now.getMonth() + 1).padStart(2, '0')
-  return `${y}-${m}`
-}
+const LAST_ACCOUNT_KEY = 'flowpick_last_account_id'
 
 function shiftYearMonth(ym: string, deltaMonths: number): string {
   const [yStr, mStr] = ym.split('-')
@@ -33,7 +28,7 @@ function shiftYearMonth(ym: string, deltaMonths: number): string {
 }
 
 export const useBookkeepingStore = defineStore('bookkeeping', () => {
-  const yearMonth = ref<string>(getCurrentYearMonth())
+  const yearMonth = ref<string>(getShanghaiYearMonth())
   const accounts = ref<AccountItem[]>([])
   const totalBalanceCents = ref<number>(0)
   const categories = ref<CategoryItem[]>([])

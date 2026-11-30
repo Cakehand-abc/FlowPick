@@ -4,6 +4,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.core.constants import MAX_AMOUNT_CENTS
+
 AccountType = Literal["wechat", "alipay", "bank", "cash", "credit", "other"]
 _CARD_LAST4_RE = re.compile(r"^\d{4}$")
 
@@ -22,7 +24,7 @@ def _normalize_card_last4(value: str | None) -> str | None:
 class AccountCreate(BaseModel):
     name: str = Field(min_length=1, max_length=64)
     type: AccountType
-    balance_cents: int = Field(default=0, ge=-9_999_999_999, le=9_999_999_999)
+    balance_cents: int = Field(default=0, ge=-MAX_AMOUNT_CENTS, le=MAX_AMOUNT_CENTS)
     card_last4: str | None = None
     sort_order: int = 0
 

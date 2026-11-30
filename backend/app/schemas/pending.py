@@ -1,21 +1,13 @@
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.core.constants import MAX_AMOUNT_CENTS, normalize_to_utc
+
 PendingSource = Literal["email_imap", "android_notify", "manual_import"]
 PendingStatus = Literal["pending", "confirmed", "ignored", "merged"]
 TransactionType = Literal["expense", "income", "transfer"]
-
-_SHANGHAI_TZ = timezone(timedelta(hours=8), name="Asia/Shanghai")
-
-
-def _normalize_dt(v: datetime | None) -> datetime | None:
-    if v is None:
-        return None
-    if v.tzinfo is None:
-        return v.replace(tzinfo=_SHANGHAI_TZ).astimezone(UTC)
-    return v.astimezone(UTC)
 
 
 class PendingIngestRequest(BaseModel):
@@ -28,7 +20,7 @@ class PendingIngestRequest(BaseModel):
     @field_validator("occurred_at")
     @classmethod
     def normalize_occurred_at(cls, v: datetime | None) -> datetime | None:
-        return _normalize_dt(v)
+        return normalize_to_utc(v)
 
 
 class PendingConfirmRequest(BaseModel):
@@ -36,14 +28,17 @@ class PendingConfirmRequest(BaseModel):
     category_id: int | None = None
     target_account_id: int | None = None
     type: TransactionType | None = None
-    amount_cents: int | None = Field(default=None, gt=0, le=9_999_999_999)
+    amount_cents: int | None = Field(default=None, gt=0, le=MAX_AMOUNT_CENTS)
     occurred_at: datetime | None = None
     note: str | None = Field(default=None, max_length=255)
+    create_new_category: bool = False
+    new_category_name: str | None = Field(default=None, min_length=1, max_length=32)
+    new_category_icon: str | None = Field(default=None, min_length=1, max_length=64)
 
     @field_validator("occurred_at")
     @classmethod
     def normalize_occurred_at(cls, v: datetime | None) -> datetime | None:
-        return _normalize_dt(v)
+        return normalize_to_utc(v)
 
 
 class PendingTransactionOut(BaseModel):
@@ -70,6 +65,11 @@ class PendingTransactionOut(BaseModel):
     raw_excerpt: str
     confirmed_tx_id: int | None
     merged_into_id: int | None
+    classification_source: str
+    classification_confidence: int
+    classification_reason: str
+    suggested_new_category_name: str | None = None
+    suggested_new_category_icon: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -94,3 +94,18 @@ class EmailSyncTriggerOut(BaseModel):
     created: int
     merged: int
     skipped: int
+
+
+class MerchantRuleOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    tx_type: str
+    pattern: str
+    match_type: str
+    category_id: int
+    category_name: str | None = None
+    category_icon: str | None = None
+    hit_count: int
+    source: str
+    last_used_at: datetime

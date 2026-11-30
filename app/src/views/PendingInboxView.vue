@@ -30,7 +30,22 @@ const mockBody = ref('您尾号8848的信用卡于2026-11-30 12:30:00消费人�
 const selectedAccounts = ref<Record<number, number>>({})
 const selectedCategories = ref<Record<number, number | null>>({})
 const editedNotes = ref<Record<number, string>>({})
+const adoptNewCategory = ref<Record<number, boolean>>({})
 const processingIds = ref<Record<number, boolean>>({})
+
+function sourceBadgeText(item: PendingTransactionItem): string {
+  const pct = Math.round(item.classification_confidence / 100)
+  if (item.classification_source === 'user_rule') {
+    return `个人规则 ${pct}%`
+  }
+  if (item.classification_source === 'llm_tool' || item.classification_source === 'llm_escalated') {
+    return `AI ${pct}%`
+  }
+  if (item.classification_source === 'builtin_keyword') {
+    return `内置规则 ${pct}%`
+  }
+  return '默认兜底'
+}
 
 function formatLocalTime(iso: string): string {
   const d = new Date(iso)
@@ -60,6 +75,9 @@ async function loadData(): Promise<void> {
       }
       if (editedNotes.value[item.id] === undefined) {
         editedNotes.value[item.id] = item.merchant
+      }
+      if (adoptNewCategory.value[item.id] === undefined) {
+        adoptNewCategory.value[item.id] = false
       }
     }
   } catch {
@@ -106,13 +124,25 @@ async function handleConfirm(item: PendingTransactionItem): Promise<void> {
   }
   processingIds.value[item.id] = true
   try {
+    const createNew = Boolean(
+      adoptNewCategory.value[item.id] && item.suggested_new_category_name,
+    )
     await confirmPendingApi(item.id, {
       account_id: accountId,
-      category_id: selectedCategories.value[item.id] ?? item.suggested_category_id,
+      category_id: createNew
+        ? null
+        : (selectedCategories.value[item.id] ?? item.suggested_category_id),
       note: editedNotes.value[item.id] ?? item.merchant,
+      create_new_category: createNew,
+      new_category_name: createNew ? item.suggested_new_category_name : null,
+      new_category_icon: createNew ? item.suggested_new_category_icon : null,
     })
     showToast('已确认入账')
-    await Promise.all([loadData(), store.loadAll()])
+    if (createNew) {
+      await Promise.all([loadData(), store.loadAll(), store.loadCategories()])
+    } else {
+      await Promise.all([loadData(), store.loadAll()])
+    }
   } catch {
     showToast('确认入账失败')
   } finally {
@@ -177,6 +207,7 @@ onMounted(async () => {
             {{ item.source === 'email_imap' ? '银行邮件' : item.source === 'android_notify' ? '手机通知' : '模拟导入' }}
           </van-tag>
           <van-tag v-if="item.card_last4" type="warning" plain>尾号 *{{ item.card_last4 }}</van-tag>
+          <van-tag type="success" plain>{{ sourceBadgeText(item) }}</van-tag>
         </div>
         <div class="card-amount" :class="{ 'card-amount--inc': item.type === 'income' }">
           {{ item.type === 'income' ? '+' : '-' }}¥ {{ formatCents(item.amount_cents) }}
@@ -185,7 +216,15 @@ onMounted(async () => {
 
       <div class="card-title">{{ item.merchant || item.raw_subject || '未知商户' }}</div>
       <div class="card-time">{{ formatLocalTime(item.occurred_at) }}</div>
+      <div v-if="item.classification_reason" class="card-reason">
+        分类依据：{{ item.classification_reason }}
+      </div>
       <div class="card-sub">{{ item.raw_excerpt }}</div>
+
+      <div v-if="item.suggested_new_category_name" class="new-cat-banner">
+        <span>AI 建议新建分类「{{ item.suggested_new_category_name }}」</span>
+        <van-switch v-model="adoptNewCategory[item.id]" size="18" />
+      </div>
 
       <input
         v-model="editedNotes[item.id]"
@@ -313,6 +352,25 @@ onMounted(async () => {
   font-size: 11px;
   color: #4e5969;
   margin-top: 2px;
+}
+
+.card-reason {
+  font-size: 11px;
+  color: #1677ff;
+  margin-top: 4px;
+}
+
+.new-cat-banner {
+  margin-top: 8px;
+  background: #f0f7ff;
+  border: 1px solid #bae0ff;
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: #0958d9;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
 }
 
 .note-input {

@@ -5,7 +5,6 @@ import { showToast } from 'vant'
 
 import { downloadTransactionsCsv } from '@/api/analytics'
 import { changePasswordApi } from '@/api/auth'
-import { getStoredApiBaseUrl, getStoredToken } from '@/api/client'
 import { ingestPendingApi } from '@/api/pending'
 import { paymentBridge } from '@/native/paymentBridge'
 import { useAppStore } from '@/stores/app'
@@ -24,7 +23,7 @@ const oldPassword = ref('')
 const newPassword = ref('')
 const changingPwd = ref(false)
 const notifyGranted = ref(false)
-const bgUploadEnabled = ref(localStorage.getItem('flowpick_bg_upload') === '1')
+const bgUploadEnabled = ref(paymentBridge.getBgUploadEnabled())
 
 async function refreshNotifyPermission(): Promise<void> {
   notifyGranted.value = await paymentBridge.checkPermission()
@@ -32,12 +31,8 @@ async function refreshNotifyPermission(): Promise<void> {
 
 async function handleToggleBgUpload(val: boolean): Promise<void> {
   bgUploadEnabled.value = val
-  localStorage.setItem('flowpick_bg_upload', val ? '1' : '0')
-  await paymentBridge.syncAuthConfig({
-    apiBaseUrl: getStoredApiBaseUrl(),
-    accessToken: getStoredToken(),
-    backgroundUploadEnabled: val,
-  })
+  paymentBridge.setBgUploadEnabled(val)
+  await paymentBridge.syncStoredAuthConfig({ backgroundUploadEnabled: val })
   showToast(val ? '已开启后台直报' : '已关闭后台直报')
 }
 

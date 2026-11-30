@@ -1,15 +1,17 @@
 <script setup lang="ts">
 import type { PluginListenerHandle } from '@capacitor/core'
-import { computed, onBeforeUnmount, onMounted } from 'vue'
+import { computed, onBeforeUnmount, onMounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
 import { ingestPendingApi } from '@/api/pending'
 import { paymentBridge, type CapturedPaymentEvent } from '@/native/paymentBridge'
 import { useAuthStore } from '@/stores/auth'
+import { useBookkeepingStore } from '@/stores/bookkeeping'
 import { isRetryableNetworkError, useOfflineQueueStore } from '@/stores/offlineQueue'
 
 const route = useRoute()
 const authStore = useAuthStore()
+const bookkeepingStore = useBookkeepingStore()
 const offlineStore = useOfflineQueueStore()
 const showTabbar = computed(() => !route.meta.public && !route.meta.hideTabbar)
 
@@ -28,9 +30,11 @@ async function handleCapturedEvent(evt: CapturedPaymentEvent): Promise<void> {
   }
   try {
     await ingestPendingApi(payload)
+    await paymentBridge.removePendingEvent(evt.externalId)
   } catch (err) {
     if (isRetryableNetworkError(err)) {
       offlineStore.enqueuePending(payload)
+      await paymentBridge.removePendingEvent(evt.externalId)
     }
   }
 }
@@ -43,7 +47,14 @@ async function syncForeground(): Promise<void> {
   for (const evt of drained) {
     await handleCapturedEvent(evt)
   }
-  await offlineStore.flush()
+  const res = await offlineStore.flush()
+  if (res.synced > 0) {
+    void bookkeepingStore.loadAll()
+  }
+}
+
+function handleOnline(): void {
+  void syncForeground()
 }
 
 function handleVisibilityChange(): void {
@@ -52,19 +63,30 @@ function handleVisibilityChange(): void {
   }
 }
 
+watch(
+  () => authStore.isAuthenticated,
+  (isAuthed, wasAuthed) => {
+    if (isAuthed && !wasAuthed) {
+      void syncForeground()
+    }
+  },
+)
+
 onMounted(async () => {
+  if (authStore.isAuthenticated) {
+    void paymentBridge.syncStoredAuthConfig()
+  }
   listenerHandle = await paymentBridge.onPaymentCaptured((evt) => {
     void handleCapturedEvent(evt)
   })
-  window.addEventListener('online', () => {
-    void syncForeground()
-  })
+  window.addEventListener('online', handleOnline)
   document.addEventListener('visibilitychange', handleVisibilityChange)
   await syncForeground()
 })
 
 onBeforeUnmount(() => {
   void listenerHandle?.remove()
+  window.removeEventListener('online', handleOnline)
   document.removeEventListener('visibilitychange', handleVisibilityChange)
 })
 </script>

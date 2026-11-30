@@ -9,6 +9,7 @@ import { fetchPendingListApi } from '@/api/pending'
 import { useAuthStore } from '@/stores/auth'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
 import { useOfflineQueueStore } from '@/stores/offlineQueue'
+import { formatYearMonthTitle, getBudgetColor, toShanghaiDateKey } from '@/utils/formatters'
 import { resolveAccountIcon, resolveCategoryIcon } from '@/utils/icons'
 import { formatCents } from '@/utils/money'
 
@@ -18,16 +19,7 @@ const store = useBookkeepingStore()
 const offlineStore = useOfflineQueueStore()
 const totalBudget = ref<BudgetProgressOut | null>(null)
 const pendingCount = ref<number>(0)
-
-function budgetColor(status: BudgetProgressOut['status']): string {
-  if (status === 'exceeded') {
-    return '#f5222d'
-  }
-  if (status === 'warning') {
-    return '#fa8c16'
-  }
-  return '#1677ff'
-}
+const showFailedPopup = ref(false)
 
 async function loadBudgetBar(): Promise<void> {
   try {
@@ -47,10 +39,7 @@ async function loadPendingCount(): Promise<void> {
   }
 }
 
-const formattedMonthTitle = computed(() => {
-  const [y, m] = store.yearMonth.split('-')
-  return `${y}年${m}月`
-})
+const formattedMonthTitle = computed(() => formatYearMonthTitle(store.yearMonth))
 
 interface DayGroup {
   dateKey: string
@@ -58,16 +47,6 @@ interface DayGroup {
   expenseCents: number
   incomeCents: number
   items: TransactionItem[]
-}
-
-function toShanghaiDateKey(iso: string): string {
-  const d = new Date(iso)
-  const utcMs = d.getTime() + d.getTimezoneOffset() * 60_000
-  const bjt = new Date(utcMs + 8 * 3_600_000)
-  const y = bjt.getFullYear()
-  const m = String(bjt.getMonth() + 1).padStart(2, '0')
-  const day = String(bjt.getDate()).padStart(2, '0')
-  return `${y}-${m}-${day}`
 }
 
 function formatDayLabel(dateKey: string): string {
@@ -238,13 +217,13 @@ onMounted(async () => {
       <template v-if="totalBudget">
         <div class="budget-mini-top">
           <span>本月预算 ¥{{ formatCents(totalBudget.spent_cents) }} / ¥{{ formatCents(totalBudget.limit_cents) }}</span>
-          <span :style="{ color: budgetColor(totalBudget.status), fontWeight: 600 }">
+          <span :style="{ color: getBudgetColor(totalBudget.status), fontWeight: 600 }">
             {{ totalBudget.usage_percent }}%
           </span>
         </div>
         <van-progress
           :percentage="Math.min(100, totalBudget.usage_percent)"
-          :color="budgetColor(totalBudget.status)"
+          :color="getBudgetColor(totalBudget.status)"
           :show-pivot="false"
           stroke-width="6"
           style="margin-top: 6px"
@@ -270,6 +249,42 @@ onMounted(async () => {
       <span>有 {{ offlineStore.pendingCount }} 笔离线记录待同步</span>
       <span>{{ offlineStore.syncing ? '同步中...' : '立即同步 ›' }}</span>
     </div>
+
+    <div
+      v-if="offlineStore.failedItems.length > 0"
+      class="failed-banner"
+      @click="showFailedPopup = true"
+    >
+      <span>有 {{ offlineStore.failedItems.length }} 笔离线记录同步失败</span>
+      <span>查看详情 ›</span>
+    </div>
+
+    <van-popup v-model:show="showFailedPopup" position="bottom" round>
+      <div style="padding: 16px">
+        <div style="font-size: 16px; font-weight: 600; text-align: center; margin-bottom: 12px">
+          离线同步失败记录
+        </div>
+        <van-cell-group inset>
+          <van-cell
+            v-for="f in offlineStore.failedItems"
+            :key="f.id"
+            :title="f.kind === 'create_transaction' ? '记账同步失败' : '通知上报失败'"
+            :label="f.error || '业务校验未通过'"
+          />
+        </van-cell-group>
+        <div style="padding-top: 14px">
+          <van-button
+            type="danger"
+            plain
+            block
+            round
+            @click="offlineStore.clearFailed(); showFailedPopup = false"
+          >
+            一键清除失败记录
+          </van-button>
+        </div>
+      </div>
+    </van-popup>
 
     <div class="filter-bar">
       <van-search
@@ -476,6 +491,21 @@ onMounted(async () => {
   background: #e8f3ff;
   color: #1677ff;
   border: 1px solid #91caff;
+  border-radius: 12px;
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  cursor: pointer;
+}
+
+.failed-banner {
+  margin-top: 10px;
+  background: #fff1f0;
+  color: #cf1322;
+  border: 1px solid #ffa39e;
   border-radius: 12px;
   padding: 10px 14px;
   font-size: 13px;

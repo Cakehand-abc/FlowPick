@@ -1,4 +1,5 @@
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -43,6 +44,8 @@ class Settings(BaseSettings):
     LLM_API_BASE_URL: str = ""
     LLM_API_KEY: str = ""
     LLM_MODEL: str = ""
+    CLASSIFIER_MODE: Literal["rules_first", "llm_first"] = "rules_first"
+    LLM_CLASSIFY_TIMEOUT_SECONDS: float = 10.0
 
     @property
     def cors_origin_list(self) -> list[str]:

@@ -27,14 +27,35 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
     private static final Set<String> ALLOWED_PACKAGES = new HashSet<>(Arrays.asList(
         "com.tencent.mm",
         "com.eg.android.AlipayGphone",
-        "cmb.pb",
+        "com.unionpay",
         "com.icbc",
         "com.chinamworld.main",
-        "com.android.bankabc"
+        "com.android.bankabc",
+        "com.chinamworld.bocmbci",
+        "com.bankcomm.Bankcomm",
+        "com.yitong.mbank.psbc",
+        "cmb.pb",
+        "com.cmbchina.ccd.pluto.cmbActivity",
+        "cn.com.spdb.mobilebank.per",
+        "com.ecitic.bank.mobile",
+        "com.pingan.paces.ccms",
+        "com.pingan.pocketbank",
+        "com.cebbank.mobile.cemb",
+        "cn.com.cmbc.newmbank",
+        "com.cib.cibmb",
+        "com.cgbchina.xpt"
     ));
 
     private static final List<String> PAYMENT_KEYWORDS = Arrays.asList(
-        "微信支付", "付款", "收款", "已支付", "消费", "支出", "入账", "转账", "余额宝"
+        "微信支付", "付款", "收款", "已支付", "支付", "消费", "支出", "扣款",
+        "入账", "存入", "转出", "转入", "转账", "动账", "变动", "交易",
+        "退款", "代发", "还款", "余额宝", "银联"
+    );
+
+    private static final List<String> EXCLUDE_KEYWORDS = Arrays.asList(
+        "验证码", "校验码", "动态密码", "立减", "满减", "抽奖", "领券",
+        "优惠券", "积分", "年化", "额度", "账单已出", "最后还款日",
+        "还款提醒", "即将到期"
     );
 
     private static final Pattern AMOUNT_PATTERN = Pattern.compile("\\d+(?:\\.\\d{1,2})?");
@@ -70,7 +91,9 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
 
         String combined = rawTitle + " " + rawText;
 
-        if (!containsPaymentKeyword(combined) || !AMOUNT_PATTERN.matcher(combined).find()) {
+        if (containsExcludedKeyword(combined)
+            || !containsPaymentKeyword(combined)
+            || !AMOUNT_PATTERN.matcher(combined).find()) {
             return;
         }
 
@@ -96,7 +119,8 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
             PaymentCaptureStore.enqueueEvent(this, event);
             PaymentNotificationPlugin.emitEventIfActive(event);
 
-            if (PaymentCaptureStore.isBackgroundUploadEnabled(this)) {
+            if (!PaymentNotificationPlugin.isActive()
+                && PaymentCaptureStore.isBackgroundUploadEnabled(this)) {
                 uploadInBackground(externalId, rawTitle, rawText, capturedAt);
             }
         } catch (Exception ignored) {
@@ -107,6 +131,15 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         return title.contains("微信支付")
             || title.contains("微信收款助手")
             || title.contains("服务通知");
+    }
+
+    private boolean containsExcludedKeyword(String text) {
+        for (String kw : EXCLUDE_KEYWORDS) {
+            if (text.contains(kw)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean containsPaymentKeyword(String text) {

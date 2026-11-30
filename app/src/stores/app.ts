@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 
-import { getStoredApiBaseUrl, getStoredToken, setStoredApiBaseUrl } from '@/api/client'
+import { getStoredApiBaseUrl, setStoredApiBaseUrl } from '@/api/client'
 import { fetchHealth, fetchReadiness } from '@/api/system'
 import { paymentBridge } from '@/native/paymentBridge'
 
@@ -14,11 +14,7 @@ export const useAppStore = defineStore('app', () => {
   function updateApiBaseUrl(url: string): void {
     setStoredApiBaseUrl(url)
     apiBaseUrl.value = getStoredApiBaseUrl()
-    void paymentBridge.syncAuthConfig({
-      apiBaseUrl: apiBaseUrl.value,
-      accessToken: getStoredToken(),
-      backgroundUploadEnabled: localStorage.getItem('flowpick_bg_upload') === '1',
-    })
+    void paymentBridge.syncStoredAuthConfig({ apiBaseUrl: apiBaseUrl.value })
   }
 
   async function pingBackend(): Promise<void> {

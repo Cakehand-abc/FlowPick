@@ -179,7 +179,8 @@ async def sync_user_mailbox(db: AsyncSession, user_id: int) -> EmailSyncTriggerO
         if state is None:
             state = EmailSyncState(user_id=user_id, mailbox="INBOX", last_uid=0)
             db.add(state)
-            await db.flush()
+            await db.commit()
+            await db.refresh(state)
 
         try:
             new_uid, new_uv, messages = await asyncio.to_thread(

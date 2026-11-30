@@ -1,7 +1,9 @@
+import { MAX_AMOUNT_CENTS } from './money.ts'
+
 const MAX_EXPR_LEN = 40
 const MAX_INT_DIGITS = 8
 const MAX_DEC_DIGITS = 2
-export const MAX_CALC_CENTS = 9_999_999_999
+export const MAX_CALC_CENTS = MAX_AMOUNT_CENTS
 
 export type CalcEvalResult =
   | { ok: true; cents: number; formatted: string }

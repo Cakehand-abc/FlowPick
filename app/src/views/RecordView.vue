@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import axios from 'axios'
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'vant'
@@ -212,8 +213,12 @@ async function handleSubmit(cents: number): Promise<void> {
         occurred_at: occurredAtIso,
         note: note.value.trim(),
       })
-      showToast('当前离线，已暂存本地队列，联网后自动同步')
-      await router.replace('/')
+      if (axios.isAxiosError(err) && err.response?.status === 401) {
+        showToast('登录已过期，账单已暂存本地队列，重新登录后自动同步')
+      } else {
+        showToast('当前离线，已暂存本地队列，联网后自动同步')
+        await router.replace('/')
+      }
     } else {
       showToast('保存失败，请检查网络或表单内容')
     }

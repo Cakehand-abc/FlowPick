@@ -6,6 +6,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     String,
     Text,
     text,
@@ -112,3 +113,20 @@ class PendingTransaction(Base, TimestampMixin):
         ForeignKey("pending_transactions.id", ondelete="SET NULL"),
         nullable=True,
     )
+    classification_source: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        server_default=text("'fallback'"),
+    )
+    classification_confidence: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("0"),
+    )
+    classification_reason: Mapped[str] = mapped_column(
+        String(255),
+        nullable=False,
+        server_default=text("''"),
+    )
+    suggested_new_category_name: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    suggested_new_category_icon: Mapped[str | None] = mapped_column(String(64), nullable=True)

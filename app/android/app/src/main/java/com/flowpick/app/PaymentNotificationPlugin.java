@@ -35,6 +35,10 @@ public class PaymentNotificationPlugin extends Plugin {
         super.handleOnDestroy();
     }
 
+    public static boolean isActive() {
+        return activeInstance != null;
+    }
+
     public static void emitEventIfActive(JSONObject event) {
         if (activeInstance == null) {
             return;
@@ -96,5 +100,12 @@ public class PaymentNotificationPlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("events", arr);
         call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void removePendingEvent(PluginCall call) {
+        String externalId = call.getString("externalId", "");
+        PaymentCaptureStore.removeByExternalId(getContext(), externalId);
+        call.resolve();
     }
 }

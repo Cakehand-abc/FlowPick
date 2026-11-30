@@ -1,26 +1,19 @@
 import uuid
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.core.constants import MAX_AMOUNT_CENTS, normalize_to_utc
+
 TransactionType = Literal["expense", "income", "transfer"]
-_SHANGHAI_TZ = timezone(timedelta(hours=8), name="Asia/Shanghai")
-
-
-def _normalize_occurred_at(value: datetime | None) -> datetime | None:
-    if value is None:
-        return None
-    if value.tzinfo is None:
-        return value.replace(tzinfo=_SHANGHAI_TZ).astimezone(UTC)
-    return value.astimezone(UTC)
 
 
 class TransactionCreate(BaseModel):
     client_tx_id: uuid.UUID
     ledger_id: int | None = None
     type: TransactionType
-    amount_cents: int = Field(gt=0, le=9_999_999_999)
+    amount_cents: int = Field(gt=0, le=MAX_AMOUNT_CENTS)
     account_id: int
     target_account_id: int | None = None
     category_id: int | None = None
@@ -30,7 +23,7 @@ class TransactionCreate(BaseModel):
     @field_validator("occurred_at")
     @classmethod
     def normalize_occurred_at(cls, v: datetime | None) -> datetime | None:
-        return _normalize_occurred_at(v)
+        return normalize_to_utc(v)
 
     @model_validator(mode="after")
     def validate_type_relations(self) -> "TransactionCreate":
@@ -52,7 +45,7 @@ class TransactionCreate(BaseModel):
 class TransactionUpdate(BaseModel):
     ledger_id: int | None = None
     type: TransactionType | None = None
-    amount_cents: int | None = Field(default=None, gt=0, le=9_999_999_999)
+    amount_cents: int | None = Field(default=None, gt=0, le=MAX_AMOUNT_CENTS)
     account_id: int | None = None
     target_account_id: int | None = None
     category_id: int | None = None
@@ -62,7 +55,7 @@ class TransactionUpdate(BaseModel):
     @field_validator("occurred_at")
     @classmethod
     def normalize_occurred_at(cls, v: datetime | None) -> datetime | None:
-        return _normalize_occurred_at(v)
+        return normalize_to_utc(v)
 
 
 class TransactionOut(BaseModel):

@@ -10,6 +10,7 @@ import {
   type BudgetProgressOut,
 } from '@/api/analytics'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
+import { formatYearMonthTitle, getBudgetColor } from '@/utils/formatters'
 import { resolveCategoryIcon } from '@/utils/icons'
 import { formatCents, yuanToCents } from '@/utils/money'
 
@@ -24,20 +25,7 @@ const showCatModal = ref(false)
 const selectedCatId = ref<number | null>(null)
 const catLimitInput = ref('')
 
-const formattedMonthTitle = computed(() => {
-  const [y, m] = store.yearMonth.split('-')
-  return `${y}年${m}月`
-})
-
-function budgetColor(status: BudgetProgressOut['status']): string {
-  if (status === 'exceeded') {
-    return '#f5222d'
-  }
-  if (status === 'warning') {
-    return '#fa8c16'
-  }
-  return '#1677ff'
-}
+const formattedMonthTitle = computed(() => formatYearMonthTitle(store.yearMonth))
 
 async function loadBudgets(): Promise<boolean> {
   try {
@@ -166,7 +154,7 @@ onMounted(async () => {
       <div v-if="totalBudget" style="padding: 0 16px 14px">
         <van-progress
           :percentage="Math.min(100, totalBudget.usage_percent)"
-          :color="budgetColor(totalBudget.status)"
+          :color="getBudgetColor(totalBudget.status)"
           :pivot-text="`${totalBudget.usage_percent}%`"
           stroke-width="8"
         />

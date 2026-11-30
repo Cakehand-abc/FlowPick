@@ -2,28 +2,43 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import httpx
 
 from app.core.config import settings
+from app.core.constants import MAX_AMOUNT_CENTS, SHANGHAI_TZ
 
 logger = logging.getLogger(__name__)
-SHANGHAI_TZ = timezone(timedelta(hours=8), name="Asia/Shanghai")
-MAX_AMOUNT_CENTS = 9_999_999_999
 
+_BALANCE_RE = re.compile(
+    r"余额[：:]?\s*(?:人民币|RMB|CNY|¥|￥)?\s*[+-]?[\d,]+(?:\.\d{1,2})?\s*元?",
+    re.IGNORECASE,
+)
 _AMOUNT_RE = re.compile(
     r"(?:人民币|RMB|CNY|¥|￥)\s*[+-]?\s*"
     r"([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)"
     r"|[+-]?\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)\s*元",
     re.IGNORECASE,
 )
-_CARD_LAST4_RE = re.compile(r"(?:尾号(?:为)?|\*{2,}|卡号[^\d]{0,6})(\d{4})")
+_CARD_LAST4_RE = re.compile(r"(?:尾号(?:为)?|\*{2,}|卡号[^\d]{0,6}|账户[^\d]{0,4})(\d{4})")
 _DATETIME_RE = re.compile(
     r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})[日\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?"
 )
+_YEARLESS_DATETIME_RE = re.compile(
+    r"(\d{1,2})[-/月](\d{1,2})[日\s]*(\d{1,2}):(\d{2})(?::(\d{2}))?"
+)
 _MERCHANT_RE = re.compile(
     r"(?:商户|交易地点|对方户名|消费商户|摘要)[：:\s]+([^\s，,。；;\n]{2,40})"
+)
+_BRACKET_MERCHANT_RE = re.compile(r"[（(]([^()（）]{2,80})[）)]")
+_CHANNEL_PREFIXES = (
+    "银联在线支付，",
+    "银联在线支付,",
+    "银联在线支付-",
+    "财付通-",
+    "支付宝-",
+    "网联-",
 )
 
 _REFUND_KEYWORDS = ("退款", "返现", "退货")
@@ -35,7 +50,23 @@ _CATEGORY_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
         ("美团", "饿了么", "瑞幸", "星巴克", "肯德基", "麦当劳", "餐饮", "饭店", "面馆", "奶茶"),
         "餐饮",
     ),
-    (("滴滴", "高德", "地铁", "公交", "12306", "铁路", "中石化", "加油", "打车", "出行"), "交通"),
+    (
+        (
+            "滴滴",
+            "高德",
+            "地铁",
+            "公交",
+            "12306",
+            "铁路",
+            "中石化",
+            "加油",
+            "打车",
+            "出行",
+            "天府通",
+            "乘车",
+        ),
+        "交通",
+    ),
     (("京东", "淘宝", "天猫", "拼多多", "山姆", "盒马", "超市", "百货", "商城"), "购物"),
     (("电费", "水费", "燃气", "物业", "房租", "宽带"), "住房"),
     (("移动", "联通", "电信", "话费", "流量"), "通讯"),
@@ -80,13 +111,23 @@ def suggest_category_name(tx_type: str, text: str) -> str:
     return "其他支出"
 
 
+def normalize_merchant(raw: str) -> str:
+    cleaned = raw.strip()
+    for prefix in _CHANNEL_PREFIXES:
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix) :].strip()
+            break
+    return cleaned[:128]
+
+
 def parse_by_regex(
     raw_subject: str,
     raw_text: str,
     fallback_occurred_at: datetime | None = None,
 ) -> ParsedCandidate | None:
     combined = f"{raw_subject}\n{raw_text}"
-    amt_match = _AMOUNT_RE.search(combined)
+    amt_source = _BALANCE_RE.sub(" ", combined)
+    amt_match = _AMOUNT_RE.search(amt_source)
     if not amt_match:
         return None
     raw_amt = amt_match.group(1) or amt_match.group(2)
@@ -104,6 +145,7 @@ def parse_by_regex(
     card_match = _CARD_LAST4_RE.search(combined)
     card_last4 = card_match.group(1) if card_match else None
 
+    ref_dt = (fallback_occurred_at or datetime.now(UTC)).astimezone(SHANGHAI_TZ)
     occurred_at = fallback_occurred_at or datetime.now(UTC)
     dt_match = _DATETIME_RE.search(combined)
     if dt_match:
@@ -113,13 +155,29 @@ def parse_by_regex(
             occurred_at = datetime(y, m, d, hh, mm, ss, tzinfo=SHANGHAI_TZ).astimezone(UTC)
         except ValueError:
             pass
+    else:
+        yl_match = _YEARLESS_DATETIME_RE.search(combined)
+        if yl_match:
+            try:
+                m, d, hh, mm = (int(yl_match.group(i)) for i in range(1, 5))
+                ss = int(yl_match.group(5) or 0)
+                candidate_dt = datetime(ref_dt.year, m, d, hh, mm, ss, tzinfo=SHANGHAI_TZ)
+                if candidate_dt - ref_dt > timedelta(days=1):
+                    candidate_dt = candidate_dt.replace(year=ref_dt.year - 1)
+                occurred_at = candidate_dt.astimezone(UTC)
+            except ValueError:
+                pass
 
     merchant = ""
     m_match = _MERCHANT_RE.search(combined)
     if m_match:
-        merchant = m_match.group(1).strip()[:128]
-    elif raw_subject.strip():
-        merchant = raw_subject.strip()[:64]
+        merchant = normalize_merchant(m_match.group(1))
+    else:
+        brackets = _BRACKET_MERCHANT_RE.findall(combined)
+        if brackets:
+            merchant = normalize_merchant(brackets[-1])
+        elif raw_subject.strip():
+            merchant = normalize_merchant(raw_subject)[:64]
 
     return ParsedCandidate(
         type=tx_type,
@@ -127,7 +185,7 @@ def parse_by_regex(
         occurred_at=occurred_at,
         card_last4=card_last4,
         merchant=merchant,
-        suggested_category_name=suggest_category_name(tx_type, combined),
+        suggested_category_name=suggest_category_name(tx_type, f"{merchant}\n{combined}"),
     )
 
 

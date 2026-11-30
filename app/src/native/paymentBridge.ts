@@ -1,5 +1,9 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core'
 
+import { getStoredApiBaseUrl, getStoredToken } from '@/api/client'
+
+const BG_UPLOAD_KEY = 'flowpick_bg_upload'
+
 export interface CapturedPaymentEvent {
   externalId?: string
   sourceApp: 'wechat' | 'alipay' | 'bank' | 'mock'
@@ -21,6 +25,7 @@ export interface PaymentNotificationPlugin {
   openNotificationPermissionSettings(): Promise<void>
   syncAuthConfig(config: AuthSyncConfig): Promise<void>
   drainPendingEvents(): Promise<{ events: CapturedPaymentEvent[] }>
+  removePendingEvent(options: { externalId: string }): Promise<void>
   addListener(
     eventName: 'paymentCaptured',
     listenerFunc: (event: CapturedPaymentEvent) => void,
@@ -69,6 +74,28 @@ export const paymentBridge = {
     }
     const res = await NativePaymentBridge.drainPendingEvents()
     return res.events ?? []
+  },
+
+  async removePendingEvent(externalId?: string): Promise<void> {
+    if (this.isNativeAndroid() && externalId) {
+      await NativePaymentBridge.removePendingEvent({ externalId })
+    }
+  },
+
+  getBgUploadEnabled(): boolean {
+    return localStorage.getItem(BG_UPLOAD_KEY) === '1'
+  },
+
+  setBgUploadEnabled(enabled: boolean): void {
+    localStorage.setItem(BG_UPLOAD_KEY, enabled ? '1' : '0')
+  },
+
+  async syncStoredAuthConfig(overrides?: Partial<AuthSyncConfig>): Promise<void> {
+    await this.syncAuthConfig({
+      apiBaseUrl: overrides?.apiBaseUrl ?? getStoredApiBaseUrl(),
+      accessToken: overrides?.accessToken ?? getStoredToken(),
+      backgroundUploadEnabled: overrides?.backgroundUploadEnabled ?? this.getBgUploadEnabled(),
+    })
   },
 
   createMockEvent(amountCents = 2350, merchant = '测试餐饮店'): CapturedPaymentEvent {

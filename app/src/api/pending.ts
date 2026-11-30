@@ -26,6 +26,11 @@ export interface PendingTransactionItem {
   raw_excerpt: string
   confirmed_tx_id: number | null
   merged_into_id: number | null
+  classification_source: string
+  classification_confidence: number
+  classification_reason: string
+  suggested_new_category_name: string | null
+  suggested_new_category_icon: string | null
   created_at: string
   updated_at: string
 }
@@ -76,6 +81,9 @@ export async function confirmPendingApi(
     account_id: number
     category_id?: number | null
     note?: string
+    create_new_category?: boolean
+    new_category_name?: string | null
+    new_category_icon?: string | null
   },
 ): Promise<TransactionItem> {
   const { data } = await apiClient.post<TransactionItem>(

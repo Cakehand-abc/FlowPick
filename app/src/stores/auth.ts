@@ -2,12 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 
 import { fetchMeApi, loginApi, type AuthMeResponse } from '@/api/auth'
-import {
-  clearStoredToken,
-  getStoredApiBaseUrl,
-  getStoredToken,
-  setStoredToken,
-} from '@/api/client'
+import { clearStoredToken, getStoredToken, setStoredToken } from '@/api/client'
 import { paymentBridge } from '@/native/paymentBridge'
 
 export const useAuthStore = defineStore('auth', () => {
@@ -32,11 +27,7 @@ export const useAuthStore = defineStore('auth', () => {
       token.value = res.access_token
       try {
         await fetchMe()
-        await paymentBridge.syncAuthConfig({
-          apiBaseUrl: getStoredApiBaseUrl(),
-          accessToken: res.access_token,
-          backgroundUploadEnabled: localStorage.getItem('flowpick_bg_upload') === '1',
-        })
+        await paymentBridge.syncStoredAuthConfig({ accessToken: res.access_token })
       } catch (err) {
         logout()
         throw err
@@ -56,11 +47,7 @@ export const useAuthStore = defineStore('auth', () => {
     clearStoredToken()
     token.value = ''
     me.value = null
-    void paymentBridge.syncAuthConfig({
-      apiBaseUrl: getStoredApiBaseUrl(),
-      accessToken: '',
-      backgroundUploadEnabled: false,
-    })
+    void paymentBridge.syncStoredAuthConfig({ accessToken: '', backgroundUploadEnabled: false })
   }
 
   return {
