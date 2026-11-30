@@ -4,9 +4,11 @@ import { showToast } from 'vant'
 
 import { paymentBridge, type CapturedPaymentEvent } from '@/native/paymentBridge'
 import { useAppStore } from '@/stores/app'
+import { useAuthStore } from '@/stores/auth'
 import { formatCents } from '@/utils/money'
 
 const appStore = useAppStore()
+const authStore = useAuthStore()
 const mockEvent = ref<CapturedPaymentEvent | null>(null)
 
 async function handlePing(): Promise<void> {
@@ -27,12 +29,19 @@ function handleMockCapture(): void {
 <template>
   <div class="fp-page">
     <div class="summary-card">
-      <div class="summary-title">FlowPick · 本月支出</div>
+      <div class="summary-title">
+        FlowPick · {{ authStore.me?.default_ledger_id ? '日常账本' : '未初始化账本' }}
+      </div>
       <div class="summary-amount">¥ {{ formatCents(0) }}</div>
-      <div class="summary-sub">Phase 0 骨架已就绪，Phase 2 将接入极速记账键盘与流水列表</div>
+      <div class="summary-sub">
+        当前账号: {{ authStore.me?.username ?? '-' }} · Phase 1 鉴权闭环已就绪
+      </div>
     </div>
 
     <van-cell-group inset style="margin-top: 14px">
+      <van-cell title="默认账本" :value="authStore.me?.default_ledger_id ? `日常账本 (#${authStore.me.default_ledger_id})` : '未初始化'" />
+      <van-cell title="已初始化账户" :value="`${authStore.me?.account_count ?? 0} 个`" />
+      <van-cell title="可用分类" :value="`${authStore.me?.category_count ?? 0} 个`" />
       <van-cell title="运行环境" :value="paymentBridge.isNativeAndroid() ? 'Android App' : 'Web 浏览器调试'" />
       <van-cell title="后端状态" :value="appStore.backendStatus" />
       <van-cell title="数据库状态" :value="appStore.dbStatus" />

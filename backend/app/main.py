@@ -5,11 +5,15 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1 import api_router
 from app.core.config import settings
-from app.core.database import engine
+from app.core.database import AsyncSessionLocal, engine
+from app.services.seed_service import bootstrap_owner_and_defaults
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    if settings.APP_ENV != "test":
+        async with AsyncSessionLocal() as session:
+            await bootstrap_owner_and_defaults(session)
     yield
     await engine.dispose()
 

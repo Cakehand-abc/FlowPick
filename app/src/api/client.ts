@@ -3,6 +3,24 @@ import axios from 'axios'
 const API_BASE_STORAGE_KEY = 'flowpick_api_base_url'
 const TOKEN_STORAGE_KEY = 'flowpick_access_token'
 
+let unauthorizedHandler: (() => void) | null = null
+
+export function registerUnauthorizedHandler(handler: () => void): void {
+  unauthorizedHandler = handler
+}
+
+export function getStoredToken(): string {
+  return localStorage.getItem(TOKEN_STORAGE_KEY) ?? ''
+}
+
+export function setStoredToken(token: string): void {
+  localStorage.setItem(TOKEN_STORAGE_KEY, token)
+}
+
+export function clearStoredToken(): void {
+  localStorage.removeItem(TOKEN_STORAGE_KEY)
+}
+
 export function getStoredApiBaseUrl(): string {
   return localStorage.getItem(API_BASE_STORAGE_KEY) ?? import.meta.env.VITE_API_BASE_URL ?? ''
 }
@@ -25,9 +43,20 @@ export const apiClient = axios.create({
 
 apiClient.interceptors.request.use((config) => {
   config.baseURL = getStoredApiBaseUrl()
-  const token = localStorage.getItem(TOKEN_STORAGE_KEY)
+  const token = getStoredToken()
   if (token) {
     config.headers.Authorization = `Bearer ${token}`
   }
   return config
 })
+
+apiClient.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    if (axios.isAxiosError(error) && error.response?.status === 401) {
+      clearStoredToken()
+      unauthorizedHandler?.()
+    }
+    return Promise.reject(error)
+  },
+)

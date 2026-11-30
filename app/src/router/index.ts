@@ -1,14 +1,57 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
 
+import { registerUnauthorizedHandler } from '@/api/client'
+import { useAuthStore } from '@/stores/auth'
 import HomeView from '@/views/HomeView.vue'
+import LoginView from '@/views/LoginView.vue'
 import SettingsView from '@/views/SettingsView.vue'
 import StatsView from '@/views/StatsView.vue'
 
 export const router = createRouter({
   history: createWebHashHistory(),
   routes: [
+    { path: '/login', name: 'login', component: LoginView, meta: { public: true } },
     { path: '/', name: 'home', component: HomeView },
     { path: '/stats', name: 'stats', component: StatsView },
     { path: '/settings', name: 'settings', component: SettingsView },
   ],
+})
+
+let handlerRegistered = false
+
+router.beforeEach(async (to) => {
+  const authStore = useAuthStore()
+  if (!handlerRegistered) {
+    handlerRegistered = true
+    registerUnauthorizedHandler(() => {
+      authStore.logout()
+      if (router.currentRoute.value.name !== 'login') {
+        void router.replace({ name: 'login' })
+      }
+    })
+  }
+
+  authStore.syncTokenFromStorage()
+
+  if (to.meta.public) {
+    if (to.name === 'login' && authStore.isAuthenticated) {
+      return { name: 'home' }
+    }
+    return true
+  }
+
+  if (!authStore.isAuthenticated) {
+    return { name: 'login', query: { redirect: to.fullPath } }
+  }
+
+  if (!authStore.me) {
+    try {
+      await authStore.fetchMe()
+    } catch {
+      authStore.logout()
+      return { name: 'login', query: { redirect: to.fullPath } }
+    }
+  }
+
+  return true
 })
