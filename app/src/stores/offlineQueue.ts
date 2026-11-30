@@ -22,7 +22,7 @@ export function isRetryableNetworkError(err: unknown): boolean {
   if (!err.response) {
     return true
   }
-  return err.response.status >= 500
+  return err.response.status === 401 || err.response.status >= 500
 }
 
 export const useOfflineQueueStore = defineStore('offlineQueue', () => {

@@ -56,9 +56,18 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
 
         Bundle extras = notification.extras;
         CharSequence titleSeq = extras.getCharSequence(Notification.EXTRA_TITLE);
+        CharSequence bigTextSeq = extras.getCharSequence(Notification.EXTRA_BIG_TEXT);
         CharSequence textSeq = extras.getCharSequence(Notification.EXTRA_TEXT);
         String rawTitle = titleSeq == null ? "" : titleSeq.toString().trim();
-        String rawText = textSeq == null ? "" : textSeq.toString().trim();
+        String bigText = bigTextSeq == null ? "" : bigTextSeq.toString().trim();
+        String rawText = !bigText.isEmpty()
+            ? bigText
+            : (textSeq == null ? "" : textSeq.toString().trim());
+
+        if ("com.tencent.mm".equals(pkg) && !isWechatPaymentTitle(rawTitle)) {
+            return;
+        }
+
         String combined = rawTitle + " " + rawText;
 
         if (!containsPaymentKeyword(combined) || !AMOUNT_PATTERN.matcher(combined).find()) {
@@ -92,6 +101,12 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
             }
         } catch (Exception ignored) {
         }
+    }
+
+    private boolean isWechatPaymentTitle(String title) {
+        return title.contains("微信支付")
+            || title.contains("微信收款助手")
+            || title.contains("服务通知");
     }
 
     private boolean containsPaymentKeyword(String text) {
@@ -138,7 +153,7 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
                 body.put("source", "android_notify");
                 body.put("external_id", externalId);
                 body.put("raw_subject", rawTitle);
-                body.put("raw_text", rawText);
+                body.put("raw_text", rawText.isEmpty() ? rawTitle : rawText);
                 body.put("occurred_at", capturedAt);
 
                 byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);

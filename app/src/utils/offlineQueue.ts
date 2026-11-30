@@ -133,7 +133,7 @@ export async function flushOfflineQueue(
     return { synced: 0, remaining: 0, failed: loadFailedQueue(storage).length }
   }
 
-  const remaining: OfflineQueueItem[] = []
+  const processedIds = new Set<string>()
   const failed = loadFailedQueue(storage)
   let synced = 0
 
@@ -141,20 +141,23 @@ export async function flushOfflineQueue(
     const item = queue[i]
     try {
       await executor(item)
+      processedIds.add(item.id)
       synced += 1
     } catch (err) {
       if (classifyError(err) === 'permanent') {
+        processedIds.add(item.id)
         failed.push({
           ...item,
           error: err instanceof Error ? err.message : 'Permanent sync error',
         })
       } else {
-        remaining.push(...queue.slice(i))
         break
       }
     }
   }
 
+  const latestQueue = loadOfflineQueue(storage)
+  const remaining = latestQueue.filter((item) => !processedIds.has(item.id))
   saveOfflineQueue(remaining, storage)
   saveFailedQueue(failed, storage)
   return { synced, remaining: remaining.length, failed: failed.length }

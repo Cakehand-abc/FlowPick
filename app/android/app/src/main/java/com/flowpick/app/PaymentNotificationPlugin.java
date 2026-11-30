@@ -19,7 +19,7 @@ import java.util.List;
 
 @CapacitorPlugin(name = "PaymentNotification")
 public class PaymentNotificationPlugin extends Plugin {
-    private static PaymentNotificationPlugin activeInstance;
+    private static volatile PaymentNotificationPlugin activeInstance;
 
     @Override
     public void load() {
@@ -58,7 +58,8 @@ public class PaymentNotificationPlugin extends Plugin {
                 getContext(),
                 PaymentNotificationListenerService.class
             );
-            granted = flat.contains(cn.flattenToString());
+            granted = flat.contains(cn.flattenToString())
+                || flat.contains(cn.flattenToShortString());
         }
         JSObject ret = new JSObject();
         ret.put("granted", granted);
