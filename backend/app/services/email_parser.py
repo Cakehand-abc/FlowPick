@@ -23,10 +23,10 @@ _AMOUNT_RE = re.compile(
 )
 _CARD_LAST4_RE = re.compile(r"(?:尾号(?:为)?|\*{2,}|卡号[^\d]{0,6}|账户[^\d]{0,4})(\d{4})")
 _DATETIME_RE = re.compile(
-    r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})[日\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?"
+    r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})[日\sT]*(\d{1,2})[:时](\d{2})(?:[:分](\d{2})秒?|分)?"
 )
 _YEARLESS_DATETIME_RE = re.compile(
-    r"(\d{1,2})[-/月](\d{1,2})[日\s]*(\d{1,2}):(\d{2})(?::(\d{2}))?"
+    r"(\d{1,2})[-/月](\d{1,2})[日\s]*(\d{1,2})[:时](\d{2})(?:[:分](\d{2})秒?|分)?"
 )
 _MERCHANT_RE = re.compile(
     r"(?:商户|交易地点|对方户名|消费商户|摘要)[：:\s]+([^\s，,。；;\n]{2,40})"
@@ -39,6 +39,20 @@ _CHANNEL_PREFIXES = (
     "财付通-",
     "支付宝-",
     "网联-",
+)
+GENERIC_MERCHANT_TITLES = frozenset(
+    {
+        "动账提醒",
+        "交易提醒",
+        "账户变动通知",
+        "一卡通账户变动通知",
+        "消费提醒",
+        "入账通知",
+        "余额变动提醒",
+        "微信支付",
+        "支付宝",
+        "服务通知",
+    }
 )
 
 _REFUND_KEYWORDS = ("退款", "返现", "退货")
@@ -118,6 +132,11 @@ def normalize_merchant(raw: str) -> str:
             cleaned = cleaned[len(prefix) :].strip()
             break
     return cleaned[:128]
+
+
+def is_generic_merchant(name: str) -> bool:
+    norm = normalize_merchant(name)
+    return len(norm) < 2 or norm in GENERIC_MERCHANT_TITLES
 
 
 def parse_by_regex(

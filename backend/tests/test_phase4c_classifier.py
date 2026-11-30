@@ -214,3 +214,136 @@ async def test_llm_tool_calling_two_stage_and_fallback(
     ).json()
     assert p_c["classification_source"] == "builtin_keyword"
     assert p_c["suggested_category_name"] == "餐饮"
+
+
+async def test_ccb_real_notification_and_generic_merchant_guard(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    headers = await _auth_headers(async_client, db_session)
+    acc = (await async_client.get("/api/v1/accounts", headers=headers)).json()["items"][0]
+
+    # 1. CCB real notification with Chinese 时/分 and generic title 动账提醒
+    ccb = (
+        await async_client.post(
+            "/api/v1/pending/ingest",
+            headers=headers,
+            json={
+                "source": "android_notify",
+                "external_id": "ccb-1",
+                "raw_subject": "动账提醒",
+                "raw_text": "您尾号2665的储蓄账户11月30日21时53分支出人民币15.00元。点击查看>>",
+                "occurred_at": "2026-11-30T13:55:00Z",
+            },
+        )
+    ).json()
+    assert ccb["card_last4"] == "2665"
+    assert ccb["amount_cents"] == 1500
+    assert ccb["merchant"] == "动账提醒"
+    assert ccb["occurred_at"].startswith("2026-11-30T13:53:00")
+
+    # 2. Cross-channel merge 2 min later with real merchant 老妈蹄花 overwrites generic title
+    merged = (
+        await async_client.post(
+            "/api/v1/pending/ingest",
+            headers=headers,
+            json={
+                "source": "email_imap",
+                "external_id": "ccb-merge-1",
+                "raw_subject": "消费提醒",
+                "raw_text": "消费人民币15.00元，商户：老妈蹄花",
+                "occurred_at": "2026-11-30T13:55:00Z",
+            },
+        )
+    ).json()
+    assert merged["id"] == ccb["id"]
+    assert merged["merchant"] == "老妈蹄花"
+
+    # 3. Confirming a generic-merchant item does NOT pollute merchant_category_rules
+    ccb2 = (
+        await async_client.post(
+            "/api/v1/pending/ingest",
+            headers=headers,
+            json={
+                "source": "android_notify",
+                "external_id": "ccb-2",
+                "raw_subject": "动账提醒",
+                "raw_text": "您尾号2665的储蓄账户11月30日22时05分支出人民币25.00元。",
+                "occurred_at": "2026-11-30T14:05:00Z",
+            },
+        )
+    ).json()
+    await async_client.post(
+        f"/api/v1/pending/{ccb2['id']}/confirm",
+        headers=headers,
+        json={"account_id": acc["id"]},
+    )
+    rules = (await async_client.get("/api/v1/rules", headers=headers)).json()
+    assert not any(r["pattern"] == "动账提醒" for r in rules)
+
+
+async def test_llm_null_confidence_and_dedup_skips_llm(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = await _auth_headers(async_client, db_session)
+    acc = (await async_client.get("/api/v1/accounts", headers=headers)).json()["items"][0]
+    cats = (await async_client.get("/api/v1/categories", headers=headers)).json()
+    exp_cat = next(c for c in cats if c["type"] == "expense")
+
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(settings, "LLM_API_BASE_URL", "https://llm.example.com/v1")
+    monkeypatch.setattr(settings, "LLM_MODEL", "test-model")
+
+    call_count = 0
+
+    async def _fake_null_conf(prompt, tool_name, tool_description, parameters):
+        nonlocal call_count
+        call_count += 1
+        return {"category_name": "餐饮", "confidence": None, "reason": "null conf"}
+
+    monkeypatch.setattr(category_classifier, "_call_llm_tool", _fake_null_conf)
+
+    # 1. Null confidence does not 500
+    r1 = await async_client.post(
+        "/api/v1/pending/ingest",
+        headers=headers,
+        json={
+            "source": "email_imap",
+            "external_id": "null-conf-1",
+            "raw_subject": "消费",
+            "raw_text": "消费人民币44.00元，商户：未知小店ABC",
+        },
+    )
+    assert r1.status_code == 201
+    assert call_count >= 1
+
+    # 2. Existing Transaction within ±5 min skips LLM completely
+    await async_client.post(
+        "/api/v1/transactions",
+        headers=headers,
+        json={
+            "client_tx_id": "11111111-1111-4111-8111-111111111111",
+            "type": "expense",
+            "amount_cents": 7700,
+            "account_id": acc["id"],
+            "category_id": exp_cat["id"],
+            "occurred_at": "2026-11-30T10:00:00Z",
+        },
+    )
+    before_calls = call_count
+    r2 = await async_client.post(
+        "/api/v1/pending/ingest",
+        headers=headers,
+        json={
+            "source": "email_imap",
+            "external_id": "skip-llm-1",
+            "raw_subject": "消费",
+            "raw_text": "消费人民币77.00元，商户：未知小店XYZ",
+            "occurred_at": "2026-11-30T10:02:00Z",
+        },
+    )
+    assert r2.status_code == 200
+    assert r2.json()["status"] == "merged"
+    assert call_count == before_calls

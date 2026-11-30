@@ -22,7 +22,7 @@ from app.schemas.pending import (
 from app.schemas.transaction import TransactionCreate, TransactionOut
 from app.services import transaction_service
 from app.services.category_classifier import VALID_ICON_KEYS, classify_transaction
-from app.services.email_parser import normalize_merchant, parse_candidate
+from app.services.email_parser import is_generic_merchant, normalize_merchant, parse_candidate
 
 
 def _build_fingerprint(
@@ -155,24 +155,13 @@ async def ingest_candidate(
             .limit(1)
         )
 
-    cls_res = await classify_transaction(
-        db,
-        user_id,
-        parsed.type,
-        parsed.merchant,
-        payload.raw_subject,
-        payload.raw_text,
-        parsed.amount_cents,
-    )
-    suggested_category_id = cls_res.category_id
-
     window_start = parsed.occurred_at - timedelta(minutes=5)
     window_end = parsed.occurred_at + timedelta(minutes=5)
     fingerprint = _build_fingerprint(
         user_id, parsed.type, parsed.amount_cents, parsed.occurred_at.isoformat()
     )
 
-    # 1. Check if already recorded as a confirmed/manual Transaction in ±5 min
+    # 1. Check if already recorded as a confirmed/manual Transaction in ±5 min (skip LLM!)
     existing_tx_id = await db.scalar(
         select(Transaction.id)
         .where(
@@ -198,16 +187,14 @@ async def ingest_candidate(
             occurred_at=parsed.occurred_at,
             card_last4=parsed.card_last4,
             matched_account_id=matched_account_id,
-            suggested_category_id=suggested_category_id,
+            suggested_category_id=None,
             merchant=parsed.merchant,
             raw_subject=payload.raw_subject[:255],
             raw_excerpt=payload.raw_text[:500],
             confirmed_tx_id=existing_tx_id,
-            classification_source=cls_res.source,
-            classification_confidence=cls_res.confidence,
-            classification_reason=cls_res.reason,
-            suggested_new_category_name=cls_res.suggested_new_category_name,
-            suggested_new_category_icon=cls_res.suggested_new_category_icon,
+            classification_source="fallback",
+            classification_confidence=0,
+            classification_reason="",
         )
         db.add(merged_row)
         raced = await _commit_or_return_existing(db, user_id, payload.source, payload.external_id)
@@ -235,8 +222,29 @@ async def ingest_candidate(
             existing_pending.card_last4 = parsed.card_last4
         if existing_pending.matched_account_id is None and matched_account_id is not None:
             existing_pending.matched_account_id = matched_account_id
-        if not existing_pending.merchant and parsed.merchant:
+
+        new_is_meaningful = bool(parsed.merchant) and not is_generic_merchant(parsed.merchant)
+        old_is_generic = not existing_pending.merchant or is_generic_merchant(
+            existing_pending.merchant
+        )
+        if old_is_generic and new_is_meaningful:
             existing_pending.merchant = parsed.merchant
+            if existing_pending.classification_source == "fallback":
+                cls_res = await classify_transaction(
+                    db,
+                    user_id,
+                    parsed.type,
+                    parsed.merchant,
+                    payload.raw_subject,
+                    payload.raw_text,
+                    parsed.amount_cents,
+                )
+                existing_pending.suggested_category_id = cls_res.category_id
+                existing_pending.classification_source = cls_res.source
+                existing_pending.classification_confidence = cls_res.confidence
+                existing_pending.classification_reason = cls_res.reason
+                existing_pending.suggested_new_category_name = cls_res.suggested_new_category_name
+                existing_pending.suggested_new_category_icon = cls_res.suggested_new_category_icon
 
         merged_row = PendingTransaction(
             user_id=user_id,
@@ -250,14 +258,14 @@ async def ingest_candidate(
             occurred_at=parsed.occurred_at,
             card_last4=parsed.card_last4,
             matched_account_id=matched_account_id,
-            suggested_category_id=suggested_category_id,
+            suggested_category_id=existing_pending.suggested_category_id,
             merchant=parsed.merchant,
             raw_subject=payload.raw_subject[:255],
             raw_excerpt=payload.raw_text[:500],
             merged_into_id=existing_pending.id,
-            classification_source=cls_res.source,
-            classification_confidence=cls_res.confidence,
-            classification_reason=cls_res.reason,
+            classification_source=existing_pending.classification_source,
+            classification_confidence=existing_pending.classification_confidence,
+            classification_reason=existing_pending.classification_reason,
         )
         db.add(merged_row)
         raced = await _commit_or_return_existing(db, user_id, payload.source, payload.external_id)
@@ -266,7 +274,17 @@ async def ingest_candidate(
         await db.refresh(existing_pending)
         return await _to_pending_out(db, existing_pending), "merged"
 
-    # 3. Create new pending transaction
+    # 3. Classify and create new pending transaction
+    cls_res = await classify_transaction(
+        db,
+        user_id,
+        parsed.type,
+        parsed.merchant,
+        payload.raw_subject,
+        payload.raw_text,
+        parsed.amount_cents,
+    )
+    suggested_category_id = cls_res.category_id
     pending = PendingTransaction(
         user_id=user_id,
         ledger_id=ledger_id,
@@ -429,7 +447,11 @@ async def confirm_pending(
     pending.confirmed_tx_id = tx_out.id
 
     norm_merchant = normalize_merchant(pending.merchant)
-    if tx_type in {"expense", "income"} and len(norm_merchant) >= 2 and category_id is not None:
+    if (
+        tx_type in {"expense", "income"}
+        and not is_generic_merchant(norm_merchant)
+        and category_id is not None
+    ):
         existing_rule = await db.scalar(
             select(MerchantCategoryRule).where(
                 MerchantCategoryRule.user_id == user_id,

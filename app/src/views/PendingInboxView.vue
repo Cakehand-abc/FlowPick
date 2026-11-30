@@ -54,14 +54,13 @@ function formatLocalTime(iso: string): string {
 }
 
 async function loadData(): Promise<void> {
-  try {
-    const [pendingRes, statusRes] = await Promise.all([
-      fetchPendingListApi('pending'),
-      fetchEmailSyncStatusApi(),
-    ])
-    items.value = pendingRes.items
-    syncStatus.value = statusRes
-    for (const item of pendingRes.items) {
+  const [pendingRes, statusRes] = await Promise.allSettled([
+    fetchPendingListApi('pending'),
+    fetchEmailSyncStatusApi(),
+  ])
+  if (pendingRes.status === 'fulfilled') {
+    items.value = pendingRes.value.items
+    for (const item of pendingRes.value.items) {
       if (!selectedAccounts.value[item.id]) {
         selectedAccounts.value[item.id] =
           item.matched_account_id ?? store.accounts[0]?.id ?? 0
@@ -80,8 +79,11 @@ async function loadData(): Promise<void> {
         adoptNewCategory.value[item.id] = false
       }
     }
-  } catch {
+  } else {
     showToast('加载待确认账单失败')
+  }
+  if (statusRes.status === 'fulfilled') {
+    syncStatus.value = statusRes.value
   }
 }
 
@@ -240,7 +242,11 @@ onMounted(async () => {
             {{ acc.name }}
           </option>
         </select>
-        <select v-model="selectedCategories[item.id]" class="mini-select">
+        <select
+          v-model="selectedCategories[item.id]"
+          class="mini-select"
+          :disabled="Boolean(adoptNewCategory[item.id])"
+        >
           <option
             v-for="cat in item.type === 'income' ? store.incomeCategories : store.expenseCategories"
             :key="cat.id"

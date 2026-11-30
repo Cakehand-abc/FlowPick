@@ -47,7 +47,7 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
     ));
 
     private static final List<String> PAYMENT_KEYWORDS = Arrays.asList(
-        "微信支付", "付款", "收款", "已支付", "支付", "消费", "支出", "扣款",
+        "微信支付", "付款", "收款", "已支付", "支付", "消费", "支出", "收入", "扣款",
         "入账", "存入", "转出", "转入", "转账", "动账", "变动", "交易",
         "退款", "代发", "还款", "余额宝", "银联"
     );
@@ -72,6 +72,9 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         }
         Notification notification = sbn.getNotification();
         if (notification == null || notification.extras == null) {
+            return;
+        }
+        if ((notification.flags & Notification.FLAG_GROUP_SUMMARY) != 0) {
             return;
         }
 

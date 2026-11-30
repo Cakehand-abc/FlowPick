@@ -25,7 +25,7 @@ async function handleCapturedEvent(evt: CapturedPaymentEvent): Promise<void> {
     source: 'android_notify' as const,
     external_id: evt.externalId,
     raw_subject: evt.rawTitle,
-    raw_text: evt.rawText,
+    raw_text: evt.rawText || evt.rawTitle,
     occurred_at: evt.capturedAt,
   }
   try {

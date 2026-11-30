@@ -171,10 +171,23 @@ async def _call_llm_tool(
             if not tool_calls:
                 return None
             args_str = tool_calls[0]["function"]["arguments"]
-            return json.loads(args_str)
+            parsed = json.loads(args_str)
+            return parsed if isinstance(parsed, dict) else None
     except Exception as exc:
         logger.warning("LLM tool call %s failed: %s", tool_name, exc)
         return None
+
+
+def _safe_confidence(value: object, default: float = 0.0) -> float:
+    try:
+        num = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    if num < 0.0:
+        return 0.0
+    if num > 1.0:
+        return 1.0
+    return num
 
 
 async def _classify_with_llm(
@@ -187,6 +200,24 @@ async def _classify_with_llm(
 ) -> ClassificationResult | None:
     if not (settings.LLM_API_KEY and settings.LLM_API_BASE_URL and settings.LLM_MODEL):
         return None
+
+    try:
+        return await _classify_with_llm_inner(
+            tx_type, norm_merchant, raw_subject, raw_text, amount_cents, cats_by_name
+        )
+    except Exception as exc:
+        logger.warning("LLM classification failed unexpectedly: %s", exc)
+        return None
+
+
+async def _classify_with_llm_inner(
+    tx_type: str,
+    norm_merchant: str,
+    raw_subject: str,
+    raw_text: str,
+    amount_cents: int,
+    cats_by_name: dict[str, Category],
+) -> ClassificationResult | None:
 
     candidate_names = [n for n in cats_by_name if n not in {"其他支出", "其他收入"}]
     masked_subject = re.sub(r"\d{10,}", "***", raw_subject[:150])
@@ -222,7 +253,7 @@ async def _classify_with_llm(
         return None
 
     chosen = str(tier3_args.get("category_name", ""))
-    conf = float(tier3_args.get("confidence", 0.0))
+    conf = _safe_confidence(tier3_args.get("confidence"), 0.0)
     reason = str(tier3_args.get("reason", ""))[:255]
 
     if chosen not in {"OTHER_OR_NEW", "其他支出", "其他收入"} and conf >= 0.65:
@@ -263,7 +294,9 @@ async def _classify_with_llm(
     t4_icon = str(tier4_args.get("icon_key", "category"))
     if t4_icon not in VALID_ICON_KEYS:
         t4_icon = "category"
-    t4_conf = max(0, min(10000, round(float(tier4_args.get("confidence", 0.5)) * 10000)))
+    t4_conf = max(
+        0, min(10000, round(_safe_confidence(tier4_args.get("confidence"), 0.5) * 10000))
+    )
     t4_reason = str(tier4_args.get("reason", ""))[:255]
 
     if action == "map_existing":
