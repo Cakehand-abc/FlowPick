@@ -1,10 +1,13 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { showToast } from 'vant'
 
 import { downloadTransactionsCsv } from '@/api/analytics'
 import { changePasswordApi } from '@/api/auth'
+import { getStoredApiBaseUrl, getStoredToken } from '@/api/client'
+import { ingestPendingApi } from '@/api/pending'
+import { paymentBridge } from '@/native/paymentBridge'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
@@ -20,6 +23,43 @@ const showPwdPopup = ref(false)
 const oldPassword = ref('')
 const newPassword = ref('')
 const changingPwd = ref(false)
+const notifyGranted = ref(false)
+const bgUploadEnabled = ref(localStorage.getItem('flowpick_bg_upload') === '1')
+
+async function refreshNotifyPermission(): Promise<void> {
+  notifyGranted.value = await paymentBridge.checkPermission()
+}
+
+async function handleToggleBgUpload(val: boolean): Promise<void> {
+  bgUploadEnabled.value = val
+  localStorage.setItem('flowpick_bg_upload', val ? '1' : '0')
+  await paymentBridge.syncAuthConfig({
+    apiBaseUrl: getStoredApiBaseUrl(),
+    accessToken: getStoredToken(),
+    backgroundUploadEnabled: val,
+  })
+  showToast(val ? '已开启后台直报' : '已关闭后台直报')
+}
+
+async function handleMockWechatNotify(): Promise<void> {
+  const evt = paymentBridge.createMockEvent(2350, '楼下面馆')
+  try {
+    await ingestPendingApi({
+      source: 'android_notify',
+      external_id: `mock-${Date.now()}`,
+      raw_subject: evt.rawTitle,
+      raw_text: evt.rawText,
+      occurred_at: evt.capturedAt,
+    })
+    showToast('已投递模拟微信支付通知至待确认池')
+  } catch {
+    showToast('投递失败，请检查后端连接')
+  }
+}
+
+onMounted(() => {
+  void refreshNotifyPermission()
+})
 
 async function handleSaveAndTest(): Promise<void> {
   try {
@@ -92,6 +132,33 @@ async function handleLogout(): Promise<void> {
         :value="exporting ? '导出中...' : '下载'"
         clickable
         @click="handleExportCsv"
+      />
+    </van-cell-group>
+
+    <van-cell-group inset title="Android 支付通知捕获" style="margin-top: 14px">
+      <van-cell
+        title="运行环境"
+        :value="paymentBridge.isNativeAndroid() ? 'Android App' : 'Web 浏览器调试'"
+      />
+      <van-cell
+        title="通知使用权"
+        :value="notifyGranted ? '已授权' : '未授权'"
+        is-link
+        @click="paymentBridge.openPermissionSettings()"
+      />
+      <van-cell title="后台直报待确认池">
+        <template #right-icon>
+          <van-switch
+            :model-value="bgUploadEnabled"
+            size="20"
+            @update:model-value="handleToggleBgUpload"
+          />
+        </template>
+      </van-cell>
+      <van-cell
+        title="模拟微信支付通知（测试 ±5 分钟合并）"
+        is-link
+        @click="handleMockWechatNotify"
       />
     </van-cell-group>
 

@@ -6,6 +6,7 @@ import { showToast } from 'vant'
 import { fetchTransactionByIdApi, type TransactionType } from '@/api/bookkeeping'
 import CalcKeypad from '@/components/CalcKeypad.vue'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
+import { isRetryableNetworkError, useOfflineQueueStore } from '@/stores/offlineQueue'
 import {
   centsToEditableString,
   evaluateExpressionToCents,
@@ -18,6 +19,7 @@ import { generateUuidV4 } from '@/utils/uuid'
 const route = useRoute()
 const router = useRouter()
 const store = useBookkeepingStore()
+const offlineStore = useOfflineQueueStore()
 
 const editId = computed(() => {
   const raw = route.params.id
@@ -198,8 +200,23 @@ async function handleSubmit(cents: number): Promise<void> {
       showToast('已记一笔')
     }
     await router.replace('/')
-  } catch {
-    showToast('保存失败，请检查网络或表单内容')
+  } catch (err) {
+    if (!isEditMode.value && isRetryableNetworkError(err)) {
+      offlineStore.enqueueTransaction({
+        client_tx_id: clientTxId.value,
+        type: activeType.value,
+        amount_cents: cents,
+        account_id: selectedAccountId.value,
+        target_account_id: activeType.value === 'transfer' ? targetAccountId.value : null,
+        category_id: activeType.value === 'transfer' ? null : selectedCategoryId.value,
+        occurred_at: occurredAtIso,
+        note: note.value.trim(),
+      })
+      showToast('当前离线，已暂存本地队列，联网后自动同步')
+      await router.replace('/')
+    } else {
+      showToast('保存失败，请检查网络或表单内容')
+    }
   } finally {
     submitting.value = false
   }

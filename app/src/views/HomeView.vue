@@ -8,12 +8,14 @@ import type { TransactionItem, TransactionType } from '@/api/bookkeeping'
 import { fetchPendingListApi } from '@/api/pending'
 import { useAuthStore } from '@/stores/auth'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
+import { useOfflineQueueStore } from '@/stores/offlineQueue'
 import { resolveAccountIcon, resolveCategoryIcon } from '@/utils/icons'
 import { formatCents } from '@/utils/money'
 
 const router = useRouter()
 const authStore = useAuthStore()
 const store = useBookkeepingStore()
+const offlineStore = useOfflineQueueStore()
 const totalBudget = ref<BudgetProgressOut | null>(null)
 const pendingCount = ref<number>(0)
 
@@ -156,6 +158,15 @@ const filterOptions: { value: TransactionType | ''; label: string }[] = [
   { value: 'transfer', label: '转账' },
 ]
 
+async function handleFlushOffline(): Promise<void> {
+  const res = await offlineStore.flush()
+  if (res.synced > 0) {
+    showToast(`已同步 ${res.synced} 笔离线记录`)
+    await Promise.all([store.loadAll(), loadBudgetBar(), loadPendingCount()])
+  } else if (res.remaining > 0) {
+    showToast('同步未完成，请检查网络连接')
+  }
+}
 async function handleFilterSearch(): Promise<void> {
   try {
     await store.loadTransactions()
@@ -249,6 +260,15 @@ onMounted(async () => {
     >
       <span>有 {{ pendingCount }} 笔自动捕获账单待确认</span>
       <span>去处理 ›</span>
+    </div>
+
+    <div
+      v-if="offlineStore.pendingCount > 0"
+      class="offline-banner"
+      @click="handleFlushOffline"
+    >
+      <span>有 {{ offlineStore.pendingCount }} 笔离线记录待同步</span>
+      <span>{{ offlineStore.syncing ? '同步中...' : '立即同步 ›' }}</span>
     </div>
 
     <div class="filter-bar">
@@ -441,6 +461,21 @@ onMounted(async () => {
   background: #fff7e6;
   color: #d46b08;
   border: 1px solid #ffd591;
+  border-radius: 12px;
+  padding: 10px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  cursor: pointer;
+}
+
+.offline-banner {
+  margin-top: 10px;
+  background: #e8f3ff;
+  color: #1677ff;
+  border: 1px solid #91caff;
   border-radius: 12px;
   padding: 10px 14px;
   font-size: 13px;

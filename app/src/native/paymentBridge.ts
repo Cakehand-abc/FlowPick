@@ -1,6 +1,7 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core'
 
 export interface CapturedPaymentEvent {
+  externalId?: string
   sourceApp: 'wechat' | 'alipay' | 'bank' | 'mock'
   rawTitle: string
   rawText: string
@@ -9,9 +10,17 @@ export interface CapturedPaymentEvent {
   capturedAt: string
 }
 
+export interface AuthSyncConfig {
+  apiBaseUrl: string
+  accessToken: string
+  backgroundUploadEnabled: boolean
+}
+
 export interface PaymentNotificationPlugin {
   checkNotificationPermission(): Promise<{ granted: boolean }>
   openNotificationPermissionSettings(): Promise<void>
+  syncAuthConfig(config: AuthSyncConfig): Promise<void>
+  drainPendingEvents(): Promise<{ events: CapturedPaymentEvent[] }>
   addListener(
     eventName: 'paymentCaptured',
     listenerFunc: (event: CapturedPaymentEvent) => void,
@@ -46,6 +55,20 @@ export const paymentBridge = {
       return null
     }
     return NativePaymentBridge.addListener('paymentCaptured', handler)
+  },
+
+  async syncAuthConfig(config: AuthSyncConfig): Promise<void> {
+    if (this.isNativeAndroid()) {
+      await NativePaymentBridge.syncAuthConfig(config)
+    }
+  },
+
+  async drainPendingEvents(): Promise<CapturedPaymentEvent[]> {
+    if (!this.isNativeAndroid()) {
+      return []
+    }
+    const res = await NativePaymentBridge.drainPendingEvents()
+    return res.events ?? []
   },
 
   createMockEvent(amountCents = 2350, merchant = '测试餐饮店'): CapturedPaymentEvent {

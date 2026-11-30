@@ -1,0 +1,161 @@
+package com.flowpick.app;
+
+import android.app.Notification;
+import android.os.Bundle;
+import android.service.notification.NotificationListenerService;
+import android.service.notification.StatusBarNotification;
+
+import org.json.JSONObject;
+
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.Arrays;
+import java.util.Date;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.TimeZone;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.regex.Pattern;
+
+public class PaymentNotificationListenerService extends NotificationListenerService {
+    private static final Set<String> ALLOWED_PACKAGES = new HashSet<>(Arrays.asList(
+        "com.tencent.mm",
+        "com.eg.android.AlipayGphone",
+        "cmb.pb",
+        "com.icbc",
+        "com.chinamworld.main",
+        "com.android.bankabc"
+    ));
+
+    private static final List<String> PAYMENT_KEYWORDS = Arrays.asList(
+        "微信支付", "付款", "收款", "已支付", "消费", "支出", "入账", "转账", "余额宝"
+    );
+
+    private static final Pattern AMOUNT_PATTERN = Pattern.compile("\\d+(?:\\.\\d{1,2})?");
+    private static final ExecutorService UPLOAD_EXECUTOR = Executors.newSingleThreadExecutor();
+
+    @Override
+    public void onNotificationPosted(StatusBarNotification sbn) {
+        if (sbn == null) {
+            return;
+        }
+        String pkg = sbn.getPackageName();
+        if (pkg == null || !ALLOWED_PACKAGES.contains(pkg)) {
+            return;
+        }
+        Notification notification = sbn.getNotification();
+        if (notification == null || notification.extras == null) {
+            return;
+        }
+
+        Bundle extras = notification.extras;
+        CharSequence titleSeq = extras.getCharSequence(Notification.EXTRA_TITLE);
+        CharSequence textSeq = extras.getCharSequence(Notification.EXTRA_TEXT);
+        String rawTitle = titleSeq == null ? "" : titleSeq.toString().trim();
+        String rawText = textSeq == null ? "" : textSeq.toString().trim();
+        String combined = rawTitle + " " + rawText;
+
+        if (!containsPaymentKeyword(combined) || !AMOUNT_PATTERN.matcher(combined).find()) {
+            return;
+        }
+
+        String sourceApp = "bank";
+        if ("com.tencent.mm".equals(pkg)) {
+            sourceApp = "wechat";
+        } else if ("com.eg.android.AlipayGphone".equals(pkg)) {
+            sourceApp = "alipay";
+        }
+
+        long postTime = sbn.getPostTime();
+        String externalId = "android:" + pkg + ":" + postTime + ":" + combined.hashCode();
+        String capturedAt = toIsoUtc(postTime);
+
+        try {
+            JSONObject event = new JSONObject();
+            event.put("externalId", externalId);
+            event.put("sourceApp", sourceApp);
+            event.put("rawTitle", rawTitle);
+            event.put("rawText", rawText);
+            event.put("capturedAt", capturedAt);
+
+            PaymentCaptureStore.enqueueEvent(this, event);
+            PaymentNotificationPlugin.emitEventIfActive(event);
+
+            if (PaymentCaptureStore.isBackgroundUploadEnabled(this)) {
+                uploadInBackground(externalId, rawTitle, rawText, capturedAt);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private boolean containsPaymentKeyword(String text) {
+        for (String kw : PAYMENT_KEYWORDS) {
+            if (text.contains(kw)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private String toIsoUtc(long epochMs) {
+        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US);
+        sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
+        return sdf.format(new Date(epochMs));
+    }
+
+    private void uploadInBackground(
+        String externalId,
+        String rawTitle,
+        String rawText,
+        String capturedAt
+    ) {
+        final String baseUrl = PaymentCaptureStore.getApiBaseUrl(this);
+        final String token = PaymentCaptureStore.getAccessToken(this);
+        if (baseUrl.isEmpty() || token.isEmpty()) {
+            return;
+        }
+
+        UPLOAD_EXECUTOR.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                String cleanBase = baseUrl.replaceAll("/+$", "");
+                URL url = new URL(cleanBase + "/api/v1/pending/ingest");
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(8000);
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                conn.setRequestProperty("Authorization", "Bearer " + token);
+
+                JSONObject body = new JSONObject();
+                body.put("source", "android_notify");
+                body.put("external_id", externalId);
+                body.put("raw_subject", rawTitle);
+                body.put("raw_text", rawText);
+                body.put("occurred_at", capturedAt);
+
+                byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(bytes);
+                }
+
+                int code = conn.getResponseCode();
+                if (code >= 200 && code < 300) {
+                    PaymentCaptureStore.removeByExternalId(getApplicationContext(), externalId);
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        });
+    }
+}

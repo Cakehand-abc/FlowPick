@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">FlowPick</string>
+    <string name="title_activity_main">FlowPick</string>
+    <string name="package_name">com.flowpick.app</string>
+    <string name="custom_url_scheme">com.flowpick.app</string>
+</resources>
