@@ -1,0 +1,44 @@
+from functools import lru_cache
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=True,
+        extra="ignore",
+    )
+
+    APP_NAME: str = "FlowPick API"
+    APP_ENV: str = "development"
+    DEBUG: bool = True
+    API_V1_PREFIX: str = "/api/v1"
+
+    DATABASE_URL: str = (
+        "postgresql+asyncpg://flowpick:flowpick_dev_pass@127.0.0.1:5433/flowpick"
+    )
+
+    JWT_SECRET_KEY: str = "dev-insecure-secret-key-change-me"
+    JWT_ALGORITHM: str = "HS256"
+    JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 10080
+
+    OWNER_USERNAME: str = "owner"
+    OWNER_PASSWORD: str = "change-me-123456"
+
+    CORS_ORIGINS: str = "*"
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        if self.CORS_ORIGINS.strip() == "*":
+            return ["*"]
+        return [item.strip() for item in self.CORS_ORIGINS.split(",") if item.strip()]
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
+
+
+settings = get_settings()

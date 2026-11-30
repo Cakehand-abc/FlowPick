@@ -1,0 +1,48 @@
+# Environment & secrets
+.env
+.env.local
+.env..local
+
+# Python
+__pycache__/
+.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / Frontend
+node_modules/
+app/dist/
+app/.vite/
+*.log
+pnpm-debug.log*
+npm-debug.log*
+
+# Android / Capacitor
+app/android/.gradle/
+app/android/build/
+app/android/app/build/
+app/android/local.properties
+app/android/captures/
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Local Docker data & SQLite temp
+.docker-data/
+*.db
+*.sqlite3
+
+# IDE & OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
