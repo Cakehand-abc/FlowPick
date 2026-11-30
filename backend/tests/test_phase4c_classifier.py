@@ -57,7 +57,7 @@ async def test_user_rule_learning_and_rules_api(
                 "source": "email_imap",
                 "external_id": "rule-1",
                 "raw_subject": "消费提醒",
-                "raw_text": "您尾号0453消费人民币199.00元，商户：星辰物业管家",
+                "raw_text": "您尾号0453消费人民币199.00元，商户：极光未知商户XYZ",
             },
         )
     ).json()
@@ -80,7 +80,7 @@ async def test_user_rule_learning_and_rules_api(
                 "source": "email_imap",
                 "external_id": "rule-2",
                 "raw_subject": "消费提醒",
-                "raw_text": "您尾号0453消费人民币199.00元，商户：星辰物业管家",
+                "raw_text": "您尾号0453消费人民币199.00元，商户：极光未知商户XYZ",
                 "occurred_at": "2026-11-30T12:00:00+08:00",
             },
         )
@@ -93,7 +93,7 @@ async def test_user_rule_learning_and_rules_api(
     rules = (await async_client.get("/api/v1/rules", headers=headers1)).json()
     assert len(rules) == 1
     rule_id = rules[0]["id"]
-    assert rules[0]["pattern"] == "星辰物业管家"
+    assert rules[0]["pattern"] == "极光未知商户XYZ"
 
     user2 = User(
         username="phase4c_other",
