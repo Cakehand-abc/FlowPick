@@ -4,6 +4,10 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.security import create_access_token, hash_password
+from app.models.account import Account
+from app.models.ledger import Ledger
+from app.models.user import User
 from app.services.seed_service import bootstrap_owner_and_defaults
 
 
@@ -400,3 +404,293 @@ async def test_validation_boundaries_and_shanghai_timezone(
     assert oct_list["total_count"] == 0
     assert nov_list["total_count"] == 1
     assert nov_list["items"][0]["note"] == "Midnight Nov 1 BJT"
+
+
+async def test_cross_user_isolation_and_client_tx_id_conflict(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    headers1 = await _auth_headers(async_client, db_session)
+    acc1 = (await async_client.get("/api/v1/accounts", headers=headers1)).json()["items"][0]
+    exp_cat = next(
+        c
+        for c in (await async_client.get("/api/v1/categories", headers=headers1)).json()
+        if c["type"] == "expense"
+    )
+    custom_cat = (
+        await async_client.post(
+            "/api/v1/categories",
+            headers=headers1,
+            json={"type": "expense", "name": "专属分类", "icon": "food"},
+        )
+    ).json()
+
+    shared_uuid = str(uuid.uuid4())
+    tx1 = (
+        await async_client.post(
+            "/api/v1/transactions",
+            headers=headers1,
+            json={
+                "client_tx_id": shared_uuid,
+                "type": "expense",
+                "amount_cents": 1200,
+                "account_id": acc1["id"],
+                "category_id": exp_cat["id"],
+                "note": "Owner tx",
+            },
+        )
+    ).json()
+
+    # Create a second user directly in test session
+    user2 = User(
+        username="other_user",
+        password_hash=hash_password("other-pass-123"),
+        display_name="Other",
+        is_active=True,
+    )
+    db_session.add(user2)
+    await db_session.flush()
+    db_session.add(Ledger(owner_id=user2.id, name="Other Ledger", currency="CNY", is_default=True))
+    acc2 = Account(user_id=user2.id, name="Other Wallet", type="cash", balance_cents=0)
+    db_session.add(acc2)
+    await db_session.flush()
+
+    headers2 = {"Authorization": f"Bearer {create_access_token(user2.id)}"}
+
+    assert (
+        await async_client.get(f"/api/v1/transactions/{tx1['id']}", headers=headers2)
+    ).status_code == 404
+    assert (
+        await async_client.patch(
+            f"/api/v1/transactions/{tx1['id']}",
+            headers=headers2,
+            json={"note": "hack"},
+        )
+    ).status_code == 404
+    assert (
+        await async_client.delete(f"/api/v1/transactions/{tx1['id']}", headers=headers2)
+    ).status_code == 404
+    assert (
+        await async_client.patch(
+            f"/api/v1/accounts/{acc1['id']}",
+            headers=headers2,
+            json={"name": "hack"},
+        )
+    ).status_code == 404
+    assert (
+        await async_client.patch(
+            f"/api/v1/categories/{custom_cat['id']}",
+            headers=headers2,
+            json={"name": "hack"},
+        )
+    ).status_code == 404
+
+    # Reusing user1's client_tx_id as user2 must return 409 Conflict
+    r_conflict = await async_client.post(
+        "/api/v1/transactions",
+        headers=headers2,
+        json={
+            "client_tx_id": shared_uuid,
+            "type": "expense",
+            "amount_cents": 500,
+            "account_id": acc2.id,
+            "category_id": exp_cat["id"],
+        },
+    )
+    assert r_conflict.status_code == 409
+
+
+async def test_get_single_transaction_and_list_filters(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    headers = await _auth_headers(async_client, db_session)
+    accounts = (await async_client.get("/api/v1/accounts", headers=headers)).json()["items"]
+    acc1, acc2 = accounts[0], accounts[1]
+    cats = (await async_client.get("/api/v1/categories", headers=headers)).json()
+    exp_cat = next(c for c in cats if c["type"] == "expense")
+    inc_cat = next(c for c in cats if c["type"] == "income")
+
+    t1 = (
+        await async_client.post(
+            "/api/v1/transactions",
+            headers=headers,
+            json={
+                "client_tx_id": str(uuid.uuid4()),
+                "type": "expense",
+                "amount_cents": 1000,
+                "account_id": acc1["id"],
+                "category_id": exp_cat["id"],
+                "occurred_at": "2026-11-05T10:00:00Z",
+                "note": "100% pure juice",
+            },
+        )
+    ).json()
+    t2 = (
+        await async_client.post(
+            "/api/v1/transactions",
+            headers=headers,
+            json={
+                "client_tx_id": str(uuid.uuid4()),
+                "type": "income",
+                "amount_cents": 5000,
+                "account_id": acc1["id"],
+                "category_id": inc_cat["id"],
+                "occurred_at": "2026-11-06T10:00:00Z",
+                "note": "Bonus",
+            },
+        )
+    ).json()
+    t3 = (
+        await async_client.post(
+            "/api/v1/transactions",
+            headers=headers,
+            json={
+                "client_tx_id": str(uuid.uuid4()),
+                "type": "transfer",
+                "amount_cents": 2000,
+                "account_id": acc1["id"],
+                "target_account_id": acc2["id"],
+                "occurred_at": "2026-11-07T10:00:00Z",
+                "note": "To Alipay",
+            },
+        )
+    ).json()
+
+    # Single GET
+    g1 = await async_client.get(f"/api/v1/transactions/{t1['id']}", headers=headers)
+    assert g1.status_code == 200
+    assert g1.json()["note"] == "100% pure juice"
+    assert (
+        await async_client.get("/api/v1/transactions/999999", headers=headers)
+    ).status_code == 404
+
+    # Filter by keyword with literal '%'
+    kw_resp = (
+        await async_client.get(
+            "/api/v1/transactions",
+            headers=headers,
+            params={"year_month": "2026-11", "keyword": "100%"},
+        )
+    ).json()
+    assert kw_resp["total_count"] == 1
+    assert kw_resp["items"][0]["id"] == t1["id"]
+
+    # Filter by account_id matching target_account_id on transfer
+    acc2_resp = (
+        await async_client.get(
+            "/api/v1/transactions",
+            headers=headers,
+            params={"year_month": "2026-11", "account_id": acc2["id"]},
+        )
+    ).json()
+    assert acc2_resp["total_count"] == 1
+    assert acc2_resp["items"][0]["id"] == t3["id"]
+
+    # Filter by type & category_id
+    inc_resp = (
+        await async_client.get(
+            "/api/v1/transactions",
+            headers=headers,
+            params={"year_month": "2026-11", "type": "income", "category_id": inc_cat["id"]},
+        )
+    ).json()
+    assert inc_resp["total_count"] == 1
+    assert inc_resp["items"][0]["id"] == t2["id"]
+
+    # Pagination
+    page = (
+        await async_client.get(
+            "/api/v1/transactions",
+            headers=headers,
+            params={"year_month": "2026-11", "limit": 1, "offset": 1},
+        )
+    ).json()
+    assert page["total_count"] == 3
+    assert len(page["items"]) == 1
+    assert page["items"][0]["id"] == t2["id"]
+
+    # Deleted tx returns 404 on single GET
+    await async_client.delete(f"/api/v1/transactions/{t1['id']}", headers=headers)
+    assert (
+        await async_client.get(f"/api/v1/transactions/{t1['id']}", headers=headers)
+    ).status_code == 404
+
+
+async def test_patch_explicit_null_and_archived_category_edit(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    headers = await _auth_headers(async_client, db_session)
+
+    # Account with card_last4 -> explicit null clears card_last4, null name -> 422
+    acc = (
+        await async_client.post(
+            "/api/v1/accounts",
+            headers=headers,
+            json={"name": "测试卡", "type": "bank", "card_last4": "6688"},
+        )
+    ).json()
+    assert acc["card_last4"] == "6688"
+
+    clear_card = await async_client.patch(
+        f"/api/v1/accounts/{acc['id']}",
+        headers=headers,
+        json={"card_last4": None},
+    )
+    assert clear_card.status_code == 200
+    assert clear_card.json()["card_last4"] is None
+
+    null_acc_name = await async_client.patch(
+        f"/api/v1/accounts/{acc['id']}",
+        headers=headers,
+        json={"name": None},
+    )
+    assert null_acc_name.status_code == 422
+
+    # Custom category -> null name -> 422
+    cat = (
+        await async_client.post(
+            "/api/v1/categories",
+            headers=headers,
+            json={"type": "expense", "name": "临时分类", "icon": "food"},
+        )
+    ).json()
+    null_cat_name = await async_client.patch(
+        f"/api/v1/categories/{cat['id']}",
+        headers=headers,
+        json={"name": None},
+    )
+    assert null_cat_name.status_code == 422
+
+    # Record tx under custom category, archive category, then edit tx note & amount
+    tx = (
+        await async_client.post(
+            "/api/v1/transactions",
+            headers=headers,
+            json={
+                "client_tx_id": str(uuid.uuid4()),
+                "type": "expense",
+                "amount_cents": 800,
+                "account_id": acc["id"],
+                "category_id": cat["id"],
+                "note": "before archive",
+            },
+        )
+    ).json()
+
+    arch_resp = await async_client.patch(
+        f"/api/v1/categories/{cat['id']}",
+        headers=headers,
+        json={"is_archived": True},
+    )
+    assert arch_resp.status_code == 200
+
+    edit_after_arch = await async_client.patch(
+        f"/api/v1/transactions/{tx['id']}",
+        headers=headers,
+        json={"amount_cents": 1200, "note": "after archive"},
+    )
+    assert edit_after_arch.status_code == 200
+    assert edit_after_arch.json()["amount_cents"] == 1200
+    assert edit_after_arch.json()["note"] == "after archive"

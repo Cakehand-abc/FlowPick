@@ -104,16 +104,29 @@ function txAmountText(tx: TransactionItem): string {
   return `¥ ${formatCents(tx.amount_cents)}`
 }
 
+async function handleChangeMonth(delta: number): Promise<void> {
+  try {
+    await store.changeMonth(delta)
+  } catch {
+    showToast('切换月份失败，请重试')
+  }
+}
+
 async function handleDelete(tx: TransactionItem): Promise<void> {
   try {
     await showConfirmDialog({
       title: '确认删除',
       message: '删除后将自动恢复对应账户余额，是否继续？',
     })
+  } catch {
+    return
+  }
+
+  try {
     await store.deleteTransaction(tx.id)
     showToast('已删除')
   } catch {
-    // cancelled or failed
+    showToast('删除失败，请重试')
   }
 }
 
@@ -129,9 +142,9 @@ onMounted(async () => {
 <template>
   <div class="fp-page home-page">
     <div class="month-bar">
-      <van-button size="mini" icon="arrow-left" round @click="store.changeMonth(-1)" />
+      <van-button size="mini" icon="arrow-left" round @click="handleChangeMonth(-1)" />
       <span class="month-title">{{ formattedMonthTitle }}</span>
-      <van-button size="mini" icon="arrow" round @click="store.changeMonth(1)" />
+      <van-button size="mini" icon="arrow" round @click="handleChangeMonth(1)" />
     </div>
 
     <div class="summary-card">

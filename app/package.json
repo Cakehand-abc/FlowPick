@@ -8,6 +8,7 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview --host 0.0.0.0",
     "typecheck": "vue-tsc --noEmit",
+    "test": "node --test src/utils/calc.test.ts",
     "android:add": "npx cap add android",
     "android:sync": "pnpm build && npx cap sync android",
     "android:open": "npx cap open android"

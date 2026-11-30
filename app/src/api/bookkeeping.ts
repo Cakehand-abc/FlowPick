@@ -119,6 +119,11 @@ export async function fetchTransactionsApi(params: {
   return data
 }
 
+export async function fetchTransactionByIdApi(id: number): Promise<TransactionItem> {
+  const { data } = await apiClient.get<TransactionItem>(`/api/v1/transactions/${id}`)
+  return data
+}
+
 export async function createTransactionApi(
   payload: TransactionCreatePayload,
 ): Promise<TransactionItem> {

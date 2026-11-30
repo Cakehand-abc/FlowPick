@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
 CategoryType = Literal["expense", "income"]
 
@@ -35,6 +35,13 @@ class CategoryUpdate(BaseModel):
         if not cleaned:
             raise ValueError("Field cannot be blank")
         return cleaned
+
+    @model_validator(mode="after")
+    def reject_null_required_fields(self) -> "CategoryUpdate":
+        for field in ("name", "icon", "sort_order", "is_archived"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be null")
+        return self
 
 
 class CategoryOut(BaseModel):

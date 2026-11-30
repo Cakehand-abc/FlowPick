@@ -70,6 +70,8 @@ async def _validate_category(
     user_id: int,
     tx_type: str,
     category_id: int | None,
+    *,
+    allow_archived: bool = False,
 ) -> None:
     if tx_type == "transfer":
         if category_id is not None:
@@ -85,13 +87,14 @@ async def _validate_category(
             detail="category_id is required for expense and income",
         )
 
-    cat = await db.scalar(
-        select(Category).where(
-            Category.id == category_id,
-            or_(Category.user_id.is_(None), Category.user_id == user_id),
-            Category.is_archived.is_(False),
-        )
-    )
+    filters = [
+        Category.id == category_id,
+        or_(Category.user_id.is_(None), Category.user_id == user_id),
+    ]
+    if not allow_archived:
+        filters.append(Category.is_archived.is_(False))
+
+    cat = await db.scalar(select(Category).where(*filters))
     if cat is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found")
     if cat.type != tx_type:
@@ -334,7 +337,13 @@ async def update_transaction(
     )
 
     _validate_transfer_accounts(new_type, new_account_id, new_target_id)
-    await _validate_category(db, user_id, new_type, new_category_id)
+    await _validate_category(
+        db,
+        user_id,
+        new_type,
+        new_category_id,
+        allow_archived=(new_category_id == tx.category_id),
+    )
 
     accounts_map = await _lock_accounts(
         db,
@@ -379,6 +388,23 @@ async def update_transaction(
 
     await db.commit()
     await db.refresh(tx)
+    return await _build_transaction_out(db, tx)
+
+
+async def get_transaction(
+    db: AsyncSession,
+    user_id: int,
+    tx_id: int,
+) -> TransactionOut:
+    tx = await db.scalar(
+        select(Transaction).where(
+            Transaction.id == tx_id,
+            Transaction.user_id == user_id,
+            Transaction.is_deleted.is_(False),
+        )
+    )
+    if tx is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transaction not found")
     return await _build_transaction_out(db, tx)
 
 
@@ -442,7 +468,10 @@ async def list_transactions(
     if keyword:
         cleaned_kw = keyword.strip()
         if cleaned_kw:
-            conditions.append(Transaction.note.ilike(f"%{cleaned_kw}%"))
+            escaped_kw = (
+                cleaned_kw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            )
+            conditions.append(Transaction.note.ilike(f"%{escaped_kw}%", escape="\\"))
 
     agg_row = (
         await db.execute(

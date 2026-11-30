@@ -2,7 +2,7 @@ import re
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 AccountType = Literal["wechat", "alipay", "bank", "cash", "credit", "other"]
 _CARD_LAST4_RE = re.compile(r"^\d{4}$")
@@ -61,6 +61,13 @@ class AccountUpdate(BaseModel):
     @classmethod
     def validate_card_last4(cls, v: str | None) -> str | None:
         return _normalize_card_last4(v)
+
+    @model_validator(mode="after")
+    def reject_null_required_fields(self) -> "AccountUpdate":
+        for field in ("name", "type", "sort_order", "is_archived"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be null")
+        return self
 
 
 class AccountOut(BaseModel):

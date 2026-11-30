@@ -57,6 +57,15 @@ async def create_transaction(
     return tx_out
 
 
+@router.get("/{tx_id}", response_model=TransactionOut)
+async def get_transaction(
+    tx_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> TransactionOut:
+    return await transaction_service.get_transaction(db, current_user.id, tx_id)
+
+
 @router.patch("/{tx_id}", response_model=TransactionOut)
 async def update_transaction(
     tx_id: int,

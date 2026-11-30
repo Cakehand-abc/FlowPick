@@ -1,10 +1,19 @@
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 TransactionType = Literal["expense", "income", "transfer"]
+_SHANGHAI_TZ = timezone(timedelta(hours=8), name="Asia/Shanghai")
+
+
+def _normalize_occurred_at(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=_SHANGHAI_TZ).astimezone(UTC)
+    return value.astimezone(UTC)
 
 
 class TransactionCreate(BaseModel):
@@ -17,6 +26,11 @@ class TransactionCreate(BaseModel):
     category_id: int | None = None
     occurred_at: datetime | None = None
     note: str = Field(default="", max_length=255)
+
+    @field_validator("occurred_at")
+    @classmethod
+    def normalize_occurred_at(cls, v: datetime | None) -> datetime | None:
+        return _normalize_occurred_at(v)
 
     @model_validator(mode="after")
     def validate_type_relations(self) -> "TransactionCreate":
@@ -44,6 +58,11 @@ class TransactionUpdate(BaseModel):
     category_id: int | None = None
     occurred_at: datetime | None = None
     note: str | None = Field(default=None, max_length=255)
+
+    @field_validator("occurred_at")
+    @classmethod
+    def normalize_occurred_at(cls, v: datetime | None) -> datetime | None:
+        return _normalize_occurred_at(v)
 
 
 class TransactionOut(BaseModel):

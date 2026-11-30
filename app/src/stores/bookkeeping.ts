@@ -87,8 +87,14 @@ export const useBookkeepingStore = defineStore('bookkeeping', () => {
   }
 
   async function changeMonth(delta: number): Promise<void> {
-    yearMonth.value = shiftYearMonth(yearMonth.value, delta)
-    await loadTransactions()
+    const prev = yearMonth.value
+    yearMonth.value = shiftYearMonth(prev, delta)
+    try {
+      await loadTransactions()
+    } catch (err) {
+      yearMonth.value = prev
+      throw err
+    }
   }
 
   async function createTransaction(payload: TransactionCreatePayload): Promise<TransactionItem> {

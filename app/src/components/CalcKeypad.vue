@@ -91,7 +91,7 @@ function handleKeyPress(key: string): void {
 <style scoped>
 .calc-keypad {
   background: #f2f3f5;
-  padding: 8px;
+  padding: 8px 8px calc(8px + env(safe-area-inset-bottom));
   display: flex;
   flex-direction: column;
   gap: 6px;

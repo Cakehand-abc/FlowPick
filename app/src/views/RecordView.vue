@@ -3,10 +3,14 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { showToast } from 'vant'
 
-import type { TransactionType } from '@/api/bookkeeping'
+import { fetchTransactionByIdApi, type TransactionType } from '@/api/bookkeeping'
 import CalcKeypad from '@/components/CalcKeypad.vue'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
-import { centsToEditableString, evaluateExpressionToCents } from '@/utils/calc'
+import {
+  centsToEditableString,
+  evaluateExpressionToCents,
+  hasPendingOperator,
+} from '@/utils/calc'
 import { resolveAccountIcon, resolveCategoryIcon } from '@/utils/icons'
 import { formatCents } from '@/utils/money'
 import { generateUuidV4 } from '@/utils/uuid'
@@ -58,12 +62,17 @@ const selectedTargetAccount = computed(
   () => store.accounts.find((a) => a.id === targetAccountId.value) ?? null,
 )
 
-const previewAmountText = computed(() => {
+const showPreview = computed(() => hasPendingOperator(amountExpr.value))
+
+const previewInfo = computed<{ text: string; isError: boolean }>(() => {
   const res = evaluateExpressionToCents(amountExpr.value)
-  if (!res.ok) {
-    return '0.00'
+  if (res.ok) {
+    return { text: `= ¥ ${formatCents(res.cents)}`, isError: false }
   }
-  return formatCents(res.cents)
+  return {
+    text: res.reason === 'overflow' ? '超出上限' : '需大于 0',
+    isError: true,
+  }
 })
 
 function ensureDefaults(): void {
@@ -96,14 +105,15 @@ onMounted(async () => {
   }
 
   if (isEditMode.value && editId.value !== null) {
-    if (store.transactions.length === 0) {
-      await store.loadTransactions()
-    }
-    const existing = store.transactions.find((t) => t.id === editId.value)
+    let existing = store.transactions.find((t) => t.id === editId.value)
     if (!existing) {
-      showToast('未找到该流水记录')
-      await router.replace('/')
-      return
+      try {
+        existing = await fetchTransactionByIdApi(editId.value)
+      } catch {
+        showToast('未找到该流水记录')
+        await router.replace('/')
+        return
+      }
     }
     activeType.value = existing.type
     selectedAccountId.value = existing.account_id
@@ -249,7 +259,13 @@ async function handleSubmit(cents: number): Promise<void> {
     <div class="record-dock">
       <div class="amount-bar">
         <div class="amount-expr">{{ amountExpr }}</div>
-        <div class="amount-preview">= ¥ {{ previewAmountText }}</div>
+        <div
+          v-if="showPreview"
+          class="amount-preview"
+          :class="{ 'amount-preview--error': previewInfo.isError }"
+        >
+          {{ previewInfo.text }}
+        </div>
       </div>
 
       <div class="meta-pills">
@@ -417,6 +433,10 @@ async function handleSubmit(cents: number): Promise<void> {
   color: #1677ff;
   font-weight: 600;
   flex-shrink: 0;
+}
+
+.amount-preview--error {
+  color: #f53f3f;
 }
 
 .meta-pills {
