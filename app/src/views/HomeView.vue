@@ -1,101 +1,386 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import { showToast } from 'vant'
+import { computed, onMounted } from 'vue'
+import { useRouter } from 'vue-router'
+import { showConfirmDialog, showToast } from 'vant'
 
-import { paymentBridge, type CapturedPaymentEvent } from '@/native/paymentBridge'
-import { useAppStore } from '@/stores/app'
+import type { TransactionItem } from '@/api/bookkeeping'
 import { useAuthStore } from '@/stores/auth'
+import { useBookkeepingStore } from '@/stores/bookkeeping'
+import { resolveAccountIcon, resolveCategoryIcon } from '@/utils/icons'
 import { formatCents } from '@/utils/money'
 
-const appStore = useAppStore()
+const router = useRouter()
 const authStore = useAuthStore()
-const mockEvent = ref<CapturedPaymentEvent | null>(null)
+const store = useBookkeepingStore()
 
-async function handlePing(): Promise<void> {
-  await appStore.pingBackend()
-  if (appStore.backendStatus === 'ok') {
-    if (authStore.isAuthenticated && !authStore.me) {
-      await authStore.fetchMe().catch(() => {})
+const formattedMonthTitle = computed(() => {
+  const [y, m] = store.yearMonth.split('-')
+  return `${y}年${m}月`
+})
+
+interface DayGroup {
+  dateKey: string
+  dateLabel: string
+  expenseCents: number
+  incomeCents: number
+  items: TransactionItem[]
+}
+
+function toShanghaiDateKey(iso: string): string {
+  const d = new Date(iso)
+  const utcMs = d.getTime() + d.getTimezoneOffset() * 60_000
+  const bjt = new Date(utcMs + 8 * 3_600_000)
+  const y = bjt.getFullYear()
+  const m = String(bjt.getMonth() + 1).padStart(2, '0')
+  const day = String(bjt.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+function formatDayLabel(dateKey: string): string {
+  const todayKey = toShanghaiDateKey(new Date().toISOString())
+  const yesterdayKey = toShanghaiDateKey(new Date(Date.now() - 86_400_000).toISOString())
+  if (dateKey === todayKey) {
+    return `${dateKey} 今天`
+  }
+  if (dateKey === yesterdayKey) {
+    return `${dateKey} 昨天`
+  }
+  return dateKey
+}
+
+const dayGroups = computed<DayGroup[]>(() => {
+  const map = new Map<string, DayGroup>()
+  for (const tx of store.transactions) {
+    const dateKey = toShanghaiDateKey(tx.occurred_at)
+    let group = map.get(dateKey)
+    if (!group) {
+      group = {
+        dateKey,
+        dateLabel: formatDayLabel(dateKey),
+        expenseCents: 0,
+        incomeCents: 0,
+        items: [],
+      }
+      map.set(dateKey, group)
     }
-    showToast(`后端正常，数据库: ${appStore.dbStatus}`)
-  } else {
-    showToast(`连接失败: ${appStore.lastError}`)
+    if (tx.type === 'expense') {
+      group.expenseCents += tx.amount_cents
+    } else if (tx.type === 'income') {
+      group.incomeCents += tx.amount_cents
+    }
+    group.items.push(tx)
+  }
+  return Array.from(map.values())
+})
+
+function txIconMeta(tx: TransactionItem) {
+  if (tx.type === 'transfer') {
+    return resolveCategoryIcon('transfer')
+  }
+  return resolveCategoryIcon(tx.category_icon)
+}
+
+function txTitle(tx: TransactionItem): string {
+  if (tx.type === 'transfer') {
+    return `${tx.account_name} → ${tx.target_account_name ?? ''}`
+  }
+  return tx.category_name ?? '未分类'
+}
+
+function txSub(tx: TransactionItem): string {
+  if (tx.type === 'transfer') {
+    return tx.note ? `转账 · ${tx.note}` : '账户互转'
+  }
+  return tx.note ? `${tx.account_name} · ${tx.note}` : tx.account_name
+}
+
+function txAmountText(tx: TransactionItem): string {
+  if (tx.type === 'expense') {
+    return `-¥ ${formatCents(tx.amount_cents)}`
+  }
+  if (tx.type === 'income') {
+    return `+¥ ${formatCents(tx.amount_cents)}`
+  }
+  return `¥ ${formatCents(tx.amount_cents)}`
+}
+
+async function handleDelete(tx: TransactionItem): Promise<void> {
+  try {
+    await showConfirmDialog({
+      title: '确认删除',
+      message: '删除后将自动恢复对应账户余额，是否继续？',
+    })
+    await store.deleteTransaction(tx.id)
+    showToast('已删除')
+  } catch {
+    // cancelled or failed
   }
 }
 
-function handleMockCapture(): void {
-  mockEvent.value = paymentBridge.createMockEvent(2850, '楼下面馆')
-  showToast('已触发模拟支付通知捕获')
-}
+onMounted(async () => {
+  try {
+    await store.loadAll()
+  } catch {
+    showToast('拉取账务数据失败，请检查后端连接')
+  }
+})
 </script>
 
 <template>
-  <div class="fp-page">
+  <div class="fp-page home-page">
+    <div class="month-bar">
+      <van-button size="mini" icon="arrow-left" round @click="store.changeMonth(-1)" />
+      <span class="month-title">{{ formattedMonthTitle }}</span>
+      <van-button size="mini" icon="arrow" round @click="store.changeMonth(1)" />
+    </div>
+
     <div class="summary-card">
-      <div class="summary-title">
-        FlowPick · {{ authStore.me?.default_ledger_id ? '日常账本' : '未初始化账本' }}
+      <div class="summary-top">
+        <span>日常账本 · {{ authStore.me?.username ?? '离线模式' }}</span>
+        <span>净资产 ¥ {{ formatCents(store.totalBalanceCents) }}</span>
       </div>
-      <div class="summary-amount">¥ {{ formatCents(0) }}</div>
-      <div class="summary-sub">
-        <template v-if="authStore.me">
-          当前账号: {{ authStore.me.username }} · Phase 1 鉴权闭环已就绪
-        </template>
-        <template v-else>
-          后端离线或未同步上下文，已保留本地登录态（点击下方按钮重试）
-        </template>
+      <div class="summary-expense-label">本月支出</div>
+      <div class="summary-amount">¥ {{ formatCents(store.summary.total_expense_cents) }}</div>
+      <div class="summary-bottom">
+        <span>收入 ¥ {{ formatCents(store.summary.total_income_cents) }}</span>
+        <span>结余 ¥ {{ formatCents(store.summary.net_cents) }}</span>
       </div>
     </div>
 
-    <van-cell-group inset style="margin-top: 14px">
-      <van-cell title="默认账本" :value="authStore.me?.default_ledger_id ? `日常账本 (#${authStore.me.default_ledger_id})` : '未初始化'" />
-      <van-cell title="已初始化账户" :value="`${authStore.me?.account_count ?? 0} 个`" />
-      <van-cell title="可用分类" :value="`${authStore.me?.category_count ?? 0} 个`" />
-      <van-cell title="运行环境" :value="paymentBridge.isNativeAndroid() ? 'Android App' : 'Web 浏览器调试'" />
-      <van-cell title="后端状态" :value="appStore.backendStatus" />
-      <van-cell title="数据库状态" :value="appStore.dbStatus" />
-    </van-cell-group>
-
-    <div class="actions">
-      <van-button type="primary" block round @click="handlePing">测试后端与数据库连通性</van-button>
-      <van-button plain type="primary" block round style="margin-top: 10px" @click="handleMockCapture">
-        模拟支付通知捕获（Phase 4 桥接预览）
-      </van-button>
+    <div v-if="store.accounts.length > 0" class="account-strip">
+      <div v-for="acc in store.accounts" :key="acc.id" class="account-chip">
+        <div class="account-chip-head">
+          <van-icon
+            :name="resolveAccountIcon(acc.type).icon"
+            :color="resolveAccountIcon(acc.type).color"
+            size="16"
+          />
+          <span class="account-chip-name">{{ acc.name }}</span>
+          <span v-if="acc.card_last4" class="account-last4">*{{ acc.card_last4 }}</span>
+        </div>
+        <div class="account-chip-bal">¥ {{ formatCents(acc.balance_cents) }}</div>
+      </div>
     </div>
 
-    <van-cell-group v-if="mockEvent" inset style="margin-top: 14px">
-      <van-cell title="捕获来源" :value="mockEvent.rawTitle" />
-      <van-cell title="解析金额" :value="`¥ ${formatCents(mockEvent.amountCents ?? 0)}`" />
-      <van-cell title="原始内容" :label="mockEvent.rawText" />
-    </van-cell-group>
+    <div v-if="dayGroups.length === 0 && !store.loading" class="empty-wrap">
+      <van-empty description="本月暂无流水，点击右下角 + 极速记一笔" />
+    </div>
+
+    <div v-for="group in dayGroups" :key="group.dateKey" class="day-group">
+      <div class="day-header">
+        <span>{{ group.dateLabel }}</span>
+        <span class="day-sub">
+          <template v-if="group.expenseCents > 0">支 ¥{{ formatCents(group.expenseCents) }}</template>
+          <template v-if="group.expenseCents > 0 && group.incomeCents > 0"> · </template>
+          <template v-if="group.incomeCents > 0">收 ¥{{ formatCents(group.incomeCents) }}</template>
+        </span>
+      </div>
+
+      <div class="day-card">
+        <van-swipe-cell v-for="tx in group.items" :key="tx.id">
+          <van-cell
+            clickable
+            center
+            :title="txTitle(tx)"
+            :label="txSub(tx)"
+            @click="router.push(`/record/${tx.id}`)"
+          >
+            <template #icon>
+              <div
+                class="tx-icon"
+                :style="{ backgroundColor: `${txIconMeta(tx).color}1a`, color: txIconMeta(tx).color }"
+              >
+                <van-icon :name="txIconMeta(tx).icon" size="18" />
+              </div>
+            </template>
+            <template #value>
+              <span
+                class="tx-amount"
+                :class="{
+                  'tx-amount--expense': tx.type === 'expense',
+                  'tx-amount--income': tx.type === 'income',
+                }"
+              >
+                {{ txAmountText(tx) }}
+              </span>
+            </template>
+          </van-cell>
+          <template #right>
+            <van-button
+              square
+              type="danger"
+              text="删除"
+              style="height: 100%"
+              @click="handleDelete(tx)"
+            />
+          </template>
+        </van-swipe-cell>
+      </div>
+    </div>
+
+    <button type="button" class="fab-add" aria-label="记一笔" @click="router.push('/record')">
+      <van-icon name="plus" size="26" />
+    </button>
   </div>
 </template>
 
 <style scoped>
+.home-page {
+  padding-bottom: 84px;
+}
+
+.month-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+
+.month-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: #1d2129;
+}
+
 .summary-card {
   background: linear-gradient(135deg, #1677ff, #3b9bff);
   color: #fff;
   border-radius: 16px;
-  padding: 20px;
+  padding: 18px;
 }
 
-.summary-title {
-  font-size: 13px;
+.summary-top {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
   opacity: 0.9;
 }
 
-.summary-amount {
-  font-size: 32px;
-  font-weight: 700;
-  margin: 8px 0;
-}
-
-.summary-sub {
+.summary-expense-label {
   font-size: 12px;
   opacity: 0.85;
+  margin-top: 12px;
 }
 
-.actions {
-  margin-top: 16px;
-  padding: 0 16px;
+.summary-amount {
+  font-size: 30px;
+  font-weight: 700;
+  margin: 4px 0 10px;
+}
+
+.summary-bottom {
+  display: flex;
+  justify-content: space-between;
+  font-size: 13px;
+  opacity: 0.95;
+}
+
+.account-strip {
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  padding: 12px 0 4px;
+}
+
+.account-chip {
+  background: #ffffff;
+  border-radius: 12px;
+  padding: 10px 12px;
+  min-width: 118px;
+  flex-shrink: 0;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
+}
+
+.account-chip-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: #4e5969;
+}
+
+.account-chip-name {
+  font-weight: 500;
+}
+
+.account-last4 {
+  color: #86909c;
+  font-size: 11px;
+}
+
+.account-chip-bal {
+  margin-top: 6px;
+  font-size: 14px;
+  font-weight: 600;
+  color: #1d2129;
+}
+
+.day-group {
+  margin-top: 14px;
+}
+
+.day-header {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: #86909c;
+  padding: 0 4px 6px;
+}
+
+.day-card {
+  background: #ffffff;
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.tx-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-right: 10px;
+}
+
+.tx-amount {
+  font-size: 15px;
+  font-weight: 600;
+  color: #1d2129;
+}
+
+.tx-amount--expense {
+  color: #1d2129;
+}
+
+.tx-amount--income {
+  color: #00b42a;
+}
+
+.empty-wrap {
+  margin-top: 24px;
+}
+
+.fab-add {
+  position: fixed;
+  right: 20px;
+  bottom: 72px;
+  width: 54px;
+  height: 54px;
+  border-radius: 50%;
+  border: none;
+  background: #1677ff;
+  color: #ffffff;
+  box-shadow: 0 6px 16px rgba(22, 119, 255, 0.35);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 99;
+}
+
+.fab-add:active {
+  transform: scale(0.95);
 }
 </style>

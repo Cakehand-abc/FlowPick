@@ -1,7 +1,7 @@
 import os
 from collections.abc import AsyncGenerator
 
-os.environ.setdefault("APP_ENV", "test")
+os.environ["APP_ENV"] = "test"
 
 import pytest  # noqa: E402
 from httpx import ASGITransport, AsyncClient  # noqa: E402

@@ -1,0 +1,139 @@
+import { apiClient } from './client'
+
+export type AccountType = 'wechat' | 'alipay' | 'bank' | 'cash' | 'credit' | 'other'
+export type CategoryType = 'expense' | 'income'
+export type TransactionType = 'expense' | 'income' | 'transfer'
+
+export interface AccountItem {
+  id: number
+  name: string
+  type: AccountType
+  card_last4: string | null
+  balance_cents: number
+  sort_order: number
+  is_archived: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface AccountListResponse {
+  total_balance_cents: number
+  items: AccountItem[]
+}
+
+export interface CategoryItem {
+  id: number
+  user_id: number | null
+  type: CategoryType
+  name: string
+  icon: string
+  sort_order: number
+  is_archived: boolean
+  is_preset: boolean
+}
+
+export interface TransactionItem {
+  id: number
+  client_tx_id: string
+  ledger_id: number
+  user_id: number
+  account_id: number
+  target_account_id: number | null
+  category_id: number | null
+  type: TransactionType
+  amount_cents: number
+  occurred_at: string
+  note: string
+  is_deleted: boolean
+  created_at: string
+  updated_at: string
+  category_name: string | null
+  category_icon: string | null
+  account_name: string
+  target_account_name: string | null
+}
+
+export interface TransactionSummary {
+  total_expense_cents: number
+  total_income_cents: number
+  net_cents: number
+}
+
+export interface TransactionListResponse {
+  year_month: string
+  summary: TransactionSummary
+  total_count: number
+  items: TransactionItem[]
+}
+
+export interface TransactionCreatePayload {
+  client_tx_id: string
+  ledger_id?: number
+  type: TransactionType
+  amount_cents: number
+  account_id: number
+  target_account_id?: number | null
+  category_id?: number | null
+  occurred_at?: string
+  note?: string
+}
+
+export interface TransactionUpdatePayload {
+  ledger_id?: number
+  type?: TransactionType
+  amount_cents?: number
+  account_id?: number
+  target_account_id?: number | null
+  category_id?: number | null
+  occurred_at?: string
+  note?: string
+}
+
+export async function fetchAccountsApi(includeArchived = false): Promise<AccountListResponse> {
+  const { data } = await apiClient.get<AccountListResponse>('/api/v1/accounts', {
+    params: { include_archived: includeArchived },
+  })
+  return data
+}
+
+export async function fetchCategoriesApi(type?: CategoryType): Promise<CategoryItem[]> {
+  const { data } = await apiClient.get<CategoryItem[]>('/api/v1/categories', {
+    params: type ? { type } : undefined,
+  })
+  return data
+}
+
+export async function fetchTransactionsApi(params: {
+  year_month?: string
+  ledger_id?: number
+  type?: TransactionType
+  account_id?: number
+  category_id?: number
+  keyword?: string
+  limit?: number
+  offset?: number
+}): Promise<TransactionListResponse> {
+  const { data } = await apiClient.get<TransactionListResponse>('/api/v1/transactions', {
+    params,
+  })
+  return data
+}
+
+export async function createTransactionApi(
+  payload: TransactionCreatePayload,
+): Promise<TransactionItem> {
+  const { data } = await apiClient.post<TransactionItem>('/api/v1/transactions', payload)
+  return data
+}
+
+export async function updateTransactionApi(
+  id: number,
+  payload: TransactionUpdatePayload,
+): Promise<TransactionItem> {
+  const { data } = await apiClient.patch<TransactionItem>(`/api/v1/transactions/${id}`, payload)
+  return data
+}
+
+export async function deleteTransactionApi(id: number): Promise<void> {
+  await apiClient.delete(`/api/v1/transactions/${id}`)
+}

@@ -1,0 +1,531 @@
+import re
+import uuid
+from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta, timezone
+
+from fastapi import HTTPException, status
+from sqlalchemy import case, func, or_, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
+
+from app.models.account import Account
+from app.models.category import Category
+from app.models.ledger import Ledger
+from app.models.transaction import Transaction
+from app.schemas.transaction import (
+    TransactionCreate,
+    TransactionListResponse,
+    TransactionOut,
+    TransactionSummary,
+    TransactionUpdate,
+)
+
+SHANGHAI_TZ = timezone(timedelta(hours=8), name="Asia/Shanghai")
+_YEAR_MONTH_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
+
+
+def resolve_month_range(year_month: str | None) -> tuple[str, datetime, datetime]:
+    """Resolve YYYY-MM in Asia/Shanghai into UTC half-open [start, end) bounds."""
+    if year_month is None:
+        year_month = datetime.now(SHANGHAI_TZ).strftime("%Y-%m")
+    match = _YEAR_MONTH_RE.match(year_month)
+    if not match:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="year_month must match YYYY-MM",
+        )
+    year = int(match.group(1))
+    month = int(match.group(2))
+    start_local = datetime(year, month, 1, tzinfo=SHANGHAI_TZ)
+    if month == 12:
+        end_local = datetime(year + 1, 1, 1, tzinfo=SHANGHAI_TZ)
+    else:
+        end_local = datetime(year, month + 1, 1, tzinfo=SHANGHAI_TZ)
+    return year_month, start_local.astimezone(UTC), end_local.astimezone(UTC)
+
+
+async def _resolve_ledger_id(db: AsyncSession, user_id: int, ledger_id: int | None) -> int:
+    if ledger_id is None:
+        default_id = await db.scalar(
+            select(Ledger.id).where(Ledger.owner_id == user_id, Ledger.is_default.is_(True))
+        )
+        if default_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Default ledger not found",
+            )
+        return default_id
+
+    owned = await db.scalar(
+        select(Ledger.id).where(Ledger.id == ledger_id, Ledger.owner_id == user_id)
+    )
+    if owned is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Ledger not found")
+    return owned
+
+
+async def _validate_category(
+    db: AsyncSession,
+    user_id: int,
+    tx_type: str,
+    category_id: int | None,
+) -> None:
+    if tx_type == "transfer":
+        if category_id is not None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="category_id must be null for transfer",
+            )
+        return
+
+    if category_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="category_id is required for expense and income",
+        )
+
+    cat = await db.scalar(
+        select(Category).where(
+            Category.id == category_id,
+            or_(Category.user_id.is_(None), Category.user_id == user_id),
+            Category.is_archived.is_(False),
+        )
+    )
+    if cat is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Category not found")
+    if cat.type != tx_type:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Category type does not match transaction type",
+        )
+
+
+def _validate_transfer_accounts(
+    tx_type: str,
+    account_id: int,
+    target_account_id: int | None,
+) -> None:
+    if tx_type == "transfer":
+        if target_account_id is None or target_account_id == account_id:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Transfer requires a distinct target_account_id",
+            )
+    elif target_account_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="target_account_id must be null for expense and income",
+        )
+
+
+async def _lock_accounts(
+    db: AsyncSession,
+    user_id: int,
+    account_ids: Iterable[int | None],
+) -> dict[int, Account]:
+    unique_ids = sorted({aid for aid in account_ids if aid is not None})
+    if not unique_ids:
+        return {}
+    rows = (
+        await db.scalars(
+            select(Account)
+            .where(Account.id.in_(unique_ids), Account.user_id == user_id)
+            .order_by(Account.id.asc())
+            .with_for_update()
+        )
+    ).all()
+    accounts_map = {acc.id: acc for acc in rows}
+    if len(accounts_map) != len(unique_ids):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+    return accounts_map
+
+
+def _apply_delta(
+    accounts_map: dict[int, Account],
+    tx_type: str,
+    amount_cents: int,
+    account_id: int,
+    target_account_id: int | None,
+    *,
+    reverse: bool = False,
+) -> None:
+    sign = -1 if reverse else 1
+    if tx_type == "expense":
+        accounts_map[account_id].balance_cents -= sign * amount_cents
+    elif tx_type == "income":
+        accounts_map[account_id].balance_cents += sign * amount_cents
+    elif tx_type == "transfer":
+        if target_account_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="target_account_id missing for transfer",
+            )
+        accounts_map[account_id].balance_cents -= sign * amount_cents
+        accounts_map[target_account_id].balance_cents += sign * amount_cents
+
+
+async def _build_transaction_out(db: AsyncSession, tx: Transaction) -> TransactionOut:
+    src_acc = aliased(Account)
+    dst_acc = aliased(Account)
+    row = (
+        await db.execute(
+            select(
+                Transaction,
+                Category.name.label("category_name"),
+                Category.icon.label("category_icon"),
+                src_acc.name.label("account_name"),
+                dst_acc.name.label("target_account_name"),
+            )
+            .join(src_acc, Transaction.account_id == src_acc.id)
+            .outerjoin(dst_acc, Transaction.target_account_id == dst_acc.id)
+            .outerjoin(Category, Transaction.category_id == Category.id)
+            .where(Transaction.id == tx.id)
+        )
+    ).one()
+    tx_obj, cat_name, cat_icon, acc_name, target_acc_name = row
+    return TransactionOut(
+        id=tx_obj.id,
+        client_tx_id=tx_obj.client_tx_id,
+        ledger_id=tx_obj.ledger_id,
+        user_id=tx_obj.user_id,
+        account_id=tx_obj.account_id,
+        target_account_id=tx_obj.target_account_id,
+        category_id=tx_obj.category_id,
+        type=tx_obj.type,
+        amount_cents=tx_obj.amount_cents,
+        occurred_at=tx_obj.occurred_at,
+        note=tx_obj.note,
+        is_deleted=tx_obj.is_deleted,
+        created_at=tx_obj.created_at,
+        updated_at=tx_obj.updated_at,
+        category_name=cat_name,
+        category_icon=cat_icon,
+        account_name=acc_name,
+        target_account_name=target_acc_name,
+    )
+
+
+async def _get_existing_by_client_tx_id(
+    db: AsyncSession,
+    client_tx_id: uuid.UUID,
+) -> Transaction | None:
+    return await db.scalar(select(Transaction).where(Transaction.client_tx_id == client_tx_id))
+
+
+async def create_transaction(
+    db: AsyncSession,
+    user_id: int,
+    payload: TransactionCreate,
+) -> tuple[TransactionOut, bool]:
+    existing = await _get_existing_by_client_tx_id(db, payload.client_tx_id)
+    if existing is not None:
+        if existing.user_id != user_id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="client_tx_id already exists",
+            )
+        return await _build_transaction_out(db, existing), False
+
+    ledger_id = await _resolve_ledger_id(db, user_id, payload.ledger_id)
+    _validate_transfer_accounts(payload.type, payload.account_id, payload.target_account_id)
+    await _validate_category(db, user_id, payload.type, payload.category_id)
+
+    accounts_map = await _lock_accounts(
+        db, user_id, [payload.account_id, payload.target_account_id]
+    )
+    for acc in accounts_map.values():
+        if acc.is_archived:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot record transaction on an archived account",
+            )
+
+    tx = Transaction(
+        client_tx_id=payload.client_tx_id,
+        ledger_id=ledger_id,
+        user_id=user_id,
+        account_id=payload.account_id,
+        target_account_id=payload.target_account_id,
+        category_id=payload.category_id,
+        type=payload.type,
+        amount_cents=payload.amount_cents,
+        occurred_at=payload.occurred_at or datetime.now(UTC),
+        note=payload.note.strip(),
+    )
+    db.add(tx)
+    _apply_delta(
+        accounts_map,
+        tx.type,
+        tx.amount_cents,
+        tx.account_id,
+        tx.target_account_id,
+    )
+
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        race_existing = await _get_existing_by_client_tx_id(db, payload.client_tx_id)
+        if race_existing is not None:
+            if race_existing.user_id != user_id:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="client_tx_id already exists",
+                ) from exc
+            return await _build_transaction_out(db, race_existing), False
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid transaction data",
+        ) from exc
+
+    await db.refresh(tx)
+    return await _build_transaction_out(db, tx), True
+
+
+async def update_transaction(
+    db: AsyncSession,
+    user_id: int,
+    tx_id: int,
+    payload: TransactionUpdate,
+) -> TransactionOut:
+    tx = await db.scalar(
+        select(Transaction)
+        .where(
+            Transaction.id == tx_id,
+            Transaction.user_id == user_id,
+            Transaction.is_deleted.is_(False),
+        )
+        .with_for_update()
+    )
+    if tx is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transaction not found")
+
+    fields_set = payload.model_fields_set
+    new_ledger_id = (
+        await _resolve_ledger_id(db, user_id, payload.ledger_id)
+        if "ledger_id" in fields_set and payload.ledger_id is not None
+        else tx.ledger_id
+    )
+    new_type = payload.type if "type" in fields_set and payload.type is not None else tx.type
+    new_amount = (
+        payload.amount_cents
+        if "amount_cents" in fields_set and payload.amount_cents is not None
+        else tx.amount_cents
+    )
+    new_account_id = (
+        payload.account_id
+        if "account_id" in fields_set and payload.account_id is not None
+        else tx.account_id
+    )
+    new_target_id = (
+        payload.target_account_id if "target_account_id" in fields_set else tx.target_account_id
+    )
+    new_category_id = payload.category_id if "category_id" in fields_set else tx.category_id
+    new_occurred_at = (
+        payload.occurred_at
+        if "occurred_at" in fields_set and payload.occurred_at is not None
+        else tx.occurred_at
+    )
+    new_note = (
+        payload.note.strip()
+        if "note" in fields_set and payload.note is not None
+        else tx.note
+    )
+
+    _validate_transfer_accounts(new_type, new_account_id, new_target_id)
+    await _validate_category(db, user_id, new_type, new_category_id)
+
+    accounts_map = await _lock_accounts(
+        db,
+        user_id,
+        [tx.account_id, tx.target_account_id, new_account_id, new_target_id],
+    )
+    for new_acc_id in {aid for aid in (new_account_id, new_target_id) if aid is not None}:
+        if (
+            new_acc_id not in {tx.account_id, tx.target_account_id}
+            and accounts_map[new_acc_id].is_archived
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot move transaction to an archived account",
+            )
+
+    _apply_delta(
+        accounts_map,
+        tx.type,
+        tx.amount_cents,
+        tx.account_id,
+        tx.target_account_id,
+        reverse=True,
+    )
+
+    tx.ledger_id = new_ledger_id
+    tx.type = new_type
+    tx.amount_cents = new_amount
+    tx.account_id = new_account_id
+    tx.target_account_id = new_target_id
+    tx.category_id = new_category_id
+    tx.occurred_at = new_occurred_at
+    tx.note = new_note
+
+    _apply_delta(
+        accounts_map,
+        tx.type,
+        tx.amount_cents,
+        tx.account_id,
+        tx.target_account_id,
+    )
+
+    await db.commit()
+    await db.refresh(tx)
+    return await _build_transaction_out(db, tx)
+
+
+async def delete_transaction(db: AsyncSession, user_id: int, tx_id: int) -> None:
+    tx = await db.scalar(
+        select(Transaction)
+        .where(
+            Transaction.id == tx_id,
+            Transaction.user_id == user_id,
+            Transaction.is_deleted.is_(False),
+        )
+        .with_for_update()
+    )
+    if tx is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transaction not found")
+
+    accounts_map = await _lock_accounts(db, user_id, [tx.account_id, tx.target_account_id])
+    _apply_delta(
+        accounts_map,
+        tx.type,
+        tx.amount_cents,
+        tx.account_id,
+        tx.target_account_id,
+        reverse=True,
+    )
+    tx.is_deleted = True
+    await db.commit()
+
+
+async def list_transactions(
+    db: AsyncSession,
+    user_id: int,
+    *,
+    year_month: str | None = None,
+    ledger_id: int | None = None,
+    tx_type: str | None = None,
+    account_id: int | None = None,
+    category_id: int | None = None,
+    keyword: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> TransactionListResponse:
+    resolved_ym, start_utc, end_utc = resolve_month_range(year_month)
+    resolved_ledger_id = await _resolve_ledger_id(db, user_id, ledger_id)
+
+    conditions = [
+        Transaction.user_id == user_id,
+        Transaction.ledger_id == resolved_ledger_id,
+        Transaction.is_deleted.is_(False),
+        Transaction.occurred_at >= start_utc,
+        Transaction.occurred_at < end_utc,
+    ]
+    if tx_type is not None:
+        conditions.append(Transaction.type == tx_type)
+    if account_id is not None:
+        conditions.append(
+            or_(Transaction.account_id == account_id, Transaction.target_account_id == account_id)
+        )
+    if category_id is not None:
+        conditions.append(Transaction.category_id == category_id)
+    if keyword:
+        cleaned_kw = keyword.strip()
+        if cleaned_kw:
+            conditions.append(Transaction.note.ilike(f"%{cleaned_kw}%"))
+
+    agg_row = (
+        await db.execute(
+            select(
+                func.count().label("total_count"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (Transaction.type == "expense", Transaction.amount_cents),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("total_expense"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (Transaction.type == "income", Transaction.amount_cents),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("total_income"),
+            ).where(*conditions)
+        )
+    ).one()
+
+    total_count = int(agg_row.total_count)
+    total_expense = int(agg_row.total_expense)
+    total_income = int(agg_row.total_income)
+
+    src_acc = aliased(Account)
+    dst_acc = aliased(Account)
+    rows = (
+        await db.execute(
+            select(
+                Transaction,
+                Category.name.label("category_name"),
+                Category.icon.label("category_icon"),
+                src_acc.name.label("account_name"),
+                dst_acc.name.label("target_account_name"),
+            )
+            .join(src_acc, Transaction.account_id == src_acc.id)
+            .outerjoin(dst_acc, Transaction.target_account_id == dst_acc.id)
+            .outerjoin(Category, Transaction.category_id == Category.id)
+            .where(*conditions)
+            .order_by(Transaction.occurred_at.desc(), Transaction.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+    ).all()
+
+    items = [
+        TransactionOut(
+            id=tx_obj.id,
+            client_tx_id=tx_obj.client_tx_id,
+            ledger_id=tx_obj.ledger_id,
+            user_id=tx_obj.user_id,
+            account_id=tx_obj.account_id,
+            target_account_id=tx_obj.target_account_id,
+            category_id=tx_obj.category_id,
+            type=tx_obj.type,
+            amount_cents=tx_obj.amount_cents,
+            occurred_at=tx_obj.occurred_at,
+            note=tx_obj.note,
+            is_deleted=tx_obj.is_deleted,
+            created_at=tx_obj.created_at,
+            updated_at=tx_obj.updated_at,
+            category_name=cat_name,
+            category_icon=cat_icon,
+            account_name=acc_name,
+            target_account_name=target_acc_name,
+        )
+        for tx_obj, cat_name, cat_icon, acc_name, target_acc_name in rows
+    ]
+
+    return TransactionListResponse(
+        year_month=resolved_ym,
+        summary=TransactionSummary(
+            total_expense_cents=total_expense,
+            total_income_cents=total_income,
+            net_cents=total_income - total_expense,
+        ),
+        total_count=total_count,
+        items=items,
+    )

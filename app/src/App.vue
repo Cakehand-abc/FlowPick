@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import { useRoute } from 'vue-router'
 
 const route = useRoute()
-const showTabbar = computed(() => !route.meta.public)
+const showTabbar = computed(() => !route.meta.public && !route.meta.hideTabbar)
 </script>
 
 <template>

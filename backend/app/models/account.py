@@ -14,6 +14,10 @@ class Account(Base, TimestampMixin):
             "type IN ('wechat', 'alipay', 'bank', 'cash', 'credit', 'other')",
             name="ck_accounts_type",
         ),
+        CheckConstraint(
+            "card_last4 IS NULL OR card_last4 ~ '^[0-9]{4}$'",
+            name="ck_accounts_card_last4_digits",
+        ),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
@@ -25,6 +29,7 @@ class Account(Base, TimestampMixin):
     )
     name: Mapped[str] = mapped_column(String(64), nullable=False)
     type: Mapped[str] = mapped_column(String(32), nullable=False)
+    card_last4: Mapped[str | None] = mapped_column(String(4), nullable=True)
     balance_cents: Mapped[int] = mapped_column(
         BigInteger,
         nullable=False,

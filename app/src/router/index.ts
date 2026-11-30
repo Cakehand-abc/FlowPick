@@ -5,6 +5,7 @@ import { registerUnauthorizedHandler } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import HomeView from '@/views/HomeView.vue'
 import LoginView from '@/views/LoginView.vue'
+import RecordView from '@/views/RecordView.vue'
 import SettingsView from '@/views/SettingsView.vue'
 import StatsView from '@/views/StatsView.vue'
 
@@ -13,6 +14,8 @@ export const router = createRouter({
   routes: [
     { path: '/login', name: 'login', component: LoginView, meta: { public: true } },
     { path: '/', name: 'home', component: HomeView },
+    { path: '/record', name: 'record', component: RecordView, meta: { hideTabbar: true } },
+    { path: '/record/:id', name: 'record-edit', component: RecordView, meta: { hideTabbar: true } },
     { path: '/stats', name: 'stats', component: StatsView },
     { path: '/settings', name: 'settings', component: SettingsView },
   ],
