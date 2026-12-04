@@ -16,17 +16,28 @@ import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
+import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
 
 import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.List;
 
-@CapacitorPlugin(name = "PaymentNotification")
+@CapacitorPlugin(
+    name = "PaymentNotification",
+    permissions = {
+        @Permission(
+            alias = "notifications",
+            strings = { Manifest.permission.POST_NOTIFICATIONS }
+        )
+    }
+)
 public class PaymentNotificationPlugin extends Plugin {
     private static final String BUDGET_CHANNEL_ID = "flowpick_budget_alerts";
     private static volatile PaymentNotificationPlugin activeInstance;
@@ -154,14 +165,21 @@ public class PaymentNotificationPlugin extends Plugin {
 
     @PluginMethod
     public void requestPostNotificationPermission(PluginCall call) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasPostNotificationPermission()) {
-            getActivity().requestPermissions(
-                new String[]{Manifest.permission.POST_NOTIFICATIONS},
-                4001
-            );
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || hasPostNotificationPermission()) {
+            JSObject ret = new JSObject();
+            ret.put("granted", true);
+            call.resolve(ret);
+            return;
         }
+        requestPermissionForAlias("notifications", call, "postNotificationPermCallback");
+    }
+
+    @PermissionCallback
+    private void postNotificationPermCallback(PluginCall call) {
+        boolean granted = getPermissionState("notifications") == PermissionState.GRANTED
+            || hasPostNotificationPermission();
         JSObject ret = new JSObject();
-        ret.put("granted", hasPostNotificationPermission());
+        ret.put("granted", granted);
         call.resolve(ret);
     }
 

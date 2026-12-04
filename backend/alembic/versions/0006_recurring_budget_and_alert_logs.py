@@ -103,6 +103,7 @@ def downgrade() -> None:
     op.drop_index("uq_budget_alerts_ledger_cat_month", table_name="budget_alert_logs")
     op.drop_index("uq_budget_alerts_ledger_month_total", table_name="budget_alert_logs")
     op.drop_table("budget_alert_logs")
+    op.execute(sa.text("DELETE FROM budgets WHERE year_month = 'default'"))
     op.drop_constraint("ck_budgets_year_month_format", "budgets", type_="check")
     op.create_check_constraint(
         "ck_budgets_year_month_format",

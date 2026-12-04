@@ -53,7 +53,7 @@ async function saveQuickCatBudget(): Promise<void> {
   }
   try {
     await upsertBudgetApi({
-      year_month: 'default',
+      year_month: editingCatBudget.value.is_recurring ? 'default' : store.yearMonth,
       category_id: editingCatBudget.value.category_id,
       limit_cents: cents,
     })

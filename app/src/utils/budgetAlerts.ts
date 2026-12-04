@@ -15,11 +15,17 @@ export async function notifyBudgetAlerts(alerts?: BudgetAlertItem[]): Promise<vo
       body: alert.message,
       notificationId,
     })
-
-    showNotify({
-      type: alert.threshold >= 100 ? 'danger' : 'warning',
-      message: `${alert.title}：${alert.message}`,
-      duration: 4500,
-    })
   }
+
+  const hasExceeded = alerts.some((a) => a.threshold >= 100)
+  const combinedMessage =
+    alerts.length === 1
+      ? `${alerts[0].title}：${alerts[0].message}`
+      : alerts.map((a) => a.title).join('；')
+
+  showNotify({
+    type: hasExceeded ? 'danger' : 'warning',
+    message: combinedMessage,
+    duration: 4500,
+  })
 }

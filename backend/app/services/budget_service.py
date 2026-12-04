@@ -2,6 +2,7 @@ from datetime import datetime
 
 from fastapi import HTTPException, status
 from sqlalchemy import delete, func, or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -244,7 +245,7 @@ async def upsert_budget(
         db, user_id, resolved_ledger_id, progress_ym
     )
     spent = total_spent if payload.category_id is None else by_cat.get(payload.category_id, 0)
-    _, usage_pct, _ = _compute_progress(budget_obj.limit_cents, spent)
+    _, _, budget_status = _compute_progress(budget_obj.limit_cents, spent)
 
     # Clear obsolete alert logs if user raised the budget limit
     alert_cat_filter = (
@@ -252,7 +253,7 @@ async def upsert_budget(
         if payload.category_id is None
         else BudgetAlertLog.category_id == payload.category_id
     )
-    if usage_pct < 80.0:
+    if budget_status == "normal":
         await db.execute(
             delete(BudgetAlertLog).where(
                 BudgetAlertLog.ledger_id == resolved_ledger_id,
@@ -261,7 +262,7 @@ async def upsert_budget(
             )
         )
         await db.commit()
-    elif usage_pct < 100.0:
+    elif budget_status == "warning":
         await db.execute(
             delete(BudgetAlertLog).where(
                 BudgetAlertLog.ledger_id == resolved_ledger_id,
@@ -281,27 +282,33 @@ async def upsert_budget(
     )
 
 
-async def _has_alert_log(
+async def _try_insert_alert_log(
     db: AsyncSession,
+    *,
+    user_id: int,
     ledger_id: int,
     category_id: int | None,
     year_month: str,
     threshold: int,
+    spent_cents: int,
+    limit_cents: int,
 ) -> bool:
-    cat_filter = (
-        BudgetAlertLog.category_id.is_(None)
-        if category_id is None
-        else BudgetAlertLog.category_id == category_id
-    )
-    existing = await db.scalar(
-        select(BudgetAlertLog.id).where(
-            BudgetAlertLog.ledger_id == ledger_id,
-            BudgetAlertLog.year_month == year_month,
-            BudgetAlertLog.threshold == threshold,
-            cat_filter,
+    stmt = (
+        pg_insert(BudgetAlertLog)
+        .values(
+            user_id=user_id,
+            ledger_id=ledger_id,
+            category_id=category_id,
+            year_month=year_month,
+            threshold=threshold,
+            spent_cents=spent_cents,
+            limit_cents=limit_cents,
         )
+        .on_conflict_do_nothing()
+        .returning(BudgetAlertLog.id)
     )
-    return existing is not None
+    inserted_id = await db.scalar(stmt)
+    return inserted_id is not None
 
 
 async def evaluate_budget_alerts(
@@ -353,34 +360,31 @@ async def evaluate_budget_alerts(
         if limit == 0 and spent == 0:
             continue
 
-        remaining, usage_pct, _ = _compute_progress(limit, spent)
+        remaining, usage_pct, budget_status = _compute_progress(limit, spent)
         label = c_name if c_name else "本月总"
 
-        if usage_pct >= 100.0 or (limit == 0 and spent > 0):
-            if not await _has_alert_log(db, ledger_id, key, ym, 100):
-                db.add(
-                    BudgetAlertLog(
-                        user_id=user_id,
-                        ledger_id=ledger_id,
-                        category_id=key,
-                        year_month=ym,
-                        threshold=100,
-                        spent_cents=spent,
-                        limit_cents=limit,
-                    )
+        if budget_status == "exceeded":
+            inserted_100 = await _try_insert_alert_log(
+                db,
+                user_id=user_id,
+                ledger_id=ledger_id,
+                category_id=key,
+                year_month=ym,
+                threshold=100,
+                spent_cents=spent,
+                limit_cents=limit,
+            )
+            if inserted_100:
+                await _try_insert_alert_log(
+                    db,
+                    user_id=user_id,
+                    ledger_id=ledger_id,
+                    category_id=key,
+                    year_month=ym,
+                    threshold=80,
+                    spent_cents=spent,
+                    limit_cents=limit,
                 )
-                if not await _has_alert_log(db, ledger_id, key, ym, 80):
-                    db.add(
-                        BudgetAlertLog(
-                            user_id=user_id,
-                            ledger_id=ledger_id,
-                            category_id=key,
-                            year_month=ym,
-                            threshold=80,
-                            spent_cents=spent,
-                            limit_cents=limit,
-                        )
-                    )
                 over = max(0, spent - limit)
                 alerts.append(
                     BudgetAlertOut(
@@ -400,19 +404,18 @@ async def evaluate_budget_alerts(
                         ),
                     )
                 )
-        elif usage_pct >= 80.0:
-            if not await _has_alert_log(db, ledger_id, key, ym, 80):
-                db.add(
-                    BudgetAlertLog(
-                        user_id=user_id,
-                        ledger_id=ledger_id,
-                        category_id=key,
-                        year_month=ym,
-                        threshold=80,
-                        spent_cents=spent,
-                        limit_cents=limit,
-                    )
-                )
+        elif budget_status == "warning":
+            inserted_80 = await _try_insert_alert_log(
+                db,
+                user_id=user_id,
+                ledger_id=ledger_id,
+                category_id=key,
+                year_month=ym,
+                threshold=80,
+                spent_cents=spent,
+                limit_cents=limit,
+            )
+            if inserted_80:
                 alerts.append(
                     BudgetAlertOut(
                         ledger_id=ledger_id,

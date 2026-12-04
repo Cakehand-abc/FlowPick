@@ -723,3 +723,17 @@ async def test_coffee_recurring_budget_and_tiered_alerts(
     retrigger_alerts = await _spend(coffee_cat["id"], 20500)
     assert len(retrigger_alerts) == 1
     assert retrigger_alerts[0]["threshold"] == 80
+
+    # 5. Exact integer boundary: 15999/20000 (79.995%) must NOT trigger 80%,
+    #    and 19999/20000 (99.995%) must NOT trigger 100%
+    await async_client.put(
+        "/api/v1/budgets",
+        headers=headers,
+        json={"year_month": "2026-10", "category_id": food_cat["id"], "limit_cents": 20000},
+    )
+    assert await _spend(food_cat["id"], 15999, "2026-10-10T10:00:00+08:00") == []
+    assert len(await _spend(food_cat["id"], 1, "2026-10-10T11:00:00+08:00")) == 1  # 16000 -> 80%
+    assert await _spend(food_cat["id"], 3999, "2026-10-10T12:00:00+08:00") == []  # 19999 -> <100%
+    last_alerts = await _spend(food_cat["id"], 1, "2026-10-10T13:00:00+08:00")  # 20000 -> 100%
+    assert len(last_alerts) == 1
+    assert last_alerts[0]["threshold"] == 100

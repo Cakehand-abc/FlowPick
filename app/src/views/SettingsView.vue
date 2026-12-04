@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { showToast } from 'vant'
 
@@ -81,8 +81,19 @@ async function handleMockWechatNotify(): Promise<void> {
   }
 }
 
+function handleVisibilityChange(): void {
+  if (document.visibilityState === 'visible') {
+    void refreshNotifyPermission()
+  }
+}
+
 onMounted(() => {
   void refreshNotifyPermission()
+  document.addEventListener('visibilitychange', handleVisibilityChange)
+})
+
+onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
 })
 
 async function handleSaveAndTest(): Promise<void> {
