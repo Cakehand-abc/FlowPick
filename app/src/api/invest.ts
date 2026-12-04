@@ -205,10 +205,9 @@ export async function updateFund(
 export async function reconcileScreenshot(file: File): Promise<{ diffs: ReconcileDiffItem[] }> {
   const form = new FormData()
   form.append('file', file)
-  const { data } = await http.post<{ diffs: ReconcileDiffItem[] }>(
+  const { data } = await http.postForm<{ diffs: ReconcileDiffItem[] }>(
     '/api/v1/invest/reconcile/screenshot',
     form,
-    { headers: { 'Content-Type': 'multipart/form-data' } },
   )
   return data
 }

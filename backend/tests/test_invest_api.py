@@ -194,3 +194,105 @@ async def test_cash_buckets_crud_and_isolation(async_client: AsyncClient, db_ses
 
     d2 = await async_client.delete(f"/api/v1/invest/cash-buckets/{bid}", headers=h2)
     assert d2.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_group_weights_rejects_duplicate_and_partial(
+    async_client: AsyncClient, db_session
+) -> None:
+    """PUT /groups/weights rejects duplicate group_id or missing groups with 422."""
+    user = User(username="wt_dup", password_hash="hashed", display_name="WTD")
+    db_session.add(user)
+    await db_session.commit()
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+
+    ov = await async_client.get("/api/v1/invest/overview", headers=headers)
+    groups = ov.json()["l2_metrics"]
+
+    # Duplicate group_id summing to 10000
+    dup = [
+        {"group_id": groups[0]["group_id"], "target_weight_bp": 5000},
+        {"group_id": groups[0]["group_id"], "target_weight_bp": 5000},
+    ]
+    r_dup = await async_client.put(
+        "/api/v1/invest/groups/weights", headers=headers, json={"weights": dup}
+    )
+    assert r_dup.status_code == 422
+
+    # Partial (missing groups) summing to 10000
+    partial = [{"group_id": groups[0]["group_id"], "target_weight_bp": 10000}]
+    r_part = await async_client.put(
+        "/api/v1/invest/groups/weights", headers=headers, json={"weights": partial}
+    )
+    assert r_part.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_manual_confirmed_sell_deducts_fifo(async_client: AsyncClient, db_session) -> None:
+    """POST /trades/manual with already_confirmed=True & SELL deducts FIFO from CONFIRMED lots."""
+    user = User(username="fifo_sell", password_hash="hashed", display_name="FS")
+    db_session.add(user)
+    await db_session.commit()
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+
+    ov = await async_client.get("/api/v1/invest/overview", headers=headers)
+    csi_id = next(f["id"] for f in ov.json()["funds"] if f["fund_code"] == "000311")
+
+    lot = InvestLot(
+        user_id=user.id,
+        fund_id=csi_id,
+        source="MANUAL",
+        trade_date=date(2026, 1, 1),
+        amount_cents=10_000,
+        shares_1e2=10_000,
+        remaining_shares_1e2=10_000,
+        nav_1e4=10000,
+        status="CONFIRMED",
+    )
+    db_session.add(lot)
+    await db_session.commit()
+
+    resp = await async_client.post(
+        "/api/v1/invest/trades/manual",
+        headers=headers,
+        json={
+            "action": "SELL",
+            "fund_id": csi_id,
+            "amount_cents": 4_000,
+            "already_confirmed": True,
+        },
+    )
+    assert resp.status_code == 201
+    await db_session.refresh(lot)
+    assert lot.remaining_shares_1e2 == 6_000
+
+
+@pytest.mark.asyncio
+async def test_reconcile_screenshot_handles_dirty_fields(
+    async_client: AsyncClient,
+    db_session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dirty VLM actual_shares_1e2 (comma string, negative) is safely parsed without 500."""
+    user = User(username="rec_dirty", password_hash="hashed", display_name="RD")
+    db_session.add(user)
+    await db_session.commit()
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+    await async_client.get("/api/v1/invest/overview", headers=headers)
+
+    async def _dirty_parse(image_bytes: bytes, content_type: str):
+        return [
+            {"fund_code": "017641", "fund_name": "标普500", "actual_shares_1e2": "1,234"},
+            {"fund_code": "000311", "fund_name": "沪深300", "actual_shares_1e2": -50},
+        ]
+
+    monkeypatch.setattr("app.api.v1.invest.parse_holdings_screenshot", _dirty_parse)
+    ss = await async_client.post(
+        "/api/v1/invest/reconcile/screenshot",
+        headers=headers,
+        files={"file": ("h.png", b"png", "image/png")},
+    )
+    assert ss.status_code == 200
+    diffs = {d["fund_code"]: d for d in ss.json()["diffs"]}
+    assert diffs["017641"]["actual_shares_1e2"] == 1234
+    assert diffs["000311"]["actual_shares_1e2"] == 0

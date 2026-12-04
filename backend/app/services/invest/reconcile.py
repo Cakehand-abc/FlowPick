@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import httpx
@@ -57,20 +58,32 @@ async def parse_holdings_screenshot(
         "Authorization": f"Bearer {settings.LLM_API_KEY}",
         "Content-Type": "application/json",
     }
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        resp = await client.post(f"{base_url}/chat/completions", json=payload, headers=headers)
-        resp.raise_for_status()
-        data = resp.json()
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(f"{base_url}/chat/completions", json=payload, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"VLM 视觉模型请求失败：{exc}",
+        ) from exc
 
-    content = data["choices"][0]["message"]["content"].strip()
-    if content.startswith("```"):
-        content = content.strip("`")
-        if content.startswith("json"):
-            content = content[4:].strip()
-    parsed = json.loads(content)
-    if not isinstance(parsed, list):
-        raise ValueError("VLM response is not a JSON list")
-    return parsed
+    try:
+        content = data["choices"][0]["message"]["content"].strip()
+        if content.startswith("```"):
+            content = content.strip("`")
+            if content.startswith("json"):
+                content = content[4:].strip()
+        parsed = json.loads(content)
+        if not isinstance(parsed, list):
+            raise ValueError("VLM response is not a JSON list")
+        return parsed
+    except (json.JSONDecodeError, ValueError, KeyError, IndexError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="VLM 截图识别结果格式异常，请重试或使用手动校准",
+        ) from exc
 
 
 async def build_reconcile_diffs(
@@ -101,7 +114,12 @@ async def build_reconcile_diffs(
     for item in extracted:
         fcode = item.get("fund_code")
         fname = str(item.get("fund_name") or "").strip()
-        actual_1e2 = int(item.get("actual_shares_1e2") or 0)
+        raw_shares = item.get("actual_shares_1e2")
+        try:
+            cleaned = str(raw_shares if raw_shares is not None else "0").replace(",", "").strip()
+            actual_1e2 = max(0, int(Decimal(cleaned)))
+        except (InvalidOperation, ValueError, TypeError):
+            actual_1e2 = 0
 
         matched_fund = by_code.get(str(fcode)) if fcode else None
         if matched_fund is None and fname:

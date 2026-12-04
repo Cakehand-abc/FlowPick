@@ -468,12 +468,17 @@ async def update_group_weights(
         await db.scalars(select(InvestGroup).where(InvestGroup.user_id == current_user.id))
     ).all()
     by_id = {g.id: g for g in groups}
-    for item in payload.weights:
-        if item.group_id not in by_id:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Group {item.group_id} not found",
-            )
+    req_ids = [item.group_id for item in payload.weights]
+    if len(req_ids) != len(set(req_ids)):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="存在重复的分组 ID",
+        )
+    if set(req_ids) != set(by_id.keys()):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="必须提交当前用户的全部分组权重",
+        )
     if sum(item.target_weight_bp for item in payload.weights) != 10000:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -583,10 +588,50 @@ async def create_manual_trade(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fund not found")
 
     t_date = payload.trade_date or datetime.now(SHANGHAI_TZ).date()
+    nav_used: int | None = None
     if payload.already_confirmed:
-        shares = payload.shares_1e2 if payload.shares_1e2 is not None else payload.amount_cents
+        latest_nav = await db.scalar(
+            select(InvestNavHistory.nav_1e4)
+            .where(InvestNavHistory.fund_code == fund.fund_code)
+            .order_by(InvestNavHistory.nav_date.desc())
+            .limit(1)
+        )
+        nav_used = int(latest_nav) if latest_nav is not None and latest_nav > 0 else 10000
         lot_status = "CONFIRMED"
-        rem_shares = shares if payload.action == "BUY" else 0
+        if payload.action == "BUY":
+            if payload.shares_1e2 is not None:
+                shares = payload.shares_1e2
+            else:
+                net_cents = (payload.amount_cents * 10000) // (10000 + fund.buy_fee_bp)
+                shares = (net_cents * 10000) // nav_used
+            rem_shares = shares
+        else:
+            shares = (
+                payload.shares_1e2
+                if payload.shares_1e2 is not None
+                else (payload.amount_cents * 10000) // nav_used
+            )
+            rem_shares = 0
+            sell_rem = shares
+            fifo_lots = (
+                await db.scalars(
+                    select(InvestLot)
+                    .where(
+                        InvestLot.user_id == current_user.id,
+                        InvestLot.fund_id == fund.id,
+                        InvestLot.status == "CONFIRMED",
+                        InvestLot.remaining_shares_1e2 > 0,
+                    )
+                    .order_by(InvestLot.trade_date.asc(), InvestLot.id.asc())
+                    .with_for_update()
+                )
+            ).all()
+            for src_lot in fifo_lots:
+                if sell_rem <= 0:
+                    break
+                take = min(src_lot.remaining_shares_1e2, sell_rem)
+                src_lot.remaining_shares_1e2 -= take
+                sell_rem -= take
     else:
         shares = 0
         rem_shares = 0
@@ -600,7 +645,7 @@ async def create_manual_trade(
         amount_cents=payload.amount_cents,
         shares_1e2=shares,
         remaining_shares_1e2=rem_shares,
-        nav_1e4=10000 if payload.already_confirmed else None,
+        nav_1e4=nav_used,
         status=lot_status,
     )
     db.add(lot)
