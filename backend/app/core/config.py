@@ -50,8 +50,8 @@ class Settings(BaseSettings):
     # Phase 5B: Investment NAV sync & DCA prebooking cron
     INVEST_CRON_ENABLED: bool = False
     INVEST_NAV_SYNC_HOUR: int = 22
-    INVEST_DCA_BOOK_HOUR: int = 15
-    INVEST_DCA_BOOK_MINUTE: int = 35
+    INVEST_DCA_BOOK_HOUR: int = 8
+    INVEST_DCA_BOOK_MINUTE: int = 0
     INVEST_NAV_TIMEOUT_SECONDS: float = 10.0
 
     @property

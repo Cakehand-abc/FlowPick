@@ -2,13 +2,14 @@ import asyncio
 import contextlib
 import logging
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1 import api_router
 from app.core.config import settings
+from app.core.constants import SHANGHAI_TZ
 from app.core.database import AsyncSessionLocal, engine
 from app.services.email_ingestor import sync_owner_mailbox
 from app.services.invest.dca_sync import run_dca_prebooking
@@ -25,12 +26,11 @@ async def _imap_poll_loop() -> None:
 
 
 async def _invest_cron_loop() -> None:
-    sh_tz = timezone(timedelta(hours=8))
     last_dca_date: date | None = None
     last_nav_date: date | None = None
     while True:
         await asyncio.sleep(60)
-        now_sh = datetime.now(sh_tz)
+        now_sh = datetime.now(SHANGHAI_TZ)
         today = now_sh.date()
         if (
             last_dca_date != today

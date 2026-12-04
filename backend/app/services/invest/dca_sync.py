@@ -4,16 +4,15 @@ from __future__ import annotations
 
 import calendar as std_calendar
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from typing import Literal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.constants import SHANGHAI_TZ
 from app.models.invest import InvestDcaSchedule, InvestFund, InvestLot
 from app.services.invest.calendar import is_cn_trading_day, next_trading_day
-
-SHANGHAI_TZ = timezone(timedelta(hours=8))
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +144,9 @@ async def handle_dca_webhook(
     sh_date = sh_dt.date()
     min_date = sh_date - timedelta(days=3)
 
+    if is_cn_trading_day(sh_date):
+        await run_dca_prebooking(db, target_date=sh_date, user_id=user_id)
+
     target_status = "FAILED" if event_type == "DCA_FAILED" else "DEDUCTED"
 
     stmt = (
@@ -171,14 +173,17 @@ async def handle_dca_webhook(
     matched_lot: InvestLot | None = None
     matched_fund: InvestFund | None = None
 
+    # Prioritize same-day (sh_date) candidates first, then earlier window candidates
+    ordered = sorted(candidates, key=lambda pair: (0 if pair[0].trade_date == sh_date else 1))
+
     if fund_code:
-        for lot, fund in candidates:
+        for lot, fund in ordered:
             if fund.fund_code == fund_code:
                 matched_lot, matched_fund = lot, fund
                 break
 
     if matched_lot is None:
-        for lot, fund in candidates:
+        for lot, fund in ordered:
             kw = kw_by_fund.get(fund.id)
             if (
                 (kw and kw in raw_text)
@@ -187,6 +192,9 @@ async def handle_dca_webhook(
             ):
                 matched_lot, matched_fund = lot, fund
                 break
+
+    if matched_lot is None and len(candidates) == 1:
+        matched_lot, matched_fund = candidates[0]
 
     if matched_lot is None or matched_fund is None:
         return DcaWebhookResult(matched=False, lot_id=None, fund_code=None, new_status=None)
@@ -200,7 +208,8 @@ async def handle_dca_webhook(
     if target_status == "FAILED":
         alert_title = f"定投扣款失败：{matched_fund.fund_name}"
         alert_body = (
-            f"基金 {matched_fund.fund_code} 原定投 {matched_lot.amount_cents / 100:.2f} 元扣款失败，"
+            f"基金 {matched_fund.fund_code} 原定投 "
+            f"{matched_lot.amount_cents / 100:.2f} 元扣款失败，"
             "已自动从有效市值中剔除，请检查银行卡余额。"
         )
 

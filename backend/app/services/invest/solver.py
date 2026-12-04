@@ -317,10 +317,7 @@ class RebalanceSolver:
                     total_aum_after_cents=0,
                     group_metrics=_compute_metrics(groups, targets_bp, {}, {}, 0, 0),
                 )
-            target_vals = {
-                g.group_id: (new_cash_cents * targets_bp[g.group_id]) // 10000
-                for g in groups
-            }
+            target_vals = _compute_target_values(groups, targets_bp, new_cash_cents)
             buys, park_cash = _water_fill_buys(groups, new_cash_cents, target_vals, config)
             instructions: list[TradeInstruction] = []
             for g in groups:
@@ -341,11 +338,13 @@ class RebalanceSolver:
         # 2. Small-AUM silent period (< rebalance_min_aum_cents): NO SELLS allowed
         if total_before < config.rebalance_min_aum_cents:
             cur_vals = {g.group_id: g.effective_value_cents for g in groups}
-            overweight = any(
-                ((cur_vals[g.group_id] * 10000) // total_before) - targets_bp[g.group_id]
-                >= config.weight_deviation_bp
+            overweight_codes = [
+                g.code
                 for g in groups
-            )
+                if ((cur_vals[g.group_id] * 10000) // total_before) - targets_bp[g.group_id]
+                >= config.weight_deviation_bp
+            ]
+            overweight = bool(overweight_codes)
             if new_cash_cents <= 0:
                 mode = "INCREMENTAL_REDIRECT" if overweight else "NO_OP"
                 return RebalancePlan(
@@ -356,15 +355,16 @@ class RebalanceSolver:
                     group_metrics=_compute_metrics(
                         groups, targets_bp, {}, {}, total_before, total_before
                     ),
-                    notes=("静默期禁止卖出，建议后续定投向低配分组倾斜",)
+                    notes=(
+                        f"静默期禁止卖出，超配分组：{', '.join(overweight_codes)}，"
+                        "建议后续定投向低配分组倾斜",
+                    )
                     if overweight
                     else (),
                 )
 
             v_new = total_before + new_cash_cents
-            target_vals = {
-                g.group_id: (v_new * targets_bp[g.group_id]) // 10000 for g in groups
-            }
+            target_vals = _compute_target_values(groups, targets_bp, v_new)
             buys, park_cash = _water_fill_buys(groups, new_cash_cents, target_vals, config)
             instructions = []
             for g in groups:

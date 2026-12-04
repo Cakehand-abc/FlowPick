@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, get_db
+from app.core.constants import SHANGHAI_TZ
 from app.models.invest import InvestDcaSchedule, InvestFund
 from app.models.user import User
 from app.services.invest.dca_sync import handle_dca_webhook, run_dca_prebooking
@@ -59,7 +60,7 @@ class DcaScheduleCreate(BaseModel):
     amount_cents: int = Field(gt=0, le=9_999_999_999)
     frequency: Literal["TRADING_DAILY", "MONTHLY_DAYS"]
     schedule_days: list[int] = Field(default_factory=list)
-    match_keyword: str | None = Field(default=None, max_length=100)
+    match_keyword: str = Field(default="", max_length=128)
     is_active: bool = True
 
 
@@ -129,7 +130,11 @@ async def trigger_dca_prebook(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> SyncDcaPrebookResponse:
-    target = payload.target_date if payload and payload.target_date else date.today()
+    target = (
+        payload.target_date
+        if payload and payload.target_date
+        else datetime.now(SHANGHAI_TZ).date()
+    )
     res = await run_dca_prebooking(db, target_date=target, user_id=current_user.id)
     return SyncDcaPrebookResponse(
         target_date=res.target_date,
@@ -175,7 +180,7 @@ async def create_dca_schedule(
         amount_cents=payload.amount_cents,
         frequency=payload.frequency,
         schedule_days=payload.schedule_days,
-        match_keyword=payload.match_keyword,
+        match_keyword=(payload.match_keyword or "").strip(),
         is_active=payload.is_active,
     )
     db.add(sched)
@@ -201,6 +206,8 @@ async def update_dca_schedule(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Schedule not found")
 
     for field, val in payload.model_dump(exclude_unset=True).items():
+        if field == "match_keyword":
+            val = (val or "").strip()
         setattr(sched, field, val)
     await db.commit()
     await db.refresh(sched)

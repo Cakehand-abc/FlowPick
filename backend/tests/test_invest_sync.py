@@ -175,8 +175,8 @@ async def test_nav_sync_and_integer_exact_settlement_with_fifo_sell(db_session) 
     await db_session.commit()
 
     class _MockFetcher(NavFetcher):
-        async def fetch_latest(self, fund_code: str) -> NavRecord | None:
-            return NavRecord(fund_code=fund_code, nav_date=date(2026, 3, 2), nav_1e4=12345)
+        async def fetch_recent(self, fund_code: str, page_size: int = 10) -> list[NavRecord]:
+            return [NavRecord(fund_code=fund_code, nav_date=date(2026, 3, 2), nav_1e4=12345)]
 
     sync_res = await sync_active_fund_navs(db_session, fetcher=_MockFetcher())
     assert sync_res.synced_count == 7
@@ -246,3 +246,127 @@ async def test_invest_api_auth_and_cross_user_isolation(
         headers={"Authorization": f"Bearer {tok_b}"},
     )
     assert del_b.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_dca_schedule_omit_match_keyword_no_500(
+    async_client: AsyncClient, db_session
+) -> None:
+    """Omitting match_keyword defaults to empty string and returns 201."""
+    user = User(username="kw_user", password_hash="hashed", display_name="KW")
+    db_session.add(user)
+    await db_session.flush()
+    await seed_default_invest_portfolio(db_session, user.id)
+    await db_session.commit()
+
+    fund = await db_session.scalar(
+        select(InvestFund).where(InvestFund.user_id == user.id, InvestFund.fund_code == "017641")
+    )
+    assert fund is not None
+    tok = create_access_token(str(user.id))
+
+    resp = await async_client.post(
+        "/api/v1/invest/dca-schedules",
+        headers={"Authorization": f"Bearer {tok}"},
+        json={
+            "fund_id": fund.id,
+            "amount_cents": 1000,
+            "frequency": "TRADING_DAILY",
+            "schedule_days": [],
+        },
+    )
+    assert resp.status_code == 201
+    assert resp.json()["match_keyword"] == ""
+
+
+@pytest.mark.asyncio
+async def test_dca_webhook_auto_prebooks_today_without_touching_yesterday(db_session) -> None:
+    """Webhook on trading day auto-prebooks today's lot and flips it instead of yesterday's."""
+    user = User(username="early_sms", password_hash="hashed", display_name="Early")
+    db_session.add(user)
+    await db_session.flush()
+    await seed_default_invest_portfolio(db_session, user.id)
+
+    sp500 = await db_session.scalar(
+        select(InvestFund).where(InvestFund.user_id == user.id, InvestFund.fund_code == "017641")
+    )
+    assert sp500 is not None
+    db_session.add(
+        InvestDcaSchedule(
+            user_id=user.id,
+            fund_id=sp500.id,
+            amount_cents=1000,
+            frequency="TRADING_DAILY",
+            schedule_days=[],
+            match_keyword="标普500",
+            is_active=True,
+        )
+    )
+    yesterday_lot = InvestLot(
+        user_id=user.id,
+        fund_id=sp500.id,
+        source="DCA_AUTO",
+        trade_date=date(2026, 3, 2),
+        amount_cents=1000,
+        shares_1e2=0,
+        remaining_shares_1e2=0,
+        status="DEDUCTED",
+    )
+    db_session.add(yesterday_lot)
+    await db_session.commit()
+
+    # 2026-03-03 08:45 Shanghai (before any cron): webhook arrives
+    occ = datetime(2026, 3, 3, 8, 45, tzinfo=SHANGHAI_TZ)
+    res = await handle_dca_webhook(
+        db_session,
+        user_id=user.id,
+        event_type="DCA_FAILED",
+        raw_text="招商银行标普500定投扣款失败",
+        occurred_at=occ,
+    )
+    assert res.matched is True
+    assert res.new_status == "FAILED"
+    assert res.lot_id != yesterday_lot.id
+
+    await db_session.refresh(yesterday_lot)
+    assert yesterday_lot.status == "DEDUCTED"
+
+
+@pytest.mark.asyncio
+async def test_nav_sync_fetch_recent_backfills_multi_day_pending_lots(db_session) -> None:
+    """fetch_recent upserts multi-day NAVs so a 2-day-old PENDING_BUY settles in one sync."""
+    user = User(username="backfill_u", password_hash="hashed", display_name="Backfill")
+    db_session.add(user)
+    await db_session.flush()
+    await seed_default_invest_portfolio(db_session, user.id)
+
+    sp500 = await db_session.scalar(
+        select(InvestFund).where(InvestFund.user_id == user.id, InvestFund.fund_code == "017641")
+    )
+    assert sp500 is not None
+    old_pending = InvestLot(
+        user_id=user.id,
+        fund_id=sp500.id,
+        source="DCA_AUTO",
+        trade_date=date(2026, 3, 2),
+        amount_cents=1000,
+        shares_1e2=0,
+        remaining_shares_1e2=0,
+        status="PENDING_BUY",
+    )
+    db_session.add(old_pending)
+    await db_session.commit()
+
+    class _MultiDayFetcher(NavFetcher):
+        async def fetch_recent(self, fund_code: str, page_size: int = 10) -> list[NavRecord]:
+            return [
+                NavRecord(fund_code=fund_code, nav_date=date(2026, 3, 4), nav_1e4=10500),
+                NavRecord(fund_code=fund_code, nav_date=date(2026, 3, 2), nav_1e4=10000),
+            ]
+
+    await sync_active_fund_navs(db_session, fetcher=_MultiDayFetcher())
+    settle_res = await settle_pending_lots(db_session, user_id=user.id)
+    assert settle_res.settled_buy_count == 1
+    await db_session.refresh(old_pending)
+    assert old_pending.status == "CONFIRMED"
+    assert old_pending.nav_1e4 == 10000

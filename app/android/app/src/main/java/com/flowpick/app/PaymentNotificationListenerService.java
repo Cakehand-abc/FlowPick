@@ -1,9 +1,18 @@
 package com.flowpick.app;
 
+import android.Manifest;
 import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
+
+import androidx.core.app.NotificationCompat;
+import androidx.core.app.NotificationManagerCompat;
+import androidx.core.content.ContextCompat;
 
 import org.json.JSONObject;
 
@@ -86,8 +95,35 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         return null;
     }
 
+    private void showDcaFailedNotification(String summary) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+            && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        String channelId = "flowpick_budget_alerts";
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel channel = new NotificationChannel(
+                channelId,
+                "预算与定投提醒",
+                NotificationManager.IMPORTANCE_HIGH
+            );
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) {
+                nm.createNotificationChannel(channel);
+            }
+        }
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(this, channelId)
+            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setContentTitle("招行定投扣款失败")
+            .setContentText(summary.isEmpty() ? "请检查银行卡余额" : summary)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true);
+        NotificationManagerCompat.from(this).notify((int) (System.currentTimeMillis() & 0x7fffffff), builder.build());
+    }
+
     private void postDcaWebhookInBackground(String eventType, String rawText, long postTimeMillis) {
-        final String baseUrl = PaymentCaptureStore.getApiBaseUrl(this);
+        final String baseUrl = PaymentCaptureStore.getApiBaseUrl(this).replaceAll("/+$", "");
         final String token = PaymentCaptureStore.getAccessToken(this);
         if (baseUrl.isEmpty() || token.isEmpty()) {
             return;
@@ -95,8 +131,8 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         UPLOAD_EXECUTOR.execute(() -> {
             HttpURLConnection conn = null;
             try {
-                SimpleDateFormat iso = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US);
-                iso.setTimeZone(TimeZone.getTimeZone("Asia/Shanghai"));
+                SimpleDateFormat iso = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US);
+                iso.setTimeZone(TimeZone.getTimeZone("UTC"));
                 JSONObject body = new JSONObject();
                 body.put("event_type", eventType);
                 body.put("raw_text", rawText.isEmpty() ? eventType : rawText);
@@ -157,6 +193,9 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         if ("cmb.pb".equals(pkg) || isSmsPkg) {
             String dcaEventType = detectCmbDcaEventType(pkg, combined);
             if (dcaEventType != null) {
+                if ("DCA_FAILED".equals(dcaEventType)) {
+                    showDcaFailedNotification(combined.trim());
+                }
                 postDcaWebhookInBackground(dcaEventType, combined.trim(), sbn.getPostTime());
                 return;
             }

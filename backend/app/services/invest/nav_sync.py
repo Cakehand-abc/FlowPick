@@ -44,19 +44,20 @@ class NavFetcher:
 
     BASE_URL = "https://api.fund.eastmoney.com/f10/lsjz"
 
-    async def fetch_latest(self, fund_code: str) -> NavRecord | None:
+    async def fetch_recent(self, fund_code: str, page_size: int = 10) -> list[NavRecord]:
         timeout = settings.INVEST_NAV_TIMEOUT_SECONDS
         headers = {
             "Referer": "https://fundf10.eastmoney.com/",
             "User-Agent": "Mozilla/5.0",
         }
-        params = {"fundCode": fund_code, "pageIndex": 1, "pageSize": 5}
+        params = {"fundCode": fund_code, "pageIndex": 1, "pageSize": page_size}
         async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
             resp = await client.get(self.BASE_URL, params=params)
             resp.raise_for_status()
             payload = resp.json()
 
         items = (payload.get("Data") or {}).get("LSJZList") or []
+        records: list[NavRecord] = []
         for item in items:
             fsrq = item.get("FSRQ")
             dwjz = item.get("DWJZ")
@@ -65,8 +66,12 @@ class NavFetcher:
             nav_date = date.fromisoformat(str(fsrq))
             nav_1e4 = int((Decimal(str(dwjz)) * Decimal(10000)).to_integral_value())
             if nav_1e4 > 0:
-                return NavRecord(fund_code=fund_code, nav_date=nav_date, nav_1e4=nav_1e4)
-        return None
+                records.append(NavRecord(fund_code=fund_code, nav_date=nav_date, nav_1e4=nav_1e4))
+        return records
+
+    async def fetch_latest(self, fund_code: str) -> NavRecord | None:
+        records = await self.fetch_recent(fund_code, page_size=5)
+        return records[0] if records else None
 
 
 async def sync_active_fund_navs(
@@ -87,38 +92,42 @@ async def sync_active_fund_navs(
     nav_fetcher = fetcher or NavFetcher()
     sem = asyncio.Semaphore(4)
 
-    async def _fetch_one(code: str) -> tuple[str, NavRecord | None]:
+    async def _fetch_one(code: str) -> tuple[str, list[NavRecord]]:
         async with sem:
             try:
-                rec = await nav_fetcher.fetch_latest(code)
-                return code, rec
+                recs = await nav_fetcher.fetch_recent(code, page_size=10)
+                if not recs:
+                    latest = await nav_fetcher.fetch_latest(code)
+                    recs = [latest] if latest is not None else []
+                return code, recs
             except Exception as exc:
                 logger.warning("Failed to fetch NAV for fund %s: %s", code, exc)
-                return code, None
+                return code, []
 
     results = await asyncio.gather(*(_fetch_one(c) for c in codes))
     now_utc = datetime.now(UTC)
     synced = 0
     failed: list[str] = []
 
-    for code, rec in results:
-        if rec is None:
+    for code, recs in results:
+        if not recs:
             failed.append(code)
             continue
-        stmt = (
-            pg_insert(InvestNavHistory)
-            .values(
-                fund_code=rec.fund_code,
-                nav_date=rec.nav_date,
-                nav_1e4=rec.nav_1e4,
-                fetched_at=now_utc,
+        for rec in recs:
+            stmt = (
+                pg_insert(InvestNavHistory)
+                .values(
+                    fund_code=rec.fund_code,
+                    nav_date=rec.nav_date,
+                    nav_1e4=rec.nav_1e4,
+                    fetched_at=now_utc,
+                )
+                .on_conflict_do_update(
+                    index_elements=["fund_code", "nav_date"],
+                    set_={"nav_1e4": rec.nav_1e4, "fetched_at": now_utc},
+                )
             )
-            .on_conflict_do_update(
-                index_elements=["fund_code", "nav_date"],
-                set_={"nav_1e4": rec.nav_1e4, "fetched_at": now_utc},
-            )
-        )
-        await db.execute(stmt)
+            await db.execute(stmt)
         synced += 1
 
     if synced > 0:
@@ -137,6 +146,7 @@ async def settle_pending_lots(
         .join(InvestFund, InvestLot.fund_id == InvestFund.id)
         .where(InvestLot.status.in_(("PENDING_BUY", "DEDUCTED", "PENDING_SELL")))
         .order_by(InvestLot.trade_date.asc(), InvestLot.id.asc())
+        .with_for_update(of=InvestLot)
     )
     if user_id is not None:
         stmt = stmt.where(InvestLot.user_id == user_id)
