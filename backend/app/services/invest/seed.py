@@ -1,0 +1,76 @@
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.invest import InvestConfig, InvestFund, InvestGroup
+
+DEFAULT_GROUPS: tuple[tuple[str, str, str, int, int], ...] = (
+    ("EQUITY", "US_SP500", "美股标普500", 1050, 1),
+    ("EQUITY", "US_NDX100", "美股纳斯达克100", 2100, 2),
+    ("EQUITY", "CN_CSI300", "A股沪深300", 2500, 3),
+    ("EQUITY", "CN_DIVIDEND", "A股红利低波", 2350, 4),
+    ("GOLD", "GOLD", "黄金ETF联接", 1000, 5),
+    ("BOND", "BOND", "纯债基金", 1000, 6),
+)
+
+DEFAULT_FUNDS: tuple[tuple[str, str, str, int, int, int | None, int], ...] = (
+    ("US_SP500", "017641", "摩根标普500指数(QDII)C", 12, 50, 1000, 7),
+    ("US_NDX100", "019172", "摩根纳斯达克100指数(QDII)C", 12, 50, 1000, 7),
+    ("US_NDX100", "016452", "南方纳斯达克100指数(QDII)C", 12, 50, 1000, 7),
+    ("CN_CSI300", "000311", "景顺长城沪深300指数增强A", 12, 50, None, 7),
+    ("CN_DIVIDEND", "020602", "华泰柏瑞红利低波ETF联接C", 0, 30, None, 7),
+    ("GOLD", "008701", "博时黄金ETF联接C", 0, 50, None, 7),
+    ("BOND", "005623", "广发纯债债券C", 0, 30, None, 30),
+)
+
+
+async def seed_default_invest_portfolio(db: AsyncSession, user_id: int) -> None:
+    """Idempotently initialize default invest config, 6 L2 groups, and 7 funds."""
+    cfg = await db.scalar(select(InvestConfig).where(InvestConfig.user_id == user_id))
+    if cfg is None:
+        db.add(InvestConfig(user_id=user_id))
+        await db.flush()
+
+    existing_groups = (
+        await db.scalars(select(InvestGroup).where(InvestGroup.user_id == user_id))
+    ).all()
+    groups_by_code = {g.code: g for g in existing_groups}
+
+    if not groups_by_code:
+        for asset_class, code, name, weight_bp, sort_order in DEFAULT_GROUPS:
+            grp = InvestGroup(
+                user_id=user_id,
+                asset_class=asset_class,
+                code=code,
+                name=name,
+                target_weight_bp=weight_bp,
+                sort_order=sort_order,
+            )
+            db.add(grp)
+            await db.flush()
+            groups_by_code[code] = grp
+
+    existing_funds = (
+        await db.scalars(select(InvestFund).where(InvestFund.user_id == user_id))
+    ).all()
+    if not existing_funds:
+        for grp_code, f_code, f_name, buy_bp, ann_bp, limit_cents, free_days in DEFAULT_FUNDS:
+            grp = groups_by_code.get(grp_code)
+            if grp is None:
+                continue
+            db.add(
+                InvestFund(
+                    user_id=user_id,
+                    group_id=grp.id,
+                    account_id="CMB",
+                    currency="CNY",
+                    fund_code=f_code,
+                    fund_name=f_name,
+                    buy_fee_bp=buy_bp,
+                    annual_fee_bp=ann_bp,
+                    daily_purchase_limit_cents=limit_cents,
+                    free_redemption_days=free_days,
+                    status="ACTIVE",
+                )
+            )
+
+    await db.commit()
