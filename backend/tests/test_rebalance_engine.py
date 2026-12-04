@@ -19,118 +19,261 @@ from app.services.invest import (
     RebalancePlan,
     RebalanceSolver,
     TradeInstruction,
+    ValuationProvider,
     seed_default_invest_portfolio,
 )
 
 
-def _make_standard_groups(
+def _make_real_groups(
     values_by_code: dict[str, int],
     *,
     sellable_by_code: dict[str, int] | None = None,
-    qdii_limit_cents: int | None = 10_000,
-    legacy_a_value_cents: int = 0,
+    qdii_limit_cents: int | None = 1000,
+    legacy_csi_value_cents: int = 0,
 ) -> tuple[GroupValuation, ...]:
-    """Build the 6 standard L2 groups (3000/2000/1000/1500/1500/1000 bp) for unit tests."""
+    """Build the 6 real L2 groups (1050/2100/2500/2350/1000/1000 bp) with EQUITY/GOLD/BOND."""
     sellable = sellable_by_code or {}
-    specs = [
-        ("EQUITY", "A_CORE", "沪深300", 3000, 1, "000300", 15, None),
-        ("EQUITY", "US_CORE", "标普500", 2000, 2, "050025", 15, qdii_limit_cents),
-        ("EQUITY", "GOLD", "黄金ETF", 1000, 3, "000216", 35, None),
-        ("BOND", "SHORT_BOND", "短债", 1500, 4, "000128", 10, None),
-        ("BOND", "LONG_BOND", "纯债", 1500, 5, "000129", 20, None),
-        ("CASH", "MMF", "货币基金", 1000, 6, "000198", 0, None),
-    ]
     groups: list[GroupValuation] = []
-    for asset_class, code, name, weight_bp, gid, fcode, fee_bp, limit_cents in specs:
-        val = values_by_code.get(code, 0)
-        free_val = sellable.get(code, val)
-        funds = [
-            FundValuation(
-                fund_id=gid * 10,
-                group_id=gid,
-                fund_code=fcode,
-                fund_name=name,
-                annual_fee_bp=fee_bp,
-                daily_purchase_limit_cents=limit_cents,
-                free_redemption_days=7,
-                effective_value_cents=val,
-                sellable_free_value_cents=free_val,
-                status="ACTIVE",
-            )
-        ]
-        if code == "A_CORE" and legacy_a_value_cents > 0:
-            funds.append(
+
+    # 1. US_SP500 (1050bp)
+    v1 = values_by_code.get("US_SP500", 0)
+    groups.append(
+        GroupValuation(
+            group_id=1,
+            asset_class="EQUITY",
+            code="US_SP500",
+            name="美股标普500",
+            target_weight_bp=1050,
+            effective_value_cents=v1,
+            funds=(
                 FundValuation(
-                    fund_id=gid * 10 + 1,
-                    group_id=gid,
-                    fund_code="999999",
-                    fund_name="历史遗留小额",
+                    fund_id=11,
+                    group_id=1,
+                    fund_code="017641",
+                    fund_name="摩根标普500指数(QDII)A",
                     annual_fee_bp=50,
-                    daily_purchase_limit_cents=0,
+                    daily_purchase_limit_cents=qdii_limit_cents,
                     free_redemption_days=7,
-                    effective_value_cents=legacy_a_value_cents,
-                    sellable_free_value_cents=legacy_a_value_cents,
-                    status="LEGACY_HOLD",
-                )
-            )
-        groups.append(
-            GroupValuation(
-                group_id=gid,
-                asset_class=asset_class,
-                code=code,
-                name=name,
-                target_weight_bp=weight_bp,
-                effective_value_cents=val,
-                funds=tuple(funds),
+                    effective_value_cents=v1,
+                    sellable_free_value_cents=sellable.get("US_SP500", v1),
+                    status="ACTIVE",
+                ),
+            ),
+        )
+    )
+
+    # 2. US_NDX100 (2100bp) - two QDII funds 019172 & 016452
+    v2 = values_by_code.get("US_NDX100", 0)
+    s2 = sellable.get("US_NDX100", v2)
+    groups.append(
+        GroupValuation(
+            group_id=2,
+            asset_class="EQUITY",
+            code="US_NDX100",
+            name="美股纳斯达克100",
+            target_weight_bp=2100,
+            effective_value_cents=v2,
+            funds=(
+                FundValuation(
+                    fund_id=21,
+                    group_id=2,
+                    fund_code="019172",
+                    fund_name="摩根纳斯达克100指数(QDII)A",
+                    annual_fee_bp=50,
+                    daily_purchase_limit_cents=qdii_limit_cents,
+                    free_redemption_days=7,
+                    effective_value_cents=v2 // 2,
+                    sellable_free_value_cents=s2 // 2,
+                    status="ACTIVE",
+                ),
+                FundValuation(
+                    fund_id=22,
+                    group_id=2,
+                    fund_code="016452",
+                    fund_name="南方纳斯达克100指数(QDII)A",
+                    annual_fee_bp=50,
+                    daily_purchase_limit_cents=qdii_limit_cents,
+                    free_redemption_days=7,
+                    effective_value_cents=v2 - (v2 // 2),
+                    sellable_free_value_cents=s2 - (s2 // 2),
+                    status="ACTIVE",
+                ),
+            ),
+        )
+    )
+
+    # 3. CN_CSI300 (2500bp)
+    v3 = values_by_code.get("CN_CSI300", 0)
+    csi_funds = [
+        FundValuation(
+            fund_id=31,
+            group_id=3,
+            fund_code="000311",
+            fund_name="景顺长城沪深300指数增强A",
+            annual_fee_bp=50,
+            daily_purchase_limit_cents=None,
+            free_redemption_days=7,
+            effective_value_cents=v3,
+            sellable_free_value_cents=sellable.get("CN_CSI300", v3),
+            status="ACTIVE",
+        )
+    ]
+    if legacy_csi_value_cents > 0:
+        csi_funds.append(
+            FundValuation(
+                fund_id=39,
+                group_id=3,
+                fund_code="999999",
+                fund_name="历史遗留小额",
+                annual_fee_bp=50,
+                daily_purchase_limit_cents=None,
+                free_redemption_days=7,
+                effective_value_cents=legacy_csi_value_cents,
+                sellable_free_value_cents=legacy_csi_value_cents,
+                status="LEGACY_HOLD",
             )
         )
+    groups.append(
+        GroupValuation(
+            group_id=3,
+            asset_class="EQUITY",
+            code="CN_CSI300",
+            name="A股沪深300",
+            target_weight_bp=2500,
+            effective_value_cents=v3,
+            funds=tuple(csi_funds),
+        )
+    )
+
+    # 4. CN_DIVIDEND (2350bp)
+    v4 = values_by_code.get("CN_DIVIDEND", 0)
+    groups.append(
+        GroupValuation(
+            group_id=4,
+            asset_class="EQUITY",
+            code="CN_DIVIDEND",
+            name="A股红利低波",
+            target_weight_bp=2350,
+            effective_value_cents=v4,
+            funds=(
+                FundValuation(
+                    fund_id=41,
+                    group_id=4,
+                    fund_code="020602",
+                    fund_name="易方达红利低波ETF联接A",
+                    annual_fee_bp=50,
+                    daily_purchase_limit_cents=None,
+                    free_redemption_days=7,
+                    effective_value_cents=v4,
+                    sellable_free_value_cents=sellable.get("CN_DIVIDEND", v4),
+                    status="ACTIVE",
+                ),
+            ),
+        )
+    )
+
+    # 5. GOLD (1000bp)
+    v5 = values_by_code.get("GOLD", 0)
+    groups.append(
+        GroupValuation(
+            group_id=5,
+            asset_class="GOLD",
+            code="GOLD",
+            name="黄金ETF联接",
+            target_weight_bp=1000,
+            effective_value_cents=v5,
+            funds=(
+                FundValuation(
+                    fund_id=51,
+                    group_id=5,
+                    fund_code="008701",
+                    fund_name="华夏黄金ETF联接A",
+                    annual_fee_bp=50,
+                    daily_purchase_limit_cents=None,
+                    free_redemption_days=7,
+                    effective_value_cents=v5,
+                    sellable_free_value_cents=sellable.get("GOLD", v5),
+                    status="ACTIVE",
+                ),
+            ),
+        )
+    )
+
+    # 6. BOND (1000bp)
+    v6 = values_by_code.get("BOND", 0)
+    groups.append(
+        GroupValuation(
+            group_id=6,
+            asset_class="BOND",
+            code="BOND",
+            name="纯债基金",
+            target_weight_bp=1000,
+            effective_value_cents=v6,
+            funds=(
+                FundValuation(
+                    fund_id=61,
+                    group_id=6,
+                    fund_code="005623",
+                    fund_name="广发中债1-3年农发债A",
+                    annual_fee_bp=25,
+                    daily_purchase_limit_cents=None,
+                    free_redemption_days=30,
+                    effective_value_cents=v6,
+                    sellable_free_value_cents=sellable.get("BOND", v6),
+                    status="ACTIVE",
+                ),
+            ),
+        )
+    )
+
     return tuple(groups)
 
 
 def test_tc01_cold_start_new_cash() -> None:
-    """TC-01: Empty portfolio + 100,000 CNY new cash -> COLD_START, all BUY, QDII split."""
-    groups = _make_standard_groups({})
+    """TC-01: Zero AUM + 200,000 new cash -> COLD_START, exact split, park_cash=0."""
+    groups = _make_real_groups({})
     state = PortfolioState(
         config=InvestConfigData(),
         groups=groups,
         total_aum_cents=0,
         is_annual_check_day=False,
     )
-    solver = RebalanceSolver()
-    verifier = InvariantVerifier()
-
-    plan = solver.solve(state, new_cash_cents=10_000_000)
-    verifier.verify(state, plan)
+    plan = RebalanceSolver().solve(state, new_cash_cents=200_000)
+    InvariantVerifier().verify(state, plan)
 
     assert plan.mode == "COLD_START"
-    assert plan.park_cash_cents == 1_790_000
-    assert all(inst.action == "BUY" for inst in plan.instructions)
+    assert plan.park_cash_cents == 0
+    assert all(i.action == "BUY" for i in plan.instructions)
 
-    total_buy = sum(inst.amount_cents for inst in plan.instructions)
-    assert total_buy + plan.park_cash_cents == 10_000_000
-
-    # US_CORE has 10,000/day * 21 = 210,000 monthly cap -> split_days=21
-    us_inst = next(i for i in plan.instructions if i.group_code == "US_CORE")
-    assert us_inst.amount_cents == 210_000
-    assert us_inst.split_days == 21
+    by_code = {i.fund_code: i for i in plan.instructions}
+    assert by_code["017641"].amount_cents == 21_000
+    assert by_code["017641"].split_days == 21
+    assert by_code["019172"].amount_cents == 21_000
+    assert by_code["019172"].split_days == 21
+    assert by_code["016452"].amount_cents == 21_000
+    assert by_code["016452"].split_days == 21
+    assert by_code["000311"].amount_cents == 50_000
+    assert by_code["020602"].amount_cents == 47_000
+    assert by_code["008701"].amount_cents == 20_000
+    assert by_code["005623"].amount_cents == 20_000
 
 
 def test_tc02_silent_period_no_op() -> None:
-    """TC-02: Non-annual-check day with zero new cash and small drift -> NO_OP."""
-    groups = _make_standard_groups(
+    """TC-02: Silent period (<3,000,000) with balanced 2,400,000 AUM and new_cash=0 -> NO_OP."""
+    groups = _make_real_groups(
         {
-            "A_CORE": 1_220_000,
-            "US_CORE": 800_000,
-            "GOLD": 380_000,
-            "SHORT_BOND": 600_000,
-            "LONG_BOND": 600_000,
-            "MMF": 400_000,
+            "US_SP500": 252_000,
+            "US_NDX100": 504_000,
+            "CN_CSI300": 600_000,
+            "CN_DIVIDEND": 564_000,
+            "GOLD": 240_000,
+            "BOND": 240_000,
         }
     )
     state = PortfolioState(
         config=InvestConfigData(),
         groups=groups,
-        total_aum_cents=4_000_000,
+        total_aum_cents=2_400_000,
         is_annual_check_day=False,
     )
     plan = RebalanceSolver().solve(state, new_cash_cents=0)
@@ -142,15 +285,201 @@ def test_tc02_silent_period_no_op() -> None:
 
 
 def test_tc03_silent_period_overweight_incremental_redirect() -> None:
-    """TC-03: Silent period with A_CORE overweight + 500,000 new cash -> zero SELL."""
-    groups = _make_standard_groups(
+    """TC-03: Silent period 2,000,000 AUM, GOLD=320,000 (+600bp), new_cash=0."""
+    groups = _make_real_groups(
         {
-            "A_CORE": 2_000_000,  # target 30% of 4.5M = 1.35M -> already overweight
-            "US_CORE": 600_000,
+            "US_SP500": 180_000,
+            "US_NDX100": 380_000,
+            "CN_CSI300": 480_000,
+            "CN_DIVIDEND": 460_000,
+            "GOLD": 320_000,
+            "BOND": 180_000,
+        }
+    )
+    state = PortfolioState(
+        config=InvestConfigData(),
+        groups=groups,
+        total_aum_cents=2_000_000,
+        is_annual_check_day=False,
+    )
+    plan = RebalanceSolver().solve(state, new_cash_cents=0)
+    InvariantVerifier().verify(state, plan)
+
+    assert plan.mode == "INCREMENTAL_REDIRECT"
+    assert all(i.action != "SELL" for i in plan.instructions)
+    assert plan.park_cash_cents == 0
+
+
+def test_tc04_annual_rebalance_free_redemption_cap_and_conservation() -> None:
+    """TC-04: 5,000,000 AUM, GOLD=750,000 (free=80k), CN_CSI300=1,000,000 -> SELL=80k, BUY=80k."""
+    groups = _make_real_groups(
+        {
+            "US_SP500": 525_000,
+            "US_NDX100": 1_050_000,
+            "CN_CSI300": 1_000_000,
+            "CN_DIVIDEND": 1_175_000,
+            "GOLD": 750_000,
+            "BOND": 500_000,
+        },
+        sellable_by_code={"GOLD": 80_000},
+    )
+    state = PortfolioState(
+        config=InvestConfigData(),
+        groups=groups,
+        total_aum_cents=5_000_000,
+        is_annual_check_day=True,
+    )
+    plan = RebalanceSolver().solve(state, new_cash_cents=0)
+    InvariantVerifier().verify(state, plan)
+
+    assert plan.mode == "REBALANCE"
+    sells = [i for i in plan.instructions if i.action == "SELL"]
+    buys = [i for i in plan.instructions if i.action == "BUY"]
+    assert len(sells) == 1
+    assert sells[0].group_code == "GOLD"
+    assert sells[0].amount_cents == 80_000
+    assert len(buys) == 1
+    assert buys[0].group_code == "CN_CSI300"
+    assert buys[0].amount_cents == 80_000
+    assert plan.park_cash_cents == 0
+    assert any("GOLD" in note for note in plan.notes)
+
+
+def test_tc05_large_new_cash_qdii_cap_park_cash() -> None:
+    """TC-05: Balanced 3,000,000 + 2,000,000 new cash -> QDII capped, 567,000 parked, SELL=0."""
+    groups = _make_real_groups(
+        {
+            "US_SP500": 315_000,
+            "US_NDX100": 630_000,
+            "CN_CSI300": 750_000,
+            "CN_DIVIDEND": 705_000,
             "GOLD": 300_000,
-            "SHORT_BOND": 450_000,
-            "LONG_BOND": 450_000,
-            "MMF": 200_000,
+            "BOND": 300_000,
+        }
+    )
+    state = PortfolioState(
+        config=InvestConfigData(),
+        groups=groups,
+        total_aum_cents=3_000_000,
+        is_annual_check_day=False,
+    )
+    plan = RebalanceSolver().solve(state, new_cash_cents=2_000_000)
+    InvariantVerifier().verify(state, plan)
+
+    assert plan.mode == "ZERO_SELL_SHORT_CIRCUIT"
+    assert all(i.action == "BUY" for i in plan.instructions)
+    by_code = {i.fund_code: i for i in plan.instructions}
+    assert by_code["017641"].amount_cents == 21_000
+    assert by_code["019172"].amount_cents == 21_000
+    assert by_code["016452"].amount_cents == 21_000
+    assert by_code["000311"].amount_cents == 500_000
+    assert by_code["020602"].amount_cents == 470_000
+    assert by_code["008701"].amount_cents == 200_000
+    assert by_code["005623"].amount_cents == 200_000
+    assert plan.park_cash_cents == 567_000
+
+
+def test_tc06_l1_macro_asset_class_deviation_triggers_rebalance() -> None:
+    """TC-06: Non-annual day, all L2 < 500bp, but L1 EQUITY +600bp triggers REBALANCE."""
+    groups = _make_real_groups(
+        {
+            "US_SP500": 625_000,  # +200bp
+            "US_NDX100": 1_150_000,  # +200bp
+            "CN_CSI300": 1_350_000,  # +200bp
+            "CN_DIVIDEND": 1_175_000,  # 0bp
+            "GOLD": 350_000,  # -300bp
+            "BOND": 350_000,  # -300bp
+        }
+    )
+    state = PortfolioState(
+        config=InvestConfigData(),
+        groups=groups,
+        total_aum_cents=5_000_000,
+        is_annual_check_day=False,
+    )
+    plan = RebalanceSolver().solve(state, new_cash_cents=0)
+    InvariantVerifier().verify(state, plan)
+
+    assert plan.mode == "REBALANCE"
+    sells = {i.group_code: i.amount_cents for i in plan.instructions if i.action == "SELL"}
+    buys = {i.group_code: i.amount_cents for i in plan.instructions if i.action == "BUY"}
+    assert sells == {"US_SP500": 100_000, "US_NDX100": 100_000, "CN_CSI300": 100_000}
+    assert buys == {"GOLD": 150_000, "BOND": 150_000}
+    assert plan.park_cash_cents == 0
+
+
+def test_tc07a_valuation_provider_pending_orders_yield_no_op() -> None:
+    """TC-07a: ValuationProvider includes pending_sell/pending_buy -> balanced -> NO_OP."""
+    provider = ValuationProvider()
+    gold_val = provider.compute_fund_valuation(
+        fund_id=51,
+        group_id=5,
+        fund_code="008701",
+        fund_name="华夏黄金ETF联接A",
+        annual_fee_bp=50,
+        daily_purchase_limit_cents=None,
+        free_redemption_days=7,
+        status="ACTIVE",
+        latest_nav_1e4=10000,
+        confirmed_shares_1e2=750_000,
+        free_shares_1e2=750_000,
+        pending_buy_cents=0,
+        pending_sell_cents=250_000,
+    )
+    csi_val = provider.compute_fund_valuation(
+        fund_id=31,
+        group_id=3,
+        fund_code="000311",
+        fund_name="景顺长城沪深300指数增强A",
+        annual_fee_bp=50,
+        daily_purchase_limit_cents=None,
+        free_redemption_days=7,
+        status="ACTIVE",
+        latest_nav_1e4=10000,
+        confirmed_shares_1e2=1_000_000,
+        free_shares_1e2=1_000_000,
+        pending_buy_cents=250_000,
+        pending_sell_cents=0,
+    )
+    gold_eff, gold_free = gold_val.effective_value_cents, gold_val.sellable_free_value_cents
+    csi_eff, csi_free = csi_val.effective_value_cents, csi_val.sellable_free_value_cents
+    assert gold_eff == 500_000
+    assert gold_free == 500_000
+    assert csi_eff == 1_250_000
+    assert csi_free == 1_000_000
+
+    groups = _make_real_groups(
+        {
+            "US_SP500": 525_000,
+            "US_NDX100": 1_050_000,
+            "CN_CSI300": csi_eff,
+            "CN_DIVIDEND": 1_175_000,
+            "GOLD": gold_eff,
+            "BOND": 500_000,
+        },
+        sellable_by_code={"CN_CSI300": csi_free, "GOLD": gold_free},
+    )
+    state = PortfolioState(
+        config=InvestConfigData(),
+        groups=groups,
+        total_aum_cents=5_000_000,
+        is_annual_check_day=True,
+    )
+    plan = RebalanceSolver().solve(state, new_cash_cents=0)
+    InvariantVerifier().verify(state, plan)
+    assert plan.mode == "NO_OP"
+
+
+def test_tc07b_zero_sell_short_circuit_redirects_new_cash() -> None:
+    """TC-07b: Non-annual day, GOLD +500bp & CN_CSI300 -500bp, new_cash=500,000."""
+    groups = _make_real_groups(
+        {
+            "US_SP500": 420_000,
+            "US_NDX100": 840_000,
+            "CN_CSI300": 800_000,
+            "CN_DIVIDEND": 940_000,
+            "GOLD": 600_000,
+            "BOND": 400_000,
         }
     )
     state = PortfolioState(
@@ -162,163 +491,28 @@ def test_tc03_silent_period_overweight_incremental_redirect() -> None:
     plan = RebalanceSolver().solve(state, new_cash_cents=500_000)
     InvariantVerifier().verify(state, plan)
 
-    assert plan.mode == "REBALANCE"
-    buy_total = sum(inst.amount_cents for inst in plan.instructions if inst.action == "BUY")
-    sell_total = sum(inst.amount_cents for inst in plan.instructions if inst.action == "SELL")
-    assert buy_total + plan.park_cash_cents == 500_000 + sell_total
-
-
-def test_tc04_annual_rebalance_free_redemption_cap_and_conservation() -> None:
-    """TC-04: Annual check day with A_CORE overweight, sellable capped at 500,000."""
-    groups = _make_standard_groups(
-        {
-            "A_CORE": 3_000_000,  # 50% vs 30% target (+2000bp), target=1.8M, ideal sell=1.2M
-            "US_CORE": 800_000,
-            "GOLD": 400_000,
-            "SHORT_BOND": 700_000,
-            "LONG_BOND": 700_000,
-            "MMF": 400_000,
-        },
-        sellable_by_code={"A_CORE": 500_000},
-    )
-    state = PortfolioState(
-        config=InvestConfigData(),
-        groups=groups,
-        total_aum_cents=6_000_000,
-        is_annual_check_day=True,
-    )
-    plan = RebalanceSolver().solve(state, new_cash_cents=0)
-    InvariantVerifier().verify(state, plan)
-
-    assert plan.mode == "REBALANCE"
-    sells = [i for i in plan.instructions if i.action == "SELL"]
-    buys = [i for i in plan.instructions if i.action == "BUY"]
-    assert len(sells) == 1
-    assert sells[0].group_code == "A_CORE"
-    assert sells[0].amount_cents == 500_000
-    assert sum(b.amount_cents for b in buys) + plan.park_cash_cents == 500_000
-
-
-def test_tc05_large_new_cash_qdii_cap_park_cash() -> None:
-    """TC-05: Large new cash + QDII 10,000/day * 21 days = 210,000 cap -> 567,000 parked."""
-    groups = _make_standard_groups(
-        {
-            "A_CORE": 1_800_000,
-            "US_CORE": 423_000,  # gap to 1,200,000 is 777,000; cap is 210,000 -> 567,000 parked!
-            "GOLD": 600_000,
-            "SHORT_BOND": 900_000,
-            "LONG_BOND": 900_000,
-            "MMF": 600_000,
-        },
-        qdii_limit_cents=10_000,
-    )
-    state = PortfolioState(
-        config=InvestConfigData(monthly_trading_days=21),
-        groups=groups,
-        total_aum_cents=5_223_000,
-        is_annual_check_day=False,
-    )
-    plan = RebalanceSolver().solve(state, new_cash_cents=777_000)
-    InvariantVerifier().verify(state, plan)
-
-    assert plan.mode == "REBALANCE"
-    us_inst = next(i for i in plan.instructions if i.group_code == "US_CORE")
-    assert us_inst.amount_cents == 210_000
-    assert us_inst.split_days == 21
-    assert plan.park_cash_cents == 567_000
-
-
-def test_tc06_l1_macro_asset_class_deviation_triggers_rebalance() -> None:
-    """TC-06: L1 EQUITY overweight +600bp on annual check day triggers REBALANCE."""
-    # EQUITY target = 60% (6000bp), actual = 66% (6600bp) -> +600bp >= 500bp
-    groups = _make_standard_groups(
-        {
-            "A_CORE": 2_200_000,  # target 1.8M (+400k)
-            "US_CORE": 1_160_000,  # target 1.2M (-40k)
-            "GOLD": 600_000,  # target 600k (0)
-            "SHORT_BOND": 700_000,  # target 900k (-200k)
-            "LONG_BOND": 740_000,  # target 900k (-160k)
-            "MMF": 600_000,  # target 600k (0)
-        }
-    )
-    state = PortfolioState(
-        config=InvestConfigData(),
-        groups=groups,
-        total_aum_cents=6_000_000,
-        is_annual_check_day=True,
-    )
-    plan = RebalanceSolver().solve(state, new_cash_cents=0)
-    InvariantVerifier().verify(state, plan)
-
-    assert plan.mode == "REBALANCE"
-    assert any(i.action == "SELL" and i.group_code == "A_CORE" for i in plan.instructions)
-
-
-def test_tc07_pending_orders_no_op_and_zero_sell_short_circuit() -> None:
-    """TC-07a: Pending orders already reflected -> NO_OP.
-    TC-07b: Annual check day with >=500bp drift but 0 sellable -> NO_OP."""
-    # TC-07a: all groups already at target
-    balanced = _make_standard_groups(
-        {
-            "A_CORE": 1_800_000,
-            "US_CORE": 1_200_000,
-            "GOLD": 600_000,
-            "SHORT_BOND": 900_000,
-            "LONG_BOND": 900_000,
-            "MMF": 600_000,
-        }
-    )
-    state_a = PortfolioState(
-        config=InvestConfigData(),
-        groups=balanced,
-        total_aum_cents=6_000_000,
-        is_annual_check_day=True,
-    )
-    plan_a = RebalanceSolver().solve(state_a, new_cash_cents=0)
-    InvariantVerifier().verify(state_a, plan_a)
-    assert plan_a.mode == "NO_OP"
-
-    # TC-07b: A_CORE overweight +1000bp, annual check day, but sellable_free_value_cents=0
-    locked = _make_standard_groups(
-        {
-            "A_CORE": 2_400_000,
-            "US_CORE": 1_200_000,
-            "GOLD": 600_000,
-            "SHORT_BOND": 600_000,
-            "LONG_BOND": 600_000,
-            "MMF": 600_000,
-        },
-        sellable_by_code={"A_CORE": 0},
-    )
-    state_b = PortfolioState(
-        config=InvestConfigData(),
-        groups=locked,
-        total_aum_cents=6_000_000,
-        is_annual_check_day=True,
-    )
-    plan_b = RebalanceSolver().solve(state_b, new_cash_cents=0)
-    InvariantVerifier().verify(state_b, plan_b)
-    assert plan_b.mode == "NO_OP"
-    assert plan_b.instructions == ()
+    assert plan.mode == "ZERO_SELL_SHORT_CIRCUIT"
+    assert all(i.action == "BUY" for i in plan.instructions)
+    assert sum(i.amount_cents for i in plan.instructions) + plan.park_cash_cents == 500_000
 
 
 def test_legacy_hold_isolation() -> None:
     """LEGACY_HOLD 50 CNY fund is isolated from active AUM and never receives BUY/SELL."""
-    groups = _make_standard_groups(
+    groups = _make_real_groups(
         {
-            "A_CORE": 1_800_000,
-            "US_CORE": 1_200_000,
-            "GOLD": 600_000,
-            "SHORT_BOND": 900_000,
-            "LONG_BOND": 900_000,
-            "MMF": 600_000,
+            "US_SP500": 525_000,
+            "US_NDX100": 1_050_000,
+            "CN_CSI300": 1_250_000,
+            "CN_DIVIDEND": 1_175_000,
+            "GOLD": 500_000,
+            "BOND": 500_000,
         },
-        legacy_a_value_cents=5_000,
+        legacy_csi_value_cents=5_000,
     )
     state = PortfolioState(
         config=InvestConfigData(),
         groups=groups,
-        total_aum_cents=6_000_000,
+        total_aum_cents=5_000_000,
         legacy_ignored_aum_cents=5_000,
         is_annual_check_day=True,
     )
@@ -329,64 +523,70 @@ def test_legacy_hold_isolation() -> None:
 
 
 def test_invariant_verifier_catches_tampering() -> None:
-    """InvariantVerifier raises InvariantViolationError on tampered plans."""
-    groups = _make_standard_groups(
+    """InvariantVerifier raises InvariantViolationError on tampered plans, including NO_OP."""
+    groups = _make_real_groups(
         {
-            "A_CORE": 2_000_000,
-            "US_CORE": 600_000,
+            "US_SP500": 315_000,
+            "US_NDX100": 630_000,
+            "CN_CSI300": 750_000,
+            "CN_DIVIDEND": 705_000,
             "GOLD": 300_000,
-            "SHORT_BOND": 450_000,
-            "LONG_BOND": 450_000,
-            "MMF": 200_000,
+            "BOND": 300_000,
         },
-        sellable_by_code={"A_CORE": 100_000},
+        sellable_by_code={"GOLD": 100_000},
     )
     state = PortfolioState(
         config=InvestConfigData(),
         groups=groups,
-        total_aum_cents=4_000_000,
+        total_aum_cents=3_000_000,
         is_annual_check_day=False,
     )
-    plan = RebalanceSolver().solve(state, new_cash_cents=500_000)
+    plan = RebalanceSolver().solve(state, new_cash_cents=2_000_000)
     verifier = InvariantVerifier()
     verifier.verify(state, plan)
 
-    # 1. Tamper park_cash_cents -> breaks cash conservation
-    bad_cash = replace(plan, park_cash_cents=plan.park_cash_cents + 100)
+    # 1. Tamper NO_OP with new_cash > 0 and park_cash = 0 -> Cash conservation catches it
+    bad_noop = RebalancePlan(
+        mode="NO_OP",
+        new_cash_cents=100_000,
+        park_cash_cents=0,
+        total_aum_before_cents=3_000_000,
+        total_aum_after_cents=3_000_000,
+        group_metrics=plan.group_metrics,
+    )
     with pytest.raises(InvariantViolationError, match="Cash conservation"):
-        verifier.verify(state, bad_cash)
+        verifier.verify(state, bad_noop)
 
     # 2. Tamper SELL in silent period -> breaks silent period no-SELL invariant
+    silent_state = replace(state, total_aum_cents=2_000_000)
     bad_sell = RebalancePlan(
         mode="REBALANCE",
-        total_aum_before_cents=plan.total_aum_before_cents,
-        total_aum_after_cents=plan.total_aum_after_cents,
-        new_cash_cents=plan.new_cash_cents,
-        park_cash_cents=plan.park_cash_cents,
+        total_aum_before_cents=2_000_000,
+        total_aum_after_cents=2_000_000,
+        new_cash_cents=0,
+        park_cash_cents=50_000,
         instructions=(
             TradeInstruction(
-                group_id=1,
-                group_code="A_CORE",
-                fund_id=10,
-                fund_code="000300",
-                fund_name="沪深300",
+                group_id=5,
+                group_code="GOLD",
+                fund_id=51,
+                fund_code="008701",
+                fund_name="华夏黄金ETF联接A",
                 action="SELL",
                 amount_cents=50_000,
             ),
-            *plan.instructions,
         ),
         group_metrics=plan.group_metrics,
     )
-    with pytest.raises(InvariantViolationError):
-        verifier.verify(state, bad_sell)
+    with pytest.raises(InvariantViolationError, match="Silent period"):
+        verifier.verify(silent_state, bad_sell)
 
     # 3. Tamper BUY missing split_days on QDII capped fund
-    us_inst = next(i for i in plan.instructions if i.group_code == "US_CORE")
+    sp_inst = next(i for i in plan.instructions if i.fund_code == "017641")
     bad_qdii = replace(
         plan,
         instructions=tuple(
-            replace(i, split_days=None) if i is us_inst else i
-            for i in plan.instructions
+            replace(i, split_days=None) if i is sp_inst else i for i in plan.instructions
         ),
     )
     with pytest.raises(InvariantViolationError, match="split_days"):
@@ -401,17 +601,17 @@ def test_invariant_verifier_catches_tampering() -> None:
         park_cash_cents=200_000,
         instructions=(
             TradeInstruction(
-                group_id=1,
-                group_code="A_CORE",
-                fund_id=10,
-                fund_code="000300",
-                fund_name="沪深300",
+                group_id=5,
+                group_code="GOLD",
+                fund_id=51,
+                fund_code="008701",
+                fund_name="华夏黄金ETF联接A",
                 action="SELL",
                 amount_cents=200_000,  # > sellable_free_value_cents (100_000)
             ),
         ),
     )
-    with pytest.raises(InvariantViolationError):
+    with pytest.raises(InvariantViolationError, match="sellable_free_value_cents"):
         verifier.verify(annual_state, over_sell)
 
 
@@ -439,3 +639,12 @@ async def test_seed_default_invest_portfolio_idempotent(db_session) -> None:
     assert len(groups) == 6
     assert sum(g.target_weight_bp for g in groups) == 10_000
     assert len(funds) == 7
+    assert {f.fund_code for f in funds} == {
+        "017641",
+        "019172",
+        "016452",
+        "000311",
+        "020602",
+        "008701",
+        "005623",
+    }

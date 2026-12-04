@@ -128,6 +128,22 @@ def _split_sell_to_funds(
     return out
 
 
+def _compute_target_values(
+    groups: tuple[GroupValuation, ...],
+    targets_bp: dict[int, int],
+    v_total: int,
+) -> dict[int, int]:
+    """Compute integer-cent target values, assigning remainder to largest-weight group."""
+    target_vals = {
+        g.group_id: (v_total * targets_bp[g.group_id]) // 10000 for g in groups
+    }
+    remainder = v_total - sum(target_vals.values())
+    if remainder > 0 and groups:
+        largest = max(groups, key=lambda g: (targets_bp[g.group_id], -g.group_id))
+        target_vals[largest.group_id] += remainder
+    return target_vals
+
+
 def _water_fill_buys(
     groups: tuple[GroupValuation, ...],
     available_cash: int,
@@ -167,13 +183,13 @@ def _water_fill_buys(
         if not eligibles:
             break
 
-        total_weight = sum(g.target_weight_bp for g, _ in eligibles)
-        if total_weight <= 0:
+        total_room = sum(room for _, room in eligibles)
+        if total_room <= 0:
             break
 
         spent_round = 0
         for g, room in eligibles:
-            share = (cash * g.target_weight_bp) // total_weight
+            share = (cash * room) // total_room
             alloc = min(room, share, cash - spent_round)
             if alloc > 0:
                 buys[g.group_id] += alloc
@@ -195,12 +211,31 @@ def _water_fill_buys(
         if spent_round == 0:
             break
 
-    # Filter dust < min_trade_amount_cents
+    # Filter dust < min_trade_amount_cents; merge into largest-room uncapped group if possible
+    dust_pool = 0
     for g in groups:
         gid = g.group_id
         if 0 < buys[gid] < config.min_trade_amount_cents:
-            cash += buys[gid]
+            dust_pool += buys[gid]
             buys[gid] = 0
+
+    if dust_pool > 0:
+        best_gid: int | None = None
+        best_room = 0
+        for g in groups:
+            gid = g.group_id
+            cap = caps[gid]
+            cap_rem = None if cap is None else max(0, cap - buys[gid])
+            gap_rem = max(0, targets[gid] - (g.effective_value_cents + buys[gid]))
+            room = gap_rem if cap_rem is None else min(gap_rem, cap_rem)
+            if room >= dust_pool and buys[gid] + dust_pool >= config.min_trade_amount_cents:
+                if room > best_room:
+                    best_room = room
+                    best_gid = gid
+        if best_gid is not None:
+            buys[best_gid] += dust_pool
+        else:
+            cash += dust_pool
 
     return buys, cash
 
@@ -365,14 +400,15 @@ class RebalanceSolver:
         # 3.1 Zero-sell short-circuit when new_cash_cents > 0 and not annual check day
         if new_cash_cents > 0 and not state.is_annual_check_day:
             v_new = total_before + new_cash_cents
-            target_vals = {
-                g.group_id: (v_new * targets_bp[g.group_id]) // 10000 for g in groups
-            }
+            target_vals = _compute_target_values(groups, targets_bp, v_new)
             buys_sc, park_sc = _water_fill_buys(groups, new_cash_cents, target_vals, config)
             after_sc = {
                 g.group_id: g.effective_value_cents + buys_sc[g.group_id] for g in groups
             }
-            if _is_balanced(groups, after_sc, targets_bp, config.weight_deviation_bp):
+            if (
+                _is_balanced(groups, after_sc, targets_bp, config.weight_deviation_bp)
+                or balanced_now
+            ):
                 instructions = []
                 for g in groups:
                     instructions.extend(
@@ -393,14 +429,18 @@ class RebalanceSolver:
 
         # 3.2 Two-phase cash-conserving rebalance
         v_new = total_before + new_cash_cents
-        target_vals = {
-            g.group_id: (v_new * targets_bp[g.group_id]) // 10000 for g in groups
-        }
+        target_vals = _compute_target_values(groups, targets_bp, v_new)
         sells: dict[int, int] = {g.group_id: 0 for g in groups}
+        notes: list[str] = []
         for g in groups:
             excess = g.effective_value_cents - target_vals[g.group_id]
             if excess >= config.min_trade_amount_cents:
                 sell_amt = min(excess, g.sellable_free_value_cents)
+                if sell_amt < excess:
+                    notes.append(
+                        f"{g.code} 受免赎回费额度限制，仅卖出 {sell_amt} 分"
+                        f"（超配 {excess} 分，受阻 {excess - sell_amt} 分）"
+                    )
                 if sell_amt >= config.min_trade_amount_cents:
                     sells[g.group_id] = sell_amt
 
@@ -429,4 +469,5 @@ class RebalanceSolver:
             group_metrics=_compute_metrics(
                 groups, targets_bp, buys, sells, total_before, total_after
             ),
+            notes=tuple(notes),
         )

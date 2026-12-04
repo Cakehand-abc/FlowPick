@@ -16,9 +16,7 @@ class InvariantVerifier:
         total_sell = sum(i.amount_cents for i in plan.instructions if i.action == "SELL")
 
         # 1. Cash conservation
-        if plan.mode != "NO_OP" and (
-            total_buy + plan.park_cash_cents != total_sell + plan.new_cash_cents
-        ):
+        if total_buy + plan.park_cash_cents != total_sell + plan.new_cash_cents:
             raise InvariantViolationError(
                 f"Cash conservation violated: buy({total_buy}) + park({plan.park_cash_cents}) "
                 f"!= sell({total_sell}) + new_cash({plan.new_cash_cents})"

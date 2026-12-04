@@ -83,15 +83,20 @@ class ValuationProvider:
         ).all()
 
         nav_by_code: dict[str, int] = {}
-        for f in funds:
-            if f.fund_code not in nav_by_code:
-                nav_row = await db.scalar(
-                    select(InvestNavHistory.nav_1e4)
-                    .where(InvestNavHistory.fund_code == f.fund_code)
-                    .order_by(InvestNavHistory.nav_date.desc())
-                    .limit(1)
+        fund_codes = list({f.fund_code for f in funds})
+        if fund_codes:
+            nav_rows = (
+                await db.execute(
+                    select(InvestNavHistory.fund_code, InvestNavHistory.nav_1e4)
+                    .distinct(InvestNavHistory.fund_code)
+                    .where(InvestNavHistory.fund_code.in_(fund_codes))
+                    .order_by(InvestNavHistory.fund_code, InvestNavHistory.nav_date.desc())
                 )
-                nav_by_code[f.fund_code] = int(nav_row) if nav_row is not None else 10000
+            ).all()
+            for code, nav_1e4 in nav_rows:
+                nav_by_code[code] = int(nav_1e4)
+        for code in fund_codes:
+            nav_by_code.setdefault(code, 10000)
 
         funds_by_group: dict[int, list[FundValuation]] = {g.id: [] for g in groups}
         legacy_aum = 0
