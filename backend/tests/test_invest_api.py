@@ -1,0 +1,196 @@
+"""Phase 5C API tests: overview, evaluate, weights, manual trades, VLM reconcile, cash buckets."""
+
+from __future__ import annotations
+
+from datetime import date
+
+import pytest
+from httpx import AsyncClient
+from sqlalchemy import select
+
+from app.core.security import create_access_token
+from app.models.invest import InvestFund, InvestLot
+from app.models.user import User
+
+
+@pytest.mark.asyncio
+async def test_overview_auto_seeds_and_evaluate(async_client: AsyncClient, db_session) -> None:
+    """GET /overview auto-seeds 6 groups & 7 funds; POST /evaluate returns COLD_START & comparison."""
+    user = User(username="ov_user", password_hash="hashed", display_name="OV")
+    db_session.add(user)
+    await db_session.commit()
+    tok = create_access_token(str(user.id))
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    ov = await async_client.get("/api/v1/invest/overview", headers=headers)
+    assert ov.status_code == 200
+    data = ov.json()
+    assert len(data["l2_metrics"]) == 6
+    assert len(data["funds"]) == 7
+    assert data["total_active_aum_cents"] == 0
+    assert data["default_plan"]["mode"] == "NO_OP"
+
+    ev = await async_client.post(
+        "/api/v1/invest/evaluate",
+        headers=headers,
+        json={"new_cash_cents": 200_000},
+    )
+    assert ev.status_code == 200
+    plan = ev.json()
+    assert plan["mode"] == "COLD_START"
+    assert len(plan["comparison_rows"]) == 6
+    assert plan["park_cash_cents"] == 0
+
+
+@pytest.mark.asyncio
+async def test_group_weights_must_sum_to_10000(async_client: AsyncClient, db_session) -> None:
+    """PUT /groups/weights rejects sum != 10000 with 422."""
+    user = User(username="wt_user", password_hash="hashed", display_name="WT")
+    db_session.add(user)
+    await db_session.commit()
+    tok = create_access_token(str(user.id))
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    ov = await async_client.get("/api/v1/invest/overview", headers=headers)
+    groups = ov.json()["l2_metrics"]
+    bad_weights = [{"group_id": g["group_id"], "target_weight_bp": 1000} for g in groups]
+    resp = await async_client.put(
+        "/api/v1/invest/groups/weights",
+        headers=headers,
+        json={"weights": bad_weights},
+    )
+    assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_manual_trade_reflects_in_overview(async_client: AsyncClient, db_session) -> None:
+    """POST /trades/manual creates pending lot that immediately updates /overview effective AUM."""
+    user = User(username="mt_user", password_hash="hashed", display_name="MT")
+    db_session.add(user)
+    await db_session.commit()
+    tok = create_access_token(str(user.id))
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    ov1 = await async_client.get("/api/v1/invest/overview", headers=headers)
+    sp500_id = next(f["id"] for f in ov1.json()["funds"] if f["fund_code"] == "017641")
+
+    tr = await async_client.post(
+        "/api/v1/invest/trades/manual",
+        headers=headers,
+        json={"action": "BUY", "fund_id": sp500_id, "amount_cents": 50_000},
+    )
+    assert tr.status_code == 201
+    assert tr.json()["status"] == "PENDING_BUY"
+
+    ov2 = await async_client.get("/api/v1/invest/overview", headers=headers)
+    assert ov2.json()["total_active_aum_cents"] == 50_000
+
+
+@pytest.mark.asyncio
+async def test_reconcile_screenshot_and_commit_positive_and_negative(
+    async_client: AsyncClient,
+    db_session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """VLM screenshot reconcile + commit handles positive (free-redemption) & negative (FIFO) diffs."""
+    user = User(username="rec_user", password_hash="hashed", display_name="REC")
+    db_session.add(user)
+    await db_session.commit()
+    tok = create_access_token(str(user.id))
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    ov = await async_client.get("/api/v1/invest/overview", headers=headers)
+    funds = {f["fund_code"]: f["id"] for f in ov.json()["funds"]}
+    sp500_id = funds["017641"]
+    csi_id = funds["000311"]
+
+    # Seed confirmed 10000 shares for CSI300
+    db_session.add(
+        InvestLot(
+            user_id=user.id,
+            fund_id=csi_id,
+            source="MANUAL",
+            trade_date=date(2026, 1, 1),
+            amount_cents=10_000,
+            shares_1e2=10_000,
+            remaining_shares_1e2=10_000,
+            nav_1e4=10000,
+            status="CONFIRMED",
+        )
+    )
+    await db_session.commit()
+
+    async def _mock_parse(image_bytes: bytes, content_type: str):
+        return [
+            {"fund_code": "017641", "fund_name": "摩根标普500", "actual_shares_1e2": 5000},
+            {"fund_code": "000311", "fund_name": "景顺长城沪深300", "actual_shares_1e2": 7000},
+        ]
+
+    monkeypatch.setattr("app.api.v1.invest.parse_holdings_screenshot", _mock_parse)
+
+    ss = await async_client.post(
+        "/api/v1/invest/reconcile/screenshot",
+        headers=headers,
+        files={"file": ("holdings.png", b"fake-png-bytes", "image/png")},
+    )
+    assert ss.status_code == 200
+    diffs = {d["fund_code"]: d for d in ss.json()["diffs"]}
+    assert diffs["017641"]["diff_shares_1e2"] == 5000
+    assert diffs["000311"]["diff_shares_1e2"] == -3000
+
+    commit = await async_client.post(
+        "/api/v1/invest/reconcile/commit",
+        headers=headers,
+        json={
+            "items": [
+                {"fund_id": sp500_id, "actual_shares_1e2": 5000},
+                {"fund_id": csi_id, "actual_shares_1e2": 7000},
+            ]
+        },
+    )
+    assert commit.status_code == 200
+    assert commit.json()["adjusted_count"] == 2
+
+    # Positive diff on SP500 is immediately free-sellable
+    ov2 = await async_client.get("/api/v1/invest/overview", headers=headers)
+    sp_out = next(f for f in ov2.json()["funds"] if f["fund_code"] == "017641")
+    csi_out = next(f for f in ov2.json()["funds"] if f["fund_code"] == "000311")
+    assert sp_out["confirmed_shares_1e2"] == 5000
+    assert sp_out["sellable_free_value_cents"] == 5000
+    assert csi_out["confirmed_shares_1e2"] == 7000
+
+
+@pytest.mark.asyncio
+async def test_cash_buckets_crud_and_isolation(async_client: AsyncClient, db_session) -> None:
+    """Cash buckets CRUD and cross-user 404 isolation."""
+    u1 = User(username="cb_1", password_hash="hashed", display_name="CB1")
+    u2 = User(username="cb_2", password_hash="hashed", display_name="CB2")
+    db_session.add_all([u1, u2])
+    await db_session.commit()
+    h1 = {"Authorization": f"Bearer {create_access_token(str(u1.id))}"}
+    h2 = {"Authorization": f"Bearer {create_access_token(str(u2.id))}"}
+
+    c = await async_client.post(
+        "/api/v1/invest/cash-buckets",
+        headers=h1,
+        json={
+            "name": "旅行专款",
+            "bucket_type": "SHORT_TERM_BUDGET",
+            "current_cents": 100_000,
+            "target_cents": 500_000,
+            "liquidity_note": "日本",
+        },
+    )
+    assert c.status_code == 201
+    bid = c.json()["id"]
+
+    # User 2 cannot patch or delete User 1's bucket
+    p2 = await async_client.patch(
+        f"/api/v1/invest/cash-buckets/{bid}",
+        headers=h2,
+        json={"current_cents": 200_000},
+    )
+    assert p2.status_code == 404
+
+    d2 = await async_client.delete(f"/api/v1/invest/cash-buckets/{bid}", headers=h2)
+    assert d2.status_code == 404

@@ -7,6 +7,7 @@ import AccountsManageView from '@/views/AccountsManageView.vue'
 import BudgetsManageView from '@/views/BudgetsManageView.vue'
 import CategoriesManageView from '@/views/CategoriesManageView.vue'
 import HomeView from '@/views/HomeView.vue'
+import InvestView from '@/views/InvestView.vue'
 import LoginView from '@/views/LoginView.vue'
 import PendingInboxView from '@/views/PendingInboxView.vue'
 import RecordView from '@/views/RecordView.vue'
@@ -21,6 +22,7 @@ export const router = createRouter({
     { path: '/record', name: 'record', component: RecordView, meta: { hideTabbar: true } },
     { path: '/record/:id', name: 'record-edit', component: RecordView, meta: { hideTabbar: true } },
     { path: '/stats', name: 'stats', component: StatsView },
+    { path: '/invest', name: 'invest', component: InvestView },
     { path: '/settings', name: 'settings', component: SettingsView },
     {
       path: '/manage/accounts',

@@ -1,0 +1,630 @@
+<script setup lang="ts">
+import * as echarts from 'echarts'
+import { showFailToast, showSuccessToast } from 'vant'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+
+import {
+  commitReconcile,
+  createCashBucket,
+  createDcaSchedule,
+  createManualTrade,
+  deleteCashBucket,
+  deleteDcaSchedule,
+  evaluateRebalance,
+  fetchInvestOverview,
+  formatBp,
+  formatCents,
+  listDcaSchedules,
+  reconcileScreenshot,
+  syncInvestNav,
+  type DcaScheduleItem,
+  type InvestOverview,
+  type RebalancePlan,
+  type ReconcileDiffItem,
+} from '@/api/invest'
+
+const loading = ref(false)
+const syncing = ref(false)
+const overview = ref<InvestOverview | null>(null)
+const evalPlan = ref<RebalancePlan | null>(null)
+const dcaSchedules = ref<DcaScheduleItem[]>([])
+
+// New cash evaluator
+const showEvalSheet = ref(false)
+const evalAmountYuan = ref('')
+const evaluating = ref(false)
+
+// Screenshot / manual reconcile
+const showReconcileSheet = ref(false)
+const reconciling = ref(false)
+const reconcileDiffs = ref<ReconcileDiffItem[]>([])
+const manualSharesMap = ref<Record<number, string>>({})
+
+// Cash bucket modal
+const showBucketSheet = ref(false)
+const bucketName = ref('')
+const bucketType = ref<'SHORT_TERM_BUDGET' | 'EMERGENCY_RESERVE'>('SHORT_TERM_BUDGET')
+const bucketCurrentYuan = ref('')
+const bucketTargetYuan = ref('')
+const bucketNote = ref('')
+
+// DCA schedule modal
+const showDcaSheet = ref(false)
+const dcaFundId = ref<number | null>(null)
+const dcaAmountYuan = ref('10')
+const dcaFrequency = ref<'TRADING_DAILY' | 'MONTHLY_DAYS'>('TRADING_DAILY')
+const dcaDaysText = ref('1,15')
+const dcaKeyword = ref('')
+
+const activeCollapse = ref<string[]>([])
+const chartEl = ref<HTMLDivElement | null>(null)
+let chartInstance: echarts.ECharts | null = null
+
+const activePlan = computed(() => evalPlan.value ?? overview.value?.default_plan ?? null)
+
+const statusBadge = computed(() => {
+  if (!overview.value) {
+    return { text: '加载中', type: 'default' as const }
+  }
+  if (overview.value.recent_failed_dca_count > 0) {
+    return {
+      text: `近期有 ${overview.value.recent_failed_dca_count} 笔定投扣款失败`,
+      type: 'danger' as const,
+    }
+  }
+  const mode = activePlan.value?.mode ?? 'NO_OP'
+  if (mode === 'NO_OP') return { text: '绿灯 · 无需操作', type: 'success' as const }
+  if (mode === 'INCREMENTAL_REDIRECT') return { text: '橙灯 · 增量倾斜', type: 'warning' as const }
+  return { text: `蓝灯 · ${mode}`, type: 'primary' as const }
+})
+
+function l1Label(ac: string): string {
+  if (ac === 'EQUITY') return '股票'
+  if (ac === 'GOLD') return '黄金'
+  if (ac === 'BOND') return '债券'
+  return ac
+}
+
+function renderChart(): void {
+  if (!chartEl.value || !overview.value) return
+  if (!chartInstance) {
+    chartInstance = echarts.init(chartEl.value)
+  }
+  const rows = overview.value.l2_metrics
+  chartInstance.setOption({
+    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
+    legend: { data: ['当前占比(%)', '目标占比(%)'], bottom: 0 },
+    grid: { left: 88, right: 20, top: 12, bottom: 32 },
+    xAxis: { type: 'value', axisLabel: { formatter: '{value}%' } },
+    yAxis: {
+      type: 'category',
+      data: rows.map((r) => r.name),
+      inverse: true,
+    },
+    series: [
+      {
+        name: '当前占比(%)',
+        type: 'bar',
+        data: rows.map((r) => ({
+          value: Number((r.current_weight_bp / 100).toFixed(2)),
+          itemStyle: {
+            color:
+              Math.abs(r.deviation_bp) >= 500
+                ? '#ee0a24'
+                : Math.abs(r.deviation_bp) >= 300
+                  ? '#ff976a'
+                  : '#1989fa',
+          },
+        })),
+      },
+      {
+        name: '目标占比(%)',
+        type: 'bar',
+        itemStyle: { color: '#dcdee0' },
+        data: rows.map((r) => Number((r.target_weight_bp / 100).toFixed(2))),
+      },
+    ],
+  })
+}
+
+async function loadAll(): Promise<void> {
+  loading.value = true
+  try {
+    const [ov, dca] = await Promise.all([fetchInvestOverview(), listDcaSchedules()])
+    overview.value = ov
+    dcaSchedules.value = dca
+    if (ov.funds.length > 0 && dcaFundId.value === null) {
+      dcaFundId.value = ov.funds[0].id
+    }
+    const map: Record<number, string> = {}
+    for (const f of ov.funds) {
+      map[f.id] = (f.confirmed_shares_1e2 / 100).toFixed(2)
+    }
+    manualSharesMap.value = map
+    await nextTick()
+    renderChart()
+  } catch (err) {
+    showFailToast(err instanceof Error ? err.message : '加载资产数据失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+async function handleSyncNav(): Promise<void> {
+  syncing.value = true
+  try {
+    const res = await syncInvestNav()
+    showSuccessToast(
+      `已同步 ${res.synced_count} 只净值，结算买 ${res.settled_buy_count} / 卖 ${res.settled_sell_count}`,
+    )
+    await loadAll()
+  } catch {
+    showFailToast('净值同步失败')
+  } finally {
+    syncing.value = false
+  }
+}
+
+async function handleEvaluate(): Promise<void> {
+  const yuan = Number(evalAmountYuan.value || '0')
+  if (!Number.isFinite(yuan) || yuan < 0) {
+    showFailToast('请输入有效金额')
+    return
+  }
+  evaluating.value = true
+  try {
+    evalPlan.value = await evaluateRebalance(Math.round(yuan * 100))
+    showEvalSheet.value = false
+    showSuccessToast('试算完成')
+  } catch {
+    showFailToast('试算失败')
+  } finally {
+    evaluating.value = false
+  }
+}
+
+async function handleMarkOrdered(inst: {
+  action: 'BUY' | 'SELL'
+  fund_id: number
+  amount_cents: number
+}): Promise<void> {
+  try {
+    await createManualTrade({
+      action: inst.action,
+      fund_id: inst.fund_id,
+      amount_cents: inst.amount_cents,
+      source: 'REBALANCE',
+    })
+    showSuccessToast('已记入在途单，防止 T+N 重复下单')
+    evalPlan.value = null
+    await loadAll()
+  } catch {
+    showFailToast('记录在途单失败')
+  }
+}
+
+async function handleScreenshotChange(evt: Event): Promise<void> {
+  const input = evt.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  reconciling.value = true
+  try {
+    const res = await reconcileScreenshot(file)
+    reconcileDiffs.value = res.diffs
+    for (const d of res.diffs) {
+      if (d.fund_id !== null) {
+        manualSharesMap.value[d.fund_id] = (d.actual_shares_1e2 / 100).toFixed(2)
+      }
+    }
+    showSuccessToast('截图识别完成，请核对份额后提交')
+  } catch (err) {
+    showFailToast(err instanceof Error ? err.message : '截图识别失败，可直接手动输入份额')
+  } finally {
+    reconciling.value = false
+    input.value = ''
+  }
+}
+
+async function handleCommitReconcile(): Promise<void> {
+  if (!overview.value) return
+  const items = overview.value.funds.map((f) => ({
+    fund_id: f.id,
+    actual_shares_1e2: Math.round(Number(manualSharesMap.value[f.id] || '0') * 100),
+  }))
+  try {
+    const res = await commitReconcile(items)
+    showSuccessToast(`校准完成，已调整 ${res.adjusted_count} 只基金`)
+    showReconcileSheet.value = false
+    await loadAll()
+  } catch {
+    showFailToast('校准提交失败')
+  }
+}
+
+async function handleCreateBucket(): Promise<void> {
+  if (!bucketName.value.trim()) {
+    showFailToast('请输入专款名称')
+    return
+  }
+  try {
+    await createCashBucket({
+      name: bucketName.value.trim(),
+      bucket_type: bucketType.value,
+      current_cents: Math.round(Number(bucketCurrentYuan.value || '0') * 100),
+      target_cents: Math.round(Number(bucketTargetYuan.value || '0') * 100),
+      liquidity_note: bucketNote.value.trim(),
+    })
+    bucketName.value = ''
+    bucketCurrentYuan.value = ''
+    bucketTargetYuan.value = ''
+    bucketNote.value = ''
+    showBucketSheet.value = false
+    await loadAll()
+  } catch {
+    showFailToast('新增现金池失败')
+  }
+}
+
+async function handleDeleteBucket(id: number): Promise<void> {
+  await deleteCashBucket(id)
+  await loadAll()
+}
+
+async function handleCreateDca(): Promise<void> {
+  if (dcaFundId.value === null) return
+  const days =
+    dcaFrequency.value === 'MONTHLY_DAYS'
+      ? dcaDaysText.value
+          .split(',')
+          .map((s) => Number(s.trim()))
+          .filter((n) => Number.isInteger(n) && n >= 1 && n <= 31)
+      : []
+  try {
+    await createDcaSchedule({
+      fund_id: dcaFundId.value,
+      amount_cents: Math.round(Number(dcaAmountYuan.value || '10') * 100),
+      frequency: dcaFrequency.value,
+      schedule_days: days,
+      match_keyword: dcaKeyword.value.trim(),
+    })
+    showDcaSheet.value = false
+    await loadAll()
+  } catch {
+    showFailToast('新增定投计划失败')
+  }
+}
+
+async function handleDeleteDca(id: number): Promise<void> {
+  await deleteDcaSchedule(id)
+  await loadAll()
+}
+
+onMounted(() => {
+  void loadAll()
+})
+
+onBeforeUnmount(() => {
+  chartInstance?.dispose()
+  chartInstance = null
+})
+</script>
+
+<template>
+  <div class="invest-page">
+    <van-nav-bar title="资产配置与再平衡">
+      <template #right>
+        <van-button size="mini" type="primary" :loading="syncing" @click="handleSyncNav">
+          同步净值
+        </van-button>
+      </template>
+    </van-nav-bar>
+
+    <div v-if="overview" class="invest-content">
+      <!-- 1. 状态灯与一句结论卡 -->
+      <div class="card hero-card">
+        <div class="hero-top">
+          <div>
+            <div class="muted">投资主仓总市值</div>
+            <div class="aum-value">¥{{ formatCents(overview.total_active_aum_cents) }}</div>
+            <div v-if="overview.legacy_ignored_aum_cents > 0" class="muted small">
+              已隔离遗留小仓：¥{{ formatCents(overview.legacy_ignored_aum_cents) }}
+            </div>
+          </div>
+          <van-tag :type="statusBadge.type" size="medium">{{ statusBadge.text }}</van-tag>
+        </div>
+
+        <p v-if="activePlan" class="summary-text">{{ activePlan.summary }}</p>
+
+        <div class="action-row">
+          <van-button size="small" type="primary" plain @click="showEvalSheet = true">
+            发钱了 · 算怎么买
+          </van-button>
+          <van-button size="small" plain @click="showReconcileSheet = true">
+            截图/手动校准
+          </van-button>
+          <van-button v-if="evalPlan" size="small" plain @click="evalPlan = null">
+            重置试算
+          </van-button>
+        </div>
+
+        <div v-if="activePlan && activePlan.instructions.length > 0" class="instructions-box">
+          <div
+            v-for="(inst, idx) in activePlan.instructions"
+            :key="idx"
+            class="inst-item"
+          >
+            <div class="inst-main">
+              <van-tag :type="inst.action === 'BUY' ? 'primary' : 'warning'">
+                {{ inst.action === 'BUY' ? '买入' : '卖出' }}
+              </van-tag>
+              <span class="inst-name">{{ inst.fund_name }} ({{ inst.fund_code }})</span>
+              <span class="inst-amt">¥{{ formatCents(inst.amount_cents) }}</span>
+            </div>
+            <div class="muted small">{{ inst.execution_note }}</div>
+            <van-button size="mini" plain type="success" @click="handleMarkOrdered(inst)">
+              我已下单
+            </van-button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 2. L1 汇总 & ECharts L2 权重偏离图 -->
+      <div class="card">
+        <div class="section-title">资产分布与偏离</div>
+        <div class="l1-row">
+          <div v-for="l1 in overview.l1_metrics" :key="l1.asset_class" class="l1-chip">
+            <span>{{ l1Label(l1.asset_class) }}</span>
+            <strong>{{ formatBp(l1.current_weight_bp) }}</strong>
+            <span class="muted small">目标 {{ formatBp(l1.target_weight_bp) }}</span>
+          </div>
+        </div>
+        <div ref="chartEl" class="chart-box" />
+
+        <van-collapse v-model="activeCollapse">
+          <van-collapse-item
+            :title="`底层 AI 穿透敞口 ${formatBp(overview.ai_penetration_bp)} · 基金明细`"
+            name="funds"
+          >
+            <div v-for="f in overview.funds" :key="f.id" class="fund-row">
+              <div>
+                <div class="fund-title">
+                  {{ f.fund_name }} ({{ f.fund_code }})
+                  <van-tag v-if="f.status === 'LEGACY_HOLD'" type="default">遗留隔离</van-tag>
+                </div>
+                <div class="muted small">
+                  有效 ¥{{ formatCents(f.effective_value_cents) }} · 免赎回可卖
+                  ¥{{ formatCents(f.sellable_free_value_cents) }}
+                </div>
+              </div>
+              <div class="muted small">
+                在途买 ¥{{ formatCents(f.pending_buy_cents) }}
+              </div>
+            </div>
+          </van-collapse-item>
+        </van-collapse>
+      </div>
+
+      <!-- 3. 独立现金隔离池 & 定投计划 -->
+      <div class="card">
+        <div class="section-header">
+          <span class="section-title">独立现金隔离池（不计入投资仓）</span>
+          <van-button size="mini" plain type="primary" @click="showBucketSheet = true">
+            + 新增
+          </van-button>
+        </div>
+        <div v-if="overview.cash_buckets.length === 0" class="muted small">
+          暂无隔离现金池
+        </div>
+        <div v-for="b in overview.cash_buckets" :key="b.id" class="bucket-row">
+          <div>
+            <div>{{ b.name }}</div>
+            <div class="muted small">
+              ¥{{ formatCents(b.current_cents) }} / 目标 ¥{{ formatCents(b.target_cents) }}
+            </div>
+          </div>
+          <van-button size="mini" plain type="danger" @click="handleDeleteBucket(b.id)">
+            删除
+          </van-button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-header">
+          <span class="section-title">定投计划</span>
+          <van-button size="mini" plain type="primary" @click="showDcaSheet = true">
+            + 新增
+          </van-button>
+        </div>
+        <div v-for="d in dcaSchedules" :key="d.id" class="bucket-row">
+          <div class="small">
+            基金#{{ d.fund_id }} · ¥{{ formatCents(d.amount_cents) }} ·
+            {{ d.frequency === 'TRADING_DAILY' ? '每交易日' : `每月 ${d.schedule_days.join(',')} 号` }}
+          </div>
+          <van-button size="mini" plain type="danger" @click="handleDeleteDca(d.id)">
+            删除
+          </van-button>
+        </div>
+      </div>
+    </div>
+
+    <van-loading v-else-if="loading" class="center-loading" vertical>加载中...</van-loading>
+
+    <!-- 新增闲钱试算弹窗 -->
+    <van-dialog
+      v-model:show="showEvalSheet"
+      title="新增资金试算"
+      show-cancel-button
+      @confirm="handleEvaluate"
+    >
+      <van-field v-model="evalAmountYuan" type="number" label="新增金额(元)" placeholder="例如 2000" />
+    </van-dialog>
+
+    <!-- 截图/手动校准弹窗 -->
+    <van-dialog
+      v-model:show="showReconcileSheet"
+      title="招行持仓校准"
+      show-cancel-button
+      confirm-button-text="提交校准"
+      @confirm="handleCommitReconcile"
+    >
+      <div class="dialog-pad">
+        <input type="file" accept="image/*" @change="handleScreenshotChange" />
+        <div v-if="reconciling" class="muted small">正在识别截图...</div>
+        <div v-if="overview" class="reconcile-list">
+          <van-field
+            v-for="f in overview.funds"
+            :key="f.id"
+            v-model="manualSharesMap[f.id]"
+            type="number"
+            :label="f.fund_code"
+            :placeholder="f.fund_name"
+          />
+        </div>
+      </div>
+    </van-dialog>
+
+    <!-- 新增现金池弹窗 -->
+    <van-dialog
+      v-model:show="showBucketSheet"
+      title="新增独立现金池"
+      show-cancel-button
+      @confirm="handleCreateBucket"
+    >
+      <van-field v-model="bucketName" label="名称" placeholder="如：旅行专款" />
+      <van-field v-model="bucketCurrentYuan" type="number" label="当前(元)" placeholder="0" />
+      <van-field v-model="bucketTargetYuan" type="number" label="目标(元)" placeholder="5000" />
+      <van-field v-model="bucketNote" label="备注" placeholder="可选" />
+    </van-dialog>
+
+    <!-- 新增定投计划弹窗 -->
+    <van-dialog
+      v-model:show="showDcaSheet"
+      title="新增定投计划"
+      show-cancel-button
+      @confirm="handleCreateDca"
+    >
+      <van-field v-model="dcaAmountYuan" type="number" label="每期(元)" />
+      <van-field v-model="dcaKeyword" label="匹配词" placeholder="如：标普500" />
+    </van-dialog>
+  </div>
+</template>
+
+<style scoped>
+.invest-page {
+  padding-bottom: 72px;
+  background: #f7f8fa;
+  min-height: 100vh;
+}
+.invest-content {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.card {
+  background: #fff;
+  border-radius: 12px;
+  padding: 14px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
+}
+.hero-top,
+.section-header,
+.bucket-row,
+.fund-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.aum-value {
+  font-size: 24px;
+  font-weight: 700;
+  margin: 4px 0;
+}
+.summary-text {
+  font-size: 13px;
+  color: #323233;
+  margin: 10px 0;
+}
+.action-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.instructions-box {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.inst-item {
+  background: #f7f8fa;
+  padding: 8px 10px;
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.inst-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.inst-name {
+  flex: 1;
+  font-size: 13px;
+  font-weight: 500;
+}
+.inst-amt {
+  font-weight: 600;
+}
+.section-title {
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.l1-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.l1-chip {
+  background: #f7f8fa;
+  border-radius: 8px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  font-size: 12px;
+}
+.chart-box {
+  width: 100%;
+  height: 240px;
+}
+.muted {
+  color: #969799;
+}
+.small {
+  font-size: 12px;
+}
+.fund-row,
+.bucket-row {
+  padding: 8px 0;
+  border-top: 1px solid #f2f3f5;
+}
+.fund-title {
+  font-size: 13px;
+  font-weight: 500;
+}
+.dialog-pad {
+  padding: 12px;
+}
+.reconcile-list {
+  max-height: 240px;
+  overflow-y: auto;
+}
+.center-loading {
+  margin-top: 48px;
+}
+</style>

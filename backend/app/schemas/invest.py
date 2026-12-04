@@ -1,0 +1,233 @@
+"""Pydantic schemas for Phase 5C investment dashboard, evaluation, CRUD, and VLM reconcile."""
+
+from __future__ import annotations
+
+from datetime import date
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class InvestConfigOut(BaseModel):
+    rebalance_min_aum_cents: int
+    weight_deviation_bp: int
+    min_trade_amount_cents: int
+    monthly_trading_days: int
+    annual_check_mmdd: str
+
+
+class InvestConfigUpdate(BaseModel):
+    rebalance_min_aum_cents: int | None = Field(default=None, ge=0, le=9_999_999_999)
+    weight_deviation_bp: int | None = Field(default=None, ge=50, le=5000)
+    min_trade_amount_cents: int | None = Field(default=None, ge=100, le=100_000_000)
+    monthly_trading_days: int | None = Field(default=None, ge=1, le=31)
+    annual_check_mmdd: str | None = Field(default=None, pattern=r"^\d{2}-\d{2}$")
+
+
+class GroupWeightItem(BaseModel):
+    group_id: int
+    target_weight_bp: int = Field(ge=0, le=10000)
+
+
+class GroupWeightsUpdate(BaseModel):
+    weights: list[GroupWeightItem] = Field(min_length=1)
+
+
+class L1MetricOut(BaseModel):
+    asset_class: str
+    target_weight_bp: int
+    current_weight_bp: int
+    deviation_bp: int
+    effective_value_cents: int
+
+
+class L2MetricOut(BaseModel):
+    group_id: int
+    asset_class: str
+    code: str
+    name: str
+    target_weight_bp: int
+    current_weight_bp: int
+    deviation_bp: int
+    effective_value_cents: int
+    target_value_cents: int
+    sellable_free_value_cents: int
+
+
+class InvestFundOut(BaseModel):
+    id: int
+    group_id: int
+    group_code: str
+    fund_code: str
+    fund_name: str
+    buy_fee_bp: int
+    annual_fee_bp: int
+    daily_purchase_limit_cents: int | None
+    free_redemption_days: int
+    ai_exposure_bp: int
+    status: str
+    latest_nav_1e4: int
+    latest_nav_date: date | None
+    confirmed_shares_1e2: int
+    effective_value_cents: int
+    sellable_free_value_cents: int
+    pending_buy_cents: int
+    pending_sell_cents: int
+
+
+class InvestFundCreate(BaseModel):
+    group_id: int
+    fund_code: str = Field(min_length=4, max_length=16)
+    fund_name: str = Field(min_length=1, max_length=100)
+    buy_fee_bp: int = Field(default=12, ge=0, le=500)
+    annual_fee_bp: int = Field(default=50, ge=0, le=500)
+    daily_purchase_limit_cents: int | None = Field(default=None, ge=100, le=9_999_999_999)
+    free_redemption_days: int = Field(default=7, ge=0, le=3650)
+    ai_exposure_bp: int = Field(default=0, ge=0, le=10000)
+    status: Literal["ACTIVE", "LEGACY_HOLD"] = "ACTIVE"
+
+
+class InvestFundUpdate(BaseModel):
+    fund_name: str | None = Field(default=None, min_length=1, max_length=100)
+    buy_fee_bp: int | None = Field(default=None, ge=0, le=500)
+    annual_fee_bp: int | None = Field(default=None, ge=0, le=500)
+    daily_purchase_limit_cents: int | None = Field(default=None, ge=100, le=9_999_999_999)
+    free_redemption_days: int | None = Field(default=None, ge=0, le=3650)
+    ai_exposure_bp: int | None = Field(default=None, ge=0, le=10000)
+    status: Literal["ACTIVE", "LEGACY_HOLD"] | None = None
+
+
+class TradeInstructionOut(BaseModel):
+    action: Literal["BUY", "SELL"]
+    group_id: int
+    group_code: str
+    fund_id: int
+    fund_code: str
+    fund_name: str
+    amount_cents: int
+    split_days: int | None = None
+    reason: str
+    execution_note: str
+
+
+class ComparisonRowOut(BaseModel):
+    group_id: int
+    code: str
+    name: str
+    before_value_cents: int
+    delta_cents: int
+    after_value_cents: int
+    before_weight_bp: int
+    after_weight_bp: int
+    target_weight_bp: int
+
+
+class RebalancePlanOut(BaseModel):
+    mode: str
+    summary: str
+    instructions: list[TradeInstructionOut]
+    park_cash_cents: int
+    new_cash_cents: int
+    total_aum_before_cents: int
+    total_aum_after_cents: int
+    notes: list[str]
+    comparison_rows: list[ComparisonRowOut]
+
+
+class EvaluateRequest(BaseModel):
+    new_cash_cents: int = Field(default=0, ge=0, le=9_999_999_999)
+    as_of_date: date | None = None
+
+
+class CashBucketCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    bucket_type: Literal["SHORT_TERM_BUDGET", "EMERGENCY_RESERVE"] = "SHORT_TERM_BUDGET"
+    current_cents: int = Field(default=0, ge=0, le=9_999_999_999)
+    target_cents: int = Field(default=0, ge=0, le=9_999_999_999)
+    maturity_date: date | None = None
+    liquidity_note: str = Field(default="", max_length=255)
+
+
+class CashBucketUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=64)
+    bucket_type: Literal["SHORT_TERM_BUDGET", "EMERGENCY_RESERVE"] | None = None
+    current_cents: int | None = Field(default=None, ge=0, le=9_999_999_999)
+    target_cents: int | None = Field(default=None, ge=0, le=9_999_999_999)
+    maturity_date: date | None = None
+    liquidity_note: str | None = Field(default=None, max_length=255)
+
+
+class CashBucketOut(BaseModel):
+    id: int
+    name: str
+    bucket_type: str
+    current_cents: int
+    target_cents: int
+    maturity_date: date | None
+    liquidity_note: str
+
+    model_config = {"from_attributes": True}
+
+
+class ManualTradeCreate(BaseModel):
+    action: Literal["BUY", "SELL"]
+    fund_id: int
+    amount_cents: int = Field(gt=0, le=9_999_999_999)
+    trade_date: date | None = None
+    already_confirmed: bool = False
+    shares_1e2: int | None = Field(default=None, ge=0)
+    source: Literal["MANUAL", "REBALANCE"] = "MANUAL"
+
+
+class InvestLotOut(BaseModel):
+    id: int
+    fund_id: int
+    source: str
+    trade_date: date
+    amount_cents: int
+    shares_1e2: int
+    remaining_shares_1e2: int
+    nav_1e4: int | None
+    status: str
+
+    model_config = {"from_attributes": True}
+
+
+class ReconcileDiffItem(BaseModel):
+    fund_id: int | None
+    fund_code: str | None
+    fund_name: str
+    book_shares_1e2: int
+    actual_shares_1e2: int
+    diff_shares_1e2: int
+    matched: bool
+
+
+class ReconcileScreenshotResponse(BaseModel):
+    diffs: list[ReconcileDiffItem]
+
+
+class ReconcileCommitItem(BaseModel):
+    fund_id: int
+    actual_shares_1e2: int = Field(ge=0)
+
+
+class ReconcileCommitRequest(BaseModel):
+    items: list[ReconcileCommitItem] = Field(min_length=1)
+
+
+class ReconcileCommitResponse(BaseModel):
+    adjusted_count: int
+
+
+class InvestOverviewOut(BaseModel):
+    config: InvestConfigOut
+    total_active_aum_cents: int
+    legacy_ignored_aum_cents: int
+    ai_penetration_bp: int
+    recent_failed_dca_count: int
+    l1_metrics: list[L1MetricOut]
+    l2_metrics: list[L2MetricOut]
+    funds: list[InvestFundOut]
+    cash_buckets: list[CashBucketOut]
+    default_plan: RebalancePlanOut

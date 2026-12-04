@@ -1,0 +1,221 @@
+"""CMB holdings screenshot VLM reconciliation & integer-exact share calibration."""
+
+from __future__ import annotations
+
+import base64
+import json
+from datetime import datetime, timedelta
+from typing import Any
+
+import httpx
+from fastapi import HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import settings
+from app.core.constants import SHANGHAI_TZ
+from app.models.invest import InvestFund, InvestLot
+from app.schemas.invest import ReconcileCommitItem, ReconcileDiffItem
+
+
+async def parse_holdings_screenshot(
+    image_bytes: bytes,
+    content_type: str,
+) -> list[dict[str, Any]]:
+    """Call OpenAI-compatible VLM to extract holdings [{fund_code, fund_name, actual_shares_1e2}]."""
+    if not settings.LLM_API_KEY or not settings.LLM_API_BASE_URL or not settings.LLM_MODEL:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="未配置 VLM 视觉模型（LLM_API_KEY / LLM_API_BASE_URL / LLM_MODEL），请使用手动校准",
+        )
+
+    b64 = base64.b64encode(image_bytes).decode("ascii")
+    data_url = f"data:{content_type};base64,{b64}"
+    base_url = settings.LLM_API_BASE_URL.rstrip("/")
+
+    prompt = (
+        "请从这张招商银行/基金持仓截图中提取每只基金的持有份额。"
+        "严格返回 JSON 数组，不要输出任何额外文字。格式："
+        '[{"fund_code": "017641"或null, "fund_name": "基金名称", '
+        '"actual_shares_1e2": 整数(份额乘以100取整), "actual_value_cents": 整数或null}]'
+    )
+
+    payload = {
+        "model": settings.LLM_MODEL,
+        "temperature": 0,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                ],
+            }
+        ],
+    }
+    headers = {
+        "Authorization": f"Bearer {settings.LLM_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.post(f"{base_url}/chat/completions", json=payload, headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
+
+    content = data["choices"][0]["message"]["content"].strip()
+    if content.startswith("```"):
+        content = content.strip("`")
+        if content.startswith("json"):
+            content = content[4:].strip()
+    parsed = json.loads(content)
+    if not isinstance(parsed, list):
+        raise ValueError("VLM response is not a JSON list")
+    return parsed
+
+
+async def build_reconcile_diffs(
+    db: AsyncSession,
+    user_id: int,
+    extracted: list[dict[str, Any]],
+) -> list[ReconcileDiffItem]:
+    """Compare extracted VLM holdings against user's confirmed book shares."""
+    funds = (
+        await db.scalars(select(InvestFund).where(InvestFund.user_id == user_id))
+    ).all()
+    lots = (
+        await db.scalars(
+            select(InvestLot).where(
+                InvestLot.user_id == user_id,
+                InvestLot.status == "CONFIRMED",
+            )
+        )
+    ).all()
+
+    book_by_fund: dict[int, int] = {}
+    for lt in lots:
+        book_by_fund[lt.fund_id] = book_by_fund.get(lt.fund_id, 0) + lt.remaining_shares_1e2
+
+    by_code = {f.fund_code: f for f in funds}
+    diffs: list[ReconcileDiffItem] = []
+
+    for item in extracted:
+        fcode = item.get("fund_code")
+        fname = str(item.get("fund_name") or "").strip()
+        actual_1e2 = int(item.get("actual_shares_1e2") or 0)
+
+        matched_fund = by_code.get(str(fcode)) if fcode else None
+        if matched_fund is None and fname:
+            for f in funds:
+                if fname in f.fund_name or f.fund_name in fname:
+                    matched_fund = f
+                    break
+
+        if matched_fund is not None:
+            book_1e2 = book_by_fund.get(matched_fund.id, 0)
+            diffs.append(
+                ReconcileDiffItem(
+                    fund_id=matched_fund.id,
+                    fund_code=matched_fund.fund_code,
+                    fund_name=matched_fund.fund_name,
+                    book_shares_1e2=book_1e2,
+                    actual_shares_1e2=actual_1e2,
+                    diff_shares_1e2=actual_1e2 - book_1e2,
+                    matched=True,
+                )
+            )
+        else:
+            diffs.append(
+                ReconcileDiffItem(
+                    fund_id=None,
+                    fund_code=str(fcode) if fcode else None,
+                    fund_name=fname or "未知基金",
+                    book_shares_1e2=0,
+                    actual_shares_1e2=actual_1e2,
+                    diff_shares_1e2=actual_1e2,
+                    matched=False,
+                )
+            )
+    return diffs
+
+
+async def commit_reconcile(
+    db: AsyncSession,
+    user_id: int,
+    items: list[ReconcileCommitItem],
+) -> int:
+    """Apply confirmed share calibrations (positive -> free-redemption CALIBRATION lot; negative -> FIFO)."""
+    today_sh = datetime.now(SHANGHAI_TZ).date()
+    adjusted = 0
+
+    for item in items:
+        fund = await db.scalar(
+            select(InvestFund).where(
+                InvestFund.id == item.fund_id,
+                InvestFund.user_id == user_id,
+            )
+        )
+        if fund is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Fund {item.fund_id} not found",
+            )
+
+        confirmed_lots = (
+            await db.scalars(
+                select(InvestLot)
+                .where(
+                    InvestLot.user_id == user_id,
+                    InvestLot.fund_id == fund.id,
+                    InvestLot.status == "CONFIRMED",
+                    InvestLot.remaining_shares_1e2 > 0,
+                )
+                .order_by(InvestLot.trade_date.asc(), InvestLot.id.asc())
+                .with_for_update()
+            )
+        ).all()
+
+        book_1e2 = sum(lt.remaining_shares_1e2 for lt in confirmed_lots)
+        diff = item.actual_shares_1e2 - book_1e2
+        if diff == 0:
+            continue
+
+        if diff > 0:
+            db.add(
+                InvestLot(
+                    user_id=user_id,
+                    fund_id=fund.id,
+                    source="CALIBRATION",
+                    trade_date=today_sh - timedelta(days=fund.free_redemption_days),
+                    amount_cents=0,
+                    shares_1e2=diff,
+                    remaining_shares_1e2=diff,
+                    nav_1e4=None,
+                    status="CONFIRMED",
+                )
+            )
+        else:
+            rem_to_deduct = -diff
+            for lt in confirmed_lots:
+                if rem_to_deduct <= 0:
+                    break
+                take = min(lt.remaining_shares_1e2, rem_to_deduct)
+                lt.remaining_shares_1e2 -= take
+                rem_to_deduct -= take
+            db.add(
+                InvestLot(
+                    user_id=user_id,
+                    fund_id=fund.id,
+                    source="CALIBRATION",
+                    trade_date=today_sh,
+                    amount_cents=0,
+                    shares_1e2=diff,
+                    remaining_shares_1e2=0,
+                    nav_1e4=None,
+                    status="CONFIRMED",
+                )
+            )
+        adjusted += 1
+
+    if adjusted > 0:
+        await db.commit()
+    return adjusted
