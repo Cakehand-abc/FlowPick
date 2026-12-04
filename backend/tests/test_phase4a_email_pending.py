@@ -32,7 +32,7 @@ def test_regex_parser_bank_templates() -> None:
     assert cmb.type == "expense"
     assert cmb.amount_cents == 3850
     assert cmb.card_last4 == "8848"
-    assert cmb.suggested_category_name == "餐饮"
+    assert cmb.suggested_category_name == "咖啡零食"
 
     icbc = parse_by_regex(
         "工商银行借记卡入账通知",

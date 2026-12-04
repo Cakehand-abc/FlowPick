@@ -52,6 +52,7 @@ export interface BudgetProgressOut {
   remaining_cents: number
   usage_percent: number
   status: BudgetStatus
+  is_recurring: boolean
 }
 
 export interface BudgetListResponse {

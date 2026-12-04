@@ -14,6 +14,7 @@ import {
   type PendingTransactionItem,
 } from '@/api/pending'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
+import { notifyBudgetAlerts } from '@/utils/budgetAlerts'
 import { resolveCategoryIcon } from '@/utils/icons'
 import { formatCents } from '@/utils/money'
 
@@ -129,7 +130,7 @@ async function handleConfirm(item: PendingTransactionItem): Promise<void> {
     const createNew = Boolean(
       adoptNewCategory.value[item.id] && item.suggested_new_category_name,
     )
-    await confirmPendingApi(item.id, {
+    const created = await confirmPendingApi(item.id, {
       account_id: accountId,
       category_id: createNew
         ? null
@@ -140,6 +141,7 @@ async function handleConfirm(item: PendingTransactionItem): Promise<void> {
       new_category_icon: createNew ? item.suggested_new_category_icon : null,
     })
     showToast('已确认入账')
+    void notifyBudgetAlerts(created.budget_alerts)
     if (createNew) {
       await Promise.all([loadData(), store.loadAll(), store.loadCategories()])
     } else {

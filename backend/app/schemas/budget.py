@@ -19,9 +19,23 @@ class BudgetUpsertRequest(BaseModel):
     @classmethod
     def validate_year_month(cls, v: str) -> str:
         cleaned = v.strip()
-        if not _YEAR_MONTH_RE.match(cleaned):
-            raise ValueError("year_month must match YYYY-MM")
+        if cleaned != "default" and not _YEAR_MONTH_RE.match(cleaned):
+            raise ValueError("year_month must be 'default' or match YYYY-MM")
         return cleaned
+
+
+class BudgetAlertOut(BaseModel):
+    ledger_id: int
+    category_id: int | None
+    category_name: str | None = None
+    year_month: str
+    threshold: Literal[80, 100]
+    limit_cents: int
+    spent_cents: int
+    remaining_cents: int
+    usage_percent: float
+    title: str
+    message: str
 
 
 class BudgetProgressOut(BaseModel):
@@ -36,6 +50,7 @@ class BudgetProgressOut(BaseModel):
     remaining_cents: int
     usage_percent: float
     status: BudgetStatus
+    is_recurring: bool = False
 
 
 class BudgetListResponse(BaseModel):

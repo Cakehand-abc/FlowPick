@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { showConfirmDialog, showToast } from 'vant'
 
-import { fetchBudgetsApi, type BudgetProgressOut } from '@/api/analytics'
+import { fetchBudgetsApi, upsertBudgetApi, type BudgetProgressOut } from '@/api/analytics'
 import type { TransactionItem, TransactionType } from '@/api/bookkeeping'
 import { fetchPendingListApi } from '@/api/pending'
 import { useAuthStore } from '@/stores/auth'
@@ -11,22 +11,57 @@ import { useBookkeepingStore } from '@/stores/bookkeeping'
 import { useOfflineQueueStore } from '@/stores/offlineQueue'
 import { formatYearMonthTitle, getBudgetColor, toShanghaiDateKey } from '@/utils/formatters'
 import { resolveAccountIcon, resolveCategoryIcon } from '@/utils/icons'
-import { formatCents } from '@/utils/money'
+import { formatCents, yuanToCents } from '@/utils/money'
 
 const router = useRouter()
 const authStore = useAuthStore()
 const store = useBookkeepingStore()
 const offlineStore = useOfflineQueueStore()
 const totalBudget = ref<BudgetProgressOut | null>(null)
+const categoryBudgets = ref<BudgetProgressOut[]>([])
 const pendingCount = ref<number>(0)
 const showFailedPopup = ref(false)
+const editingCatBudget = ref<BudgetProgressOut | null>(null)
+const quickLimitInput = ref('')
 
 async function loadBudgetBar(): Promise<void> {
   try {
     const bRes = await fetchBudgetsApi(store.yearMonth)
     totalBudget.value = bRes.total_budget
+    categoryBudgets.value = bRes.category_budgets
   } catch {
     totalBudget.value = null
+    categoryBudgets.value = []
+  }
+}
+
+function openQuickCatBudget(b: BudgetProgressOut): void {
+  editingCatBudget.value = b
+  quickLimitInput.value = formatCents(b.limit_cents)
+}
+
+async function saveQuickCatBudget(): Promise<void> {
+  if (!editingCatBudget.value) {
+    return
+  }
+  let cents: number
+  try {
+    cents = yuanToCents(quickLimitInput.value.trim())
+  } catch {
+    showToast('金额格式无效或超出上限')
+    return
+  }
+  try {
+    await upsertBudgetApi({
+      year_month: 'default',
+      category_id: editingCatBudget.value.category_id,
+      limit_cents: cents,
+    })
+    editingCatBudget.value = null
+    showToast('已更新每月固定限额')
+    await loadBudgetBar()
+  } catch {
+    showToast('保存失败，请检查网络')
   }
 }
 
@@ -233,6 +268,32 @@ onMounted(async () => {
     </div>
 
     <div
+      v-for="cb in categoryBudgets"
+      :key="cb.id"
+      class="budget-mini"
+      @click="openQuickCatBudget(cb)"
+    >
+      <div class="budget-mini-top">
+        <span>
+          {{ cb.category_name ?? '分类' }}
+          <van-tag v-if="cb.is_recurring" type="primary" plain style="margin-left: 4px">
+            每月固定
+          </van-tag>
+        </span>
+        <span :style="{ color: getBudgetColor(cb.status), fontWeight: 600 }">
+          ¥{{ formatCents(cb.spent_cents) }} / ¥{{ formatCents(cb.limit_cents) }} ({{ cb.usage_percent }}%)
+        </span>
+      </div>
+      <van-progress
+        :percentage="Math.min(100, cb.usage_percent)"
+        :color="getBudgetColor(cb.status)"
+        :show-pivot="false"
+        stroke-width="6"
+        style="margin-top: 6px"
+      />
+    </div>
+
+    <div
       v-if="pendingCount > 0"
       class="pending-banner"
       @click="router.push('/pending')"
@@ -384,6 +445,25 @@ onMounted(async () => {
         </van-swipe-cell>
       </div>
     </div>
+
+    <van-popup
+      :show="Boolean(editingCatBudget)"
+      position="bottom"
+      round
+      @update:show="(v) => !v && (editingCatBudget = null)"
+    >
+      <div style="padding: 16px 0 20px">
+        <div style="text-align: center; font-size: 16px; font-weight: 600; margin-bottom: 12px">
+          修改「{{ editingCatBudget?.category_name }}」每月固定限额
+        </div>
+        <van-cell-group inset>
+          <van-field v-model="quickLimitInput" label="限额(元)" placeholder="如：200.00" />
+        </van-cell-group>
+        <div style="padding: 16px">
+          <van-button type="primary" block round @click="saveQuickCatBudget">保存限额</van-button>
+        </div>
+      </div>
+    </van-popup>
 
     <button type="button" class="fab-add" aria-label="记一笔" @click="router.push('/record')">
       <van-icon name="plus" size="26" />

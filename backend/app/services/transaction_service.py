@@ -278,6 +278,12 @@ async def create_transaction(
                 tx.account_id,
                 tx.target_account_id,
             )
+            await db.flush()
+            alerts = (
+                await _eval_alerts_if_expense(db, user_id, tx)
+                if tx.type == "expense"
+                else []
+            )
             await db.commit()
         else:
             async with db.begin_nested():
@@ -290,6 +296,11 @@ async def create_transaction(
                     tx.target_account_id,
                 )
                 await db.flush()
+            alerts = (
+                await _eval_alerts_if_expense(db, user_id, tx)
+                if tx.type == "expense"
+                else []
+            )
     except IntegrityError as exc:
         if auto_commit:
             await db.rollback()
@@ -316,7 +327,21 @@ async def create_transaction(
         ) from exc
 
     await db.refresh(tx)
-    return await _build_transaction_out(db, tx), True
+    tx_out = await _build_transaction_out(db, tx)
+    tx_out.budget_alerts = alerts
+    return tx_out, True
+
+
+async def _eval_alerts_if_expense(
+    db: AsyncSession,
+    user_id: int,
+    tx: Transaction,
+):
+    from app.services.budget_service import evaluate_budget_alerts
+
+    return await evaluate_budget_alerts(
+        db, user_id, tx.ledger_id, tx.category_id, tx.occurred_at
+    )
 
 
 async def update_transaction(
@@ -419,9 +444,17 @@ async def update_transaction(
         tx.target_account_id,
     )
 
+    await db.flush()
+    alerts = (
+        await _eval_alerts_if_expense(db, user_id, tx)
+        if tx.type == "expense"
+        else []
+    )
     await db.commit()
     await db.refresh(tx)
-    return await _build_transaction_out(db, tx)
+    tx_out = await _build_transaction_out(db, tx)
+    tx_out.budget_alerts = alerts
+    return tx_out
 
 
 async def get_transaction(

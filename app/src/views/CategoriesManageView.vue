@@ -21,6 +21,7 @@ const saving = ref(false)
 
 const iconOptions = [
   'food',
+  'coffee',
   'transport',
   'shopping',
   'daily',

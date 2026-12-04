@@ -26,6 +26,13 @@ export interface PaymentNotificationPlugin {
   syncAuthConfig(config: AuthSyncConfig): Promise<void>
   drainPendingEvents(): Promise<{ events: CapturedPaymentEvent[] }>
   removePendingEvent(options: { externalId: string }): Promise<void>
+  checkPostNotificationPermission(): Promise<{ granted: boolean }>
+  requestPostNotificationPermission(): Promise<{ granted: boolean }>
+  showBudgetNotification(options: {
+    title: string
+    body: string
+    notificationId: number
+  }): Promise<{ sent: boolean }>
   addListener(
     eventName: 'paymentCaptured',
     listenerFunc: (event: CapturedPaymentEvent) => void,
@@ -80,6 +87,34 @@ export const paymentBridge = {
     if (this.isNativeAndroid() && externalId) {
       await NativePaymentBridge.removePendingEvent({ externalId })
     }
+  },
+
+  async checkPostNotificationPermission(): Promise<boolean> {
+    if (!this.isNativeAndroid()) {
+      return true
+    }
+    const res = await NativePaymentBridge.checkPostNotificationPermission()
+    return res.granted
+  },
+
+  async requestPostNotificationPermission(): Promise<boolean> {
+    if (!this.isNativeAndroid()) {
+      return true
+    }
+    const res = await NativePaymentBridge.requestPostNotificationPermission()
+    return res.granted
+  },
+
+  async showBudgetNotification(options: {
+    title: string
+    body: string
+    notificationId: number
+  }): Promise<boolean> {
+    if (!this.isNativeAndroid()) {
+      return false
+    }
+    const res = await NativePaymentBridge.showBudgetNotification(options)
+    return res.sent
   },
 
   getBgUploadEnabled(): boolean {

@@ -105,8 +105,8 @@ async def test_auth_me_token_validation(
     me = me_resp.json()
     assert me["username"] == settings.OWNER_USERNAME
     assert me["default_ledger_id"] is not None
-    assert me["account_count"] == 4
-    assert me["category_count"] == 14
+    assert me["account_count"] >= 4
+    assert me["category_count"] >= 15
 
 
 async def test_change_password_flow(

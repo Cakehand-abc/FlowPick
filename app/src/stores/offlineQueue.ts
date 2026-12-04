@@ -4,6 +4,7 @@ import { computed, ref } from 'vue'
 
 import { createTransactionApi } from '@/api/bookkeeping'
 import { ingestPendingApi } from '@/api/pending'
+import { notifyBudgetAlerts } from '@/utils/budgetAlerts'
 import {
   enqueueOfflineItem,
   flushOfflineQueue,
@@ -69,7 +70,8 @@ export const useOfflineQueueStore = defineStore('offlineQueue', () => {
       const res = await flushOfflineQueue(
         async (item) => {
           if (item.kind === 'create_transaction') {
-            await createTransactionApi(item.payload)
+            const created = await createTransactionApi(item.payload)
+            void notifyBudgetAlerts(created.budget_alerts)
           } else {
             await ingestPendingApi(item.payload)
           }

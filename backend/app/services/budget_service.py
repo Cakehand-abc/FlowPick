@@ -1,19 +1,29 @@
+from datetime import datetime
+
 from fastapi import HTTPException, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.budget import Budget
+from app.core.constants import SHANGHAI_TZ
+from app.models.budget import Budget, BudgetAlertLog
 from app.models.category import Category
 from app.models.ledger import Ledger
 from app.models.transaction import Transaction
 from app.schemas.budget import (
+    BudgetAlertOut,
     BudgetListResponse,
     BudgetProgressOut,
     BudgetStatus,
     BudgetUpsertRequest,
 )
 from app.services.transaction_service import _resolve_ledger_id, resolve_month_range
+
+
+def _format_yuan(cents: int) -> str:
+    abs_val = abs(cents)
+    sign = "-" if cents < 0 else ""
+    return f"{sign}{abs_val // 100}.{abs_val % 100:02d}"
 
 
 def _compute_progress(limit_cents: int, spent_cents: int) -> tuple[int, float, BudgetStatus]:
@@ -71,6 +81,8 @@ async def _get_expense_spent_map(
 def _to_progress_out(
     budget: Budget,
     spent_cents: int,
+    *,
+    effective_ym: str | None = None,
     cat_name: str | None = None,
     cat_icon: str | None = None,
 ) -> BudgetProgressOut:
@@ -81,12 +93,13 @@ def _to_progress_out(
         category_id=budget.category_id,
         category_name=cat_name,
         category_icon=cat_icon,
-        year_month=budget.year_month,
+        year_month=effective_ym or budget.year_month,
         limit_cents=budget.limit_cents,
         spent_cents=spent_cents,
         remaining_cents=remaining,
         usage_percent=usage_percent,
         status=budget_status,
+        is_recurring=(budget.year_month == "default"),
     )
 
 
@@ -107,20 +120,37 @@ async def list_budgets(
         await db.execute(
             select(Budget, Category.name, Category.icon)
             .outerjoin(Category, Budget.category_id == Category.id)
-            .where(Budget.ledger_id == resolved_ledger_id, Budget.year_month == resolved_ym)
+            .where(
+                Budget.ledger_id == resolved_ledger_id,
+                Budget.year_month.in_([resolved_ym, "default"]),
+            )
             .order_by(Budget.category_id.asc().nullsfirst(), Budget.id.asc())
         )
     ).all()
 
+    merged: dict[int | None, tuple[Budget, str | None, str | None]] = {}
+    for budget_obj, cat_name, cat_icon in rows:
+        key = budget_obj.category_id
+        if key not in merged or budget_obj.year_month == resolved_ym:
+            merged[key] = (budget_obj, cat_name, cat_icon)
+
     total_budget: BudgetProgressOut | None = None
     category_budgets: list[BudgetProgressOut] = []
-    for budget_obj, cat_name, cat_icon in rows:
-        if budget_obj.category_id is None:
-            total_budget = _to_progress_out(budget_obj, total_spent)
+    for key, (budget_obj, cat_name, cat_icon) in merged.items():
+        if key is None:
+            total_budget = _to_progress_out(
+                budget_obj, total_spent, effective_ym=resolved_ym
+            )
         else:
-            spent = by_cat.get(budget_obj.category_id, 0)
+            spent = by_cat.get(key, 0)
             category_budgets.append(
-                _to_progress_out(budget_obj, spent, cat_name=cat_name, cat_icon=cat_icon)
+                _to_progress_out(
+                    budget_obj,
+                    spent,
+                    effective_ym=resolved_ym,
+                    cat_name=cat_name,
+                    cat_icon=cat_icon,
+                )
             )
 
     return BudgetListResponse(
@@ -205,11 +235,204 @@ async def upsert_budget(
         else:
             await db.refresh(budget_obj)
 
+    progress_ym = (
+        datetime.now(SHANGHAI_TZ).strftime("%Y-%m")
+        if payload.year_month == "default"
+        else payload.year_month
+    )
     total_spent, by_cat = await _get_expense_spent_map(
-        db, user_id, resolved_ledger_id, payload.year_month
+        db, user_id, resolved_ledger_id, progress_ym
     )
     spent = total_spent if payload.category_id is None else by_cat.get(payload.category_id, 0)
-    return _to_progress_out(budget_obj, spent, cat_name=cat_name, cat_icon=cat_icon)
+    _, usage_pct, _ = _compute_progress(budget_obj.limit_cents, spent)
+
+    # Clear obsolete alert logs if user raised the budget limit
+    alert_cat_filter = (
+        BudgetAlertLog.category_id.is_(None)
+        if payload.category_id is None
+        else BudgetAlertLog.category_id == payload.category_id
+    )
+    if usage_pct < 80.0:
+        await db.execute(
+            delete(BudgetAlertLog).where(
+                BudgetAlertLog.ledger_id == resolved_ledger_id,
+                BudgetAlertLog.year_month == progress_ym,
+                alert_cat_filter,
+            )
+        )
+        await db.commit()
+    elif usage_pct < 100.0:
+        await db.execute(
+            delete(BudgetAlertLog).where(
+                BudgetAlertLog.ledger_id == resolved_ledger_id,
+                BudgetAlertLog.year_month == progress_ym,
+                alert_cat_filter,
+                BudgetAlertLog.threshold == 100,
+            )
+        )
+        await db.commit()
+
+    return _to_progress_out(
+        budget_obj,
+        spent,
+        effective_ym=progress_ym,
+        cat_name=cat_name,
+        cat_icon=cat_icon,
+    )
+
+
+async def _has_alert_log(
+    db: AsyncSession,
+    ledger_id: int,
+    category_id: int | None,
+    year_month: str,
+    threshold: int,
+) -> bool:
+    cat_filter = (
+        BudgetAlertLog.category_id.is_(None)
+        if category_id is None
+        else BudgetAlertLog.category_id == category_id
+    )
+    existing = await db.scalar(
+        select(BudgetAlertLog.id).where(
+            BudgetAlertLog.ledger_id == ledger_id,
+            BudgetAlertLog.year_month == year_month,
+            BudgetAlertLog.threshold == threshold,
+            cat_filter,
+        )
+    )
+    return existing is not None
+
+
+async def evaluate_budget_alerts(
+    db: AsyncSession,
+    user_id: int,
+    ledger_id: int,
+    category_id: int | None,
+    occurred_at: datetime,
+) -> list[BudgetAlertOut]:
+    """Evaluate 80% / 100% thresholds for category and total budgets in current transaction."""
+    ym = occurred_at.astimezone(SHANGHAI_TZ).strftime("%Y-%m")
+    total_spent, by_cat = await _get_expense_spent_map(db, user_id, ledger_id, ym)
+
+    target_cats: list[int | None] = []
+    if category_id is not None:
+        target_cats.append(category_id)
+    target_cats.append(None)
+
+    cat_conds = [Budget.category_id.is_(None)]
+    if category_id is not None:
+        cat_conds.append(Budget.category_id == category_id)
+
+    rows = (
+        await db.execute(
+            select(Budget, Category.name)
+            .outerjoin(Category, Budget.category_id == Category.id)
+            .where(
+                Budget.ledger_id == ledger_id,
+                Budget.year_month.in_([ym, "default"]),
+                or_(*cat_conds),
+            )
+        )
+    ).all()
+
+    effective_budgets: dict[int | None, tuple[Budget, str | None]] = {}
+    for b_obj, c_name in rows:
+        key = b_obj.category_id
+        if key not in effective_budgets or b_obj.year_month == ym:
+            effective_budgets[key] = (b_obj, c_name)
+
+    alerts: list[BudgetAlertOut] = []
+    for key in target_cats:
+        entry = effective_budgets.get(key)
+        if entry is None:
+            continue
+        budget_obj, c_name = entry
+        spent = total_spent if key is None else by_cat.get(key, 0)
+        limit = budget_obj.limit_cents
+        if limit == 0 and spent == 0:
+            continue
+
+        remaining, usage_pct, _ = _compute_progress(limit, spent)
+        label = c_name if c_name else "本月总"
+
+        if usage_pct >= 100.0 or (limit == 0 and spent > 0):
+            if not await _has_alert_log(db, ledger_id, key, ym, 100):
+                db.add(
+                    BudgetAlertLog(
+                        user_id=user_id,
+                        ledger_id=ledger_id,
+                        category_id=key,
+                        year_month=ym,
+                        threshold=100,
+                        spent_cents=spent,
+                        limit_cents=limit,
+                    )
+                )
+                if not await _has_alert_log(db, ledger_id, key, ym, 80):
+                    db.add(
+                        BudgetAlertLog(
+                            user_id=user_id,
+                            ledger_id=ledger_id,
+                            category_id=key,
+                            year_month=ym,
+                            threshold=80,
+                            spent_cents=spent,
+                            limit_cents=limit,
+                        )
+                    )
+                over = max(0, spent - limit)
+                alerts.append(
+                    BudgetAlertOut(
+                        ledger_id=ledger_id,
+                        category_id=key,
+                        category_name=c_name,
+                        year_month=ym,
+                        threshold=100,
+                        limit_cents=limit,
+                        spent_cents=spent,
+                        remaining_cents=remaining,
+                        usage_percent=usage_pct,
+                        title=f"{label}预算已达上限（{usage_pct}%）",
+                        message=(
+                            f"本月已花 ¥{_format_yuan(spent)} / ¥{_format_yuan(limit)}，"
+                            f"已超支 ¥{_format_yuan(over)}"
+                        ),
+                    )
+                )
+        elif usage_pct >= 80.0:
+            if not await _has_alert_log(db, ledger_id, key, ym, 80):
+                db.add(
+                    BudgetAlertLog(
+                        user_id=user_id,
+                        ledger_id=ledger_id,
+                        category_id=key,
+                        year_month=ym,
+                        threshold=80,
+                        spent_cents=spent,
+                        limit_cents=limit,
+                    )
+                )
+                alerts.append(
+                    BudgetAlertOut(
+                        ledger_id=ledger_id,
+                        category_id=key,
+                        category_name=c_name,
+                        year_month=ym,
+                        threshold=80,
+                        limit_cents=limit,
+                        spent_cents=spent,
+                        remaining_cents=remaining,
+                        usage_percent=usage_pct,
+                        title=f"{label}预算提醒（已用 {usage_pct}%）",
+                        message=(
+                            f"本月已花 ¥{_format_yuan(spent)} / ¥{_format_yuan(limit)}，"
+                            f"剩余 ¥{_format_yuan(remaining)}，注意控制哦"
+                        ),
+                    )
+                )
+
+    return alerts
 
 
 async def delete_budget(db: AsyncSession, user_id: int, budget_id: int) -> None:

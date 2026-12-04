@@ -32,6 +32,20 @@ export interface CategoryItem {
   is_preset: boolean
 }
 
+export interface BudgetAlertItem {
+  ledger_id: number
+  category_id: number | null
+  category_name: string | null
+  year_month: string
+  threshold: 80 | 100
+  limit_cents: number
+  spent_cents: number
+  remaining_cents: number
+  usage_percent: number
+  title: string
+  message: string
+}
+
 export interface TransactionItem {
   id: number
   client_tx_id: string
@@ -51,6 +65,7 @@ export interface TransactionItem {
   category_icon: string | null
   account_name: string
   target_account_name: string | null
+  budget_alerts?: BudgetAlertItem[]
 }
 
 export interface TransactionSummary {

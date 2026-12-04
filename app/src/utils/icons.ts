@@ -5,6 +5,7 @@ export interface IconMeta {
 
 const CATEGORY_ICON_MAP: Record<string, IconMeta> = {
   food: { icon: 'hot-o', color: '#ff7a45' },
+  coffee: { icon: 'hot-o', color: '#8b5a2b' },
   transport: { icon: 'logistics', color: '#1677ff' },
   shopping: { icon: 'shopping-cart-o', color: '#eb2f96' },
   daily: { icon: 'bag-o', color: '#13c2c2' },

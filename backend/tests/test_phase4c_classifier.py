@@ -170,7 +170,7 @@ async def test_llm_tool_calling_two_stage_and_fallback(
                 "source": "email_imap",
                 "external_id": "llm-b",
                 "raw_subject": "消费",
-                "raw_text": "消费人民币32.00元，商户：Manner精品",
+                "raw_text": "消费人民币32.00元，商户：BlueBottle精品",
                 "occurred_at": "2026-11-30T14:00:00+08:00",
             },
         )
@@ -213,7 +213,7 @@ async def test_llm_tool_calling_two_stage_and_fallback(
         )
     ).json()
     assert p_c["classification_source"] == "builtin_keyword"
-    assert p_c["suggested_category_name"] == "餐饮"
+    assert p_c["suggested_category_name"] == "咖啡零食"
 
 
 async def test_ccb_real_notification_and_generic_merchant_guard(

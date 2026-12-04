@@ -10,6 +10,7 @@ import { paymentBridge } from '@/native/paymentBridge'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
+import { notifyBudgetAlerts } from '@/utils/budgetAlerts'
 
 const router = useRouter()
 const appStore = useAppStore()
@@ -23,10 +24,38 @@ const oldPassword = ref('')
 const newPassword = ref('')
 const changingPwd = ref(false)
 const notifyGranted = ref(false)
+const postNotifyGranted = ref(true)
 const bgUploadEnabled = ref(paymentBridge.getBgUploadEnabled())
 
 async function refreshNotifyPermission(): Promise<void> {
-  notifyGranted.value = await paymentBridge.checkPermission()
+  const [nGranted, pGranted] = await Promise.all([
+    paymentBridge.checkPermission(),
+    paymentBridge.checkPostNotificationPermission(),
+  ])
+  notifyGranted.value = nGranted
+  postNotifyGranted.value = pGranted
+}
+
+async function handleRequestPostNotify(): Promise<void> {
+  postNotifyGranted.value = await paymentBridge.requestPostNotificationPermission()
+}
+
+async function handleTestBudgetAlert(): Promise<void> {
+  await notifyBudgetAlerts([
+    {
+      ledger_id: 1,
+      category_id: 2,
+      category_name: '咖啡零食',
+      year_month: bookkeepingStore.yearMonth,
+      threshold: 80,
+      limit_cents: 20000,
+      spent_cents: 16400,
+      remaining_cents: 3600,
+      usage_percent: 82.0,
+      title: '咖啡零食预算提醒（已用 82%）',
+      message: '本月已花 ¥164.00 / ¥200.00，剩余 ¥36.00，注意控制哦',
+    },
+  ])
 }
 
 async function handleToggleBgUpload(val: boolean): Promise<void> {
@@ -154,6 +183,17 @@ async function handleLogout(): Promise<void> {
         title="模拟微信支付通知（测试 ±5 分钟合并）"
         is-link
         @click="handleMockWechatNotify"
+      />
+      <van-cell
+        title="预算预警通知权限"
+        :value="postNotifyGranted ? '已授权' : '未授权'"
+        is-link
+        @click="handleRequestPostNotify"
+      />
+      <van-cell
+        title="测试 80% 预警通知"
+        is-link
+        @click="handleTestBudgetAlert"
       />
     </van-cell-group>
 

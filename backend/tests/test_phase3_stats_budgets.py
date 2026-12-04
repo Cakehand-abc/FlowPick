@@ -648,3 +648,78 @@ async def test_isolation_csv_prefixes_overflow_bounds_and_category_restore(
             "/api/v1/transactions/export", headers=headers2, params={"year_month": "2026-11"}
         )
     ).content.decode("utf-8-sig")
+
+
+async def test_coffee_recurring_budget_and_tiered_alerts(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    headers = await _auth_headers(async_client, db_session)
+    acc = (await async_client.get("/api/v1/accounts", headers=headers)).json()["items"][0]
+    cats = (await async_client.get("/api/v1/categories", headers=headers)).json()
+    coffee_cat = next(c for c in cats if c["type"] == "expense" and c["name"] == "咖啡零食")
+    food_cat = next(c for c in cats if c["type"] == "expense" and c["name"] == "餐饮")
+
+    # 1. Default recurring coffee budget (¥200 / 20000 cents) works across months
+    b_nov = (
+        await async_client.get("/api/v1/budgets", headers=headers, params={"year_month": "2026-11"})
+    ).json()
+    b_dec = (
+        await async_client.get("/api/v1/budgets", headers=headers, params={"year_month": "2026-12"})
+    ).json()
+    nov_coffee = next(b for b in b_nov["category_budgets"] if b["category_id"] == coffee_cat["id"])
+    dec_coffee = next(b for b in b_dec["category_budgets"] if b["category_id"] == coffee_cat["id"])
+    assert nov_coffee["limit_cents"] == 20000
+    assert nov_coffee["is_recurring"] is True
+    assert dec_coffee["limit_cents"] == 20000
+    assert dec_coffee["is_recurring"] is True
+
+    # 2. Tiered 80% / 100% alerts with strict once-per-month deduplication
+    async def _spend(cat_id: int, cents: int, occurred_at: str = "2026-11-10T10:00:00+08:00"):
+        r = await async_client.post(
+            "/api/v1/transactions",
+            headers=headers,
+            json={
+                "client_tx_id": str(uuid.uuid4()),
+                "type": "expense",
+                "amount_cents": cents,
+                "account_id": acc["id"],
+                "category_id": cat_id,
+                "occurred_at": occurred_at,
+            },
+        )
+        assert r.status_code == 201
+        return r.json()["budget_alerts"]
+
+    assert await _spend(coffee_cat["id"], 10000) == []  # 50%
+    alerts_80 = await _spend(coffee_cat["id"], 6000)  # 80%
+    assert len(alerts_80) == 1
+    assert alerts_80[0]["threshold"] == 80
+
+    assert await _spend(coffee_cat["id"], 2000) == []  # 90%, no duplicate 80%
+    alerts_100 = await _spend(coffee_cat["id"], 3000)  # 105%
+    assert len(alerts_100) == 1
+    assert alerts_100[0]["threshold"] == 100
+
+    assert await _spend(coffee_cat["id"], 1000) == []  # 110%, no duplicate 100%
+
+    # 3. Single expense jumping straight to 120% on another category emits only 100% alert
+    await async_client.put(
+        "/api/v1/budgets",
+        headers=headers,
+        json={"year_month": "default", "category_id": food_cat["id"], "limit_cents": 10000},
+    )
+    jump_alerts = await _spend(food_cat["id"], 12000)
+    assert len(jump_alerts) == 1
+    assert jump_alerts[0]["threshold"] == 100
+
+    # 4. Raising limit resets alert logs so crossing 80% again re-triggers
+    await async_client.put(
+        "/api/v1/budgets",
+        headers=headers,
+        json={"year_month": "2026-11", "category_id": coffee_cat["id"], "limit_cents": 50000},
+    )
+    # Currently 22000 / 50000 = 44%; spend 20500 -> 42500 / 50000 = 85%
+    retrigger_alerts = await _spend(coffee_cat["id"], 20500)
+    assert len(retrigger_alerts) == 1
+    assert retrigger_alerts[0]["threshold"] == 80

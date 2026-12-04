@@ -20,10 +20,12 @@ const store = useBookkeepingStore()
 const totalBudget = ref<BudgetProgressOut | null>(null)
 const categoryBudgets = ref<BudgetProgressOut[]>([])
 const totalLimitInput = ref('')
+const totalRecurring = ref(true)
 
 const showCatModal = ref(false)
 const selectedCatId = ref<number | null>(null)
 const catLimitInput = ref('')
+const catRecurring = ref(true)
 
 const formattedMonthTitle = computed(() => formatYearMonthTitle(store.yearMonth))
 
@@ -63,7 +65,7 @@ async function saveTotalBudget(): Promise<void> {
   }
   try {
     await upsertBudgetApi({
-      year_month: store.yearMonth,
+      year_month: totalRecurring.value ? 'default' : store.yearMonth,
       category_id: null,
       limit_cents: cents,
     })
@@ -104,7 +106,7 @@ async function saveCategoryBudget(): Promise<void> {
   }
   try {
     await upsertBudgetApi({
-      year_month: store.yearMonth,
+      year_month: catRecurring.value ? 'default' : store.yearMonth,
       category_id: selectedCatId.value,
       limit_cents: cents,
     })
@@ -136,6 +138,11 @@ onMounted(async () => {
 
     <van-cell-group inset title="本月总预算">
       <van-field v-model="totalLimitInput" label="预算金额(元)" placeholder="如：3000.00" />
+      <van-cell title="每月固定生效">
+        <template #right-icon>
+          <van-switch v-model="totalRecurring" size="20" />
+        </template>
+      </van-cell>
       <div style="padding: 10px 16px; display: flex; gap: 8px">
         <van-button type="primary" size="small" block round @click="saveTotalBudget">
           保存总预算
@@ -172,9 +179,14 @@ onMounted(async () => {
       <van-cell
         v-for="item in categoryBudgets"
         :key="item.id"
-        :title="item.category_name ?? '分类'"
         :label="`已花 ¥${formatCents(item.spent_cents)} / 上限 ¥${formatCents(item.limit_cents)} (${item.usage_percent}%)`"
       >
+        <template #title>
+          <span>{{ item.category_name ?? '分类' }}</span>
+          <van-tag v-if="item.is_recurring" type="primary" plain style="margin-left: 6px">
+            每月固定
+          </van-tag>
+        </template>
         <template #icon>
           <van-icon
             :name="resolveCategoryIcon(item.category_icon).icon"
@@ -213,6 +225,11 @@ onMounted(async () => {
             </template>
           </van-field>
           <van-field v-model="catLimitInput" label="预算(元)" placeholder="如：800.00" />
+          <van-cell title="每月固定生效">
+            <template #right-icon>
+              <van-switch v-model="catRecurring" size="20" />
+            </template>
+          </van-cell>
         </van-cell-group>
         <div style="padding: 16px">
           <van-button type="primary" block round @click="saveCategoryBudget">保存</van-button>

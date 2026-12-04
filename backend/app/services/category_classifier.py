@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 VALID_ICON_KEYS = frozenset(
     {
         "food",
+        "coffee",
         "transport",
         "shopping",
         "daily",

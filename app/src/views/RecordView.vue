@@ -8,6 +8,7 @@ import { fetchTransactionByIdApi, type TransactionType } from '@/api/bookkeeping
 import CalcKeypad from '@/components/CalcKeypad.vue'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
 import { isRetryableNetworkError, useOfflineQueueStore } from '@/stores/offlineQueue'
+import { notifyBudgetAlerts } from '@/utils/budgetAlerts'
 import {
   centsToEditableString,
   evaluateExpressionToCents,
@@ -177,7 +178,7 @@ async function handleSubmit(cents: number): Promise<void> {
   submitting.value = true
   try {
     if (isEditMode.value && editId.value !== null) {
-      await store.updateTransaction(editId.value, {
+      const updated = await store.updateTransaction(editId.value, {
         type: activeType.value,
         amount_cents: cents,
         account_id: selectedAccountId.value,
@@ -187,8 +188,9 @@ async function handleSubmit(cents: number): Promise<void> {
         note: note.value.trim(),
       })
       showToast('已更新')
+      void notifyBudgetAlerts(updated.budget_alerts)
     } else {
-      await store.createTransaction({
+      const created = await store.createTransaction({
         client_tx_id: clientTxId.value,
         type: activeType.value,
         amount_cents: cents,
@@ -199,6 +201,7 @@ async function handleSubmit(cents: number): Promise<void> {
         note: note.value.trim(),
       })
       showToast('已记一笔')
+      void notifyBudgetAlerts(created.budget_alerts)
     }
     await router.replace('/')
   } catch (err) {

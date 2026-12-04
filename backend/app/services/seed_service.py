@@ -7,6 +7,7 @@ from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.security import hash_password
 from app.models.account import Account
+from app.models.budget import Budget
 from app.models.category import Category
 from app.models.ledger import Ledger
 from app.models.user import User
@@ -20,6 +21,7 @@ DEFAULT_ACCOUNTS: tuple[tuple[str, str], ...] = (
 
 DEFAULT_EXPENSE_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("餐饮", "food"),
+    ("咖啡零食", "coffee"),
     ("交通", "transport"),
     ("购物", "shopping"),
     ("日用", "daily"),
@@ -60,15 +62,16 @@ async def bootstrap_owner_and_defaults(session: AsyncSession) -> User:
     ledger_result = await session.execute(
         select(Ledger).where(Ledger.owner_id == user.id, Ledger.is_default.is_(True))
     )
-    if ledger_result.scalar_one_or_none() is None:
-        session.add(
-            Ledger(
-                owner_id=user.id,
-                name="日常账本",
-                currency="CNY",
-                is_default=True,
-            )
+    default_ledger = ledger_result.scalar_one_or_none()
+    if default_ledger is None:
+        default_ledger = Ledger(
+            owner_id=user.id,
+            name="日常账本",
+            currency="CNY",
+            is_default=True,
         )
+        session.add(default_ledger)
+        await session.flush()
 
     account_count = await session.scalar(
         select(func.count()).select_from(Account).where(Account.user_id == user.id)
@@ -109,6 +112,41 @@ async def bootstrap_owner_and_defaults(session: AsyncSession) -> User:
                     sort_order=idx,
                 )
             )
+        await session.flush()
+
+    coffee_cat = await session.scalar(
+        select(Category).where(
+            Category.user_id.is_(None),
+            Category.type == "expense",
+            Category.name == "咖啡零食",
+        )
+    )
+    if coffee_cat is None:
+        coffee_cat = Category(
+            user_id=None,
+            type="expense",
+            name="咖啡零食",
+            icon="coffee",
+            sort_order=2,
+        )
+        session.add(coffee_cat)
+        await session.flush()
+
+    existing_coffee_budget = await session.scalar(
+        select(Budget).where(
+            Budget.ledger_id == default_ledger.id,
+            Budget.category_id == coffee_cat.id,
+        )
+    )
+    if existing_coffee_budget is None:
+        session.add(
+            Budget(
+                ledger_id=default_ledger.id,
+                category_id=coffee_cat.id,
+                year_month="default",
+                limit_cents=20000,
+            )
+        )
 
     await session.commit()
     await session.refresh(user)

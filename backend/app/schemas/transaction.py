@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.core.constants import MAX_AMOUNT_CENTS, normalize_to_utc
+from app.schemas.budget import BudgetAlertOut
 
 TransactionType = Literal["expense", "income", "transfer"]
 
@@ -79,6 +80,7 @@ class TransactionOut(BaseModel):
     category_icon: str | None = None
     account_name: str
     target_account_name: str | None = None
+    budget_alerts: list[BudgetAlertOut] = Field(default_factory=list)
 
 
 class TransactionSummary(BaseModel):
