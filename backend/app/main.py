@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import logging
 from contextlib import asynccontextmanager
+from datetime import date, datetime, timedelta, timezone
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,6 +11,8 @@ from app.api.v1 import api_router
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal, engine
 from app.services.email_ingestor import sync_owner_mailbox
+from app.services.invest.dca_sync import run_dca_prebooking
+from app.services.invest.nav_sync import settle_pending_lots, sync_active_fund_navs
 from app.services.seed_service import bootstrap_owner_and_defaults
 
 logger = logging.getLogger(__name__)
@@ -21,9 +24,39 @@ async def _imap_poll_loop() -> None:
         await sync_owner_mailbox(AsyncSessionLocal)
 
 
+async def _invest_cron_loop() -> None:
+    sh_tz = timezone(timedelta(hours=8))
+    last_dca_date: date | None = None
+    last_nav_date: date | None = None
+    while True:
+        await asyncio.sleep(60)
+        now_sh = datetime.now(sh_tz)
+        today = now_sh.date()
+        if (
+            last_dca_date != today
+            and (now_sh.hour, now_sh.minute)
+            >= (settings.INVEST_DCA_BOOK_HOUR, settings.INVEST_DCA_BOOK_MINUTE)
+        ):
+            try:
+                async with AsyncSessionLocal() as session:
+                    await run_dca_prebooking(session, target_date=today)
+                last_dca_date = today
+            except Exception as exc:
+                logger.warning("Invest DCA prebooking cron failed: %s", exc)
+        if last_nav_date != today and now_sh.hour >= settings.INVEST_NAV_SYNC_HOUR:
+            try:
+                async with AsyncSessionLocal() as session:
+                    await sync_active_fund_navs(session)
+                    await settle_pending_lots(session)
+                last_nav_date = today
+            except Exception as exc:
+                logger.warning("Invest NAV sync cron failed: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     poll_task: asyncio.Task[None] | None = None
+    invest_cron_task: asyncio.Task[None] | None = None
     if settings.APP_ENV != "test":
         try:
             async with AsyncSessionLocal() as session:
@@ -32,6 +65,8 @@ async def lifespan(_: FastAPI):
             logger.warning("Startup seed skipped due to database error: %s", exc)
         if settings.IMAP_ENABLED:
             poll_task = asyncio.create_task(_imap_poll_loop())
+        if settings.INVEST_CRON_ENABLED:
+            invest_cron_task = asyncio.create_task(_invest_cron_loop())
     try:
         yield
     finally:
@@ -39,6 +74,10 @@ async def lifespan(_: FastAPI):
             poll_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await poll_task
+        if invest_cron_task is not None:
+            invest_cron_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await invest_cron_task
         await engine.dispose()
 
 

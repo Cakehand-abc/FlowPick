@@ -47,6 +47,13 @@ class Settings(BaseSettings):
     CLASSIFIER_MODE: Literal["rules_first", "llm_first"] = "rules_first"
     LLM_CLASSIFY_TIMEOUT_SECONDS: float = 10.0
 
+    # Phase 5B: Investment NAV sync & DCA prebooking cron
+    INVEST_CRON_ENABLED: bool = False
+    INVEST_NAV_SYNC_HOUR: int = 22
+    INVEST_DCA_BOOK_HOUR: int = 15
+    INVEST_DCA_BOOK_MINUTE: int = 35
+    INVEST_NAV_TIMEOUT_SECONDS: float = 10.0
+
     @property
     def cors_origin_list(self) -> list[str]:
         if self.CORS_ORIGINS.strip() == "*":

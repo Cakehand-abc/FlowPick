@@ -1,0 +1,214 @@
+"""DCA prebooking and CMB SMS/notification webhook handling."""
+
+from __future__ import annotations
+
+import calendar as std_calendar
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from typing import Literal
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.invest import InvestDcaSchedule, InvestFund, InvestLot
+from app.services.invest.calendar import is_cn_trading_day, next_trading_day
+
+SHANGHAI_TZ = timezone(timedelta(hours=8))
+
+
+@dataclass(frozen=True, slots=True)
+class DcaPrebookResult:
+    target_date: date
+    skipped: bool
+    created_count: int
+    skipped_existing_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class DcaWebhookResult:
+    matched: bool
+    lot_id: int | None
+    fund_code: str | None
+    new_status: str | None
+    alert_title: str | None = None
+    alert_body: str | None = None
+
+
+def _matches_monthly_schedule(schedule_days: list[int], target_date: date) -> bool:
+    """Check if any scheduled day in target_date's month (or prev month) rolls onto target_date."""
+    # Check current month and previous month (for end-of-month holidays rolling into next month)
+    candidates: list[tuple[int, int]] = [(target_date.year, target_date.month)]
+    if target_date.month == 1:
+        candidates.append((target_date.year - 1, 12))
+    else:
+        candidates.append((target_date.year, target_date.month - 1))
+
+    for year, month in candidates:
+        last_dom = std_calendar.monthrange(year, month)[1]
+        for day_num in schedule_days:
+            if day_num < 1:
+                continue
+            clamped = min(day_num, last_dom)
+            base_d = date(year, month, clamped)
+            if next_trading_day(base_d) == target_date:
+                return True
+    return False
+
+
+async def run_dca_prebooking(
+    db: AsyncSession,
+    target_date: date,
+    user_id: int | None = None,
+) -> DcaPrebookResult:
+    """Idempotently create PENDING_BUY lots for active DCA schedules on trading days."""
+    if not is_cn_trading_day(target_date):
+        return DcaPrebookResult(
+            target_date=target_date,
+            skipped=True,
+            created_count=0,
+            skipped_existing_count=0,
+        )
+
+    stmt = (
+        select(InvestDcaSchedule, InvestFund)
+        .join(InvestFund, InvestDcaSchedule.fund_id == InvestFund.id)
+        .where(
+            InvestDcaSchedule.is_active.is_(True),
+            InvestFund.status == "ACTIVE",
+        )
+    )
+    if user_id is not None:
+        stmt = stmt.where(InvestDcaSchedule.user_id == user_id)
+
+    rows = (await db.execute(stmt)).all()
+    created = 0
+    skipped_existing = 0
+
+    for sched, fund in rows:
+        due = False
+        if sched.frequency == "TRADING_DAILY":
+            due = True
+        elif sched.frequency == "MONTHLY_DAYS":
+            due = _matches_monthly_schedule(sched.schedule_days or [], target_date)
+
+        if not due:
+            continue
+
+        existing = await db.scalar(
+            select(InvestLot.id).where(
+                InvestLot.user_id == sched.user_id,
+                InvestLot.fund_id == fund.id,
+                InvestLot.source == "DCA_AUTO",
+                InvestLot.trade_date == target_date,
+            )
+        )
+        if existing is not None:
+            skipped_existing += 1
+            continue
+
+        db.add(
+            InvestLot(
+                user_id=sched.user_id,
+                fund_id=fund.id,
+                source="DCA_AUTO",
+                trade_date=target_date,
+                amount_cents=sched.amount_cents,
+                shares_1e2=0,
+                remaining_shares_1e2=0,
+                nav_1e4=None,
+                status="PENDING_BUY",
+            )
+        )
+        created += 1
+
+    if created > 0:
+        await db.commit()
+
+    return DcaPrebookResult(
+        target_date=target_date,
+        skipped=False,
+        created_count=created,
+        skipped_existing_count=skipped_existing,
+    )
+
+
+async def handle_dca_webhook(
+    db: AsyncSession,
+    user_id: int,
+    event_type: Literal["DCA_SUCCESS", "DCA_FAILED"],
+    raw_text: str,
+    occurred_at: datetime,
+    fund_code: str | None = None,
+) -> DcaWebhookResult:
+    """Match a recent PENDING_BUY/DEDUCTED/FAILED DCA lot and update its status idempotently."""
+    sh_dt = occurred_at.astimezone(SHANGHAI_TZ) if occurred_at.tzinfo else occurred_at
+    sh_date = sh_dt.date()
+    min_date = sh_date - timedelta(days=3)
+
+    target_status = "FAILED" if event_type == "DCA_FAILED" else "DEDUCTED"
+
+    stmt = (
+        select(InvestLot, InvestFund)
+        .join(InvestFund, InvestLot.fund_id == InvestFund.id)
+        .where(
+            InvestLot.user_id == user_id,
+            InvestLot.source == "DCA_AUTO",
+            InvestLot.trade_date >= min_date,
+            InvestLot.trade_date <= sh_date,
+            InvestLot.status.in_(("PENDING_BUY", "DEDUCTED", "FAILED")),
+        )
+        .order_by(InvestLot.trade_date.desc(), InvestLot.id.desc())
+    )
+    candidates = (await db.execute(stmt)).all()
+    if not candidates:
+        return DcaWebhookResult(matched=False, lot_id=None, fund_code=None, new_status=None)
+
+    scheds = (
+        await db.scalars(select(InvestDcaSchedule).where(InvestDcaSchedule.user_id == user_id))
+    ).all()
+    kw_by_fund: dict[int, str] = {s.fund_id: s.match_keyword for s in scheds if s.match_keyword}
+
+    matched_lot: InvestLot | None = None
+    matched_fund: InvestFund | None = None
+
+    if fund_code:
+        for lot, fund in candidates:
+            if fund.fund_code == fund_code:
+                matched_lot, matched_fund = lot, fund
+                break
+
+    if matched_lot is None:
+        for lot, fund in candidates:
+            kw = kw_by_fund.get(fund.id)
+            if (
+                (kw and kw in raw_text)
+                or (fund.fund_name in raw_text)
+                or (fund.fund_code in raw_text)
+            ):
+                matched_lot, matched_fund = lot, fund
+                break
+
+    if matched_lot is None or matched_fund is None:
+        return DcaWebhookResult(matched=False, lot_id=None, fund_code=None, new_status=None)
+
+    if matched_lot.status != target_status:
+        matched_lot.status = target_status
+        await db.commit()
+
+    alert_title: str | None = None
+    alert_body: str | None = None
+    if target_status == "FAILED":
+        alert_title = f"定投扣款失败：{matched_fund.fund_name}"
+        alert_body = (
+            f"基金 {matched_fund.fund_code} 原定投 {matched_lot.amount_cents / 100:.2f} 元扣款失败，"
+            "已自动从有效市值中剔除，请检查银行卡余额。"
+        )
+
+    return DcaWebhookResult(
+        matched=True,
+        lot_id=matched_lot.id,
+        fund_code=matched_fund.fund_code,
+        new_status=target_status,
+        alert_title=alert_title,
+        alert_body=alert_body,
+    )

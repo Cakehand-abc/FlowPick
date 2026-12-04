@@ -46,6 +46,16 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         "com.cgbchina.xpt"
     ));
 
+    private static final Set<String> SMS_PACKAGES = new HashSet<>(Arrays.asList(
+        "com.android.mms",
+        "com.google.android.apps.messaging",
+        "com.hihonor.mms",
+        "com.huawei.mms",
+        "com.miui.sms",
+        "com.oneplus.mms",
+        "com.coloros.mms"
+    ));
+
     private static final List<String> PAYMENT_KEYWORDS = Arrays.asList(
         "微信支付", "付款", "收款", "已支付", "支付", "消费", "支出", "收入", "扣款",
         "入账", "存入", "转出", "转入", "转账", "动账", "变动", "交易",
@@ -61,13 +71,67 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
     private static final Pattern AMOUNT_PATTERN = Pattern.compile("\\d+(?:\\.\\d{1,2})?");
     private static final ExecutorService UPLOAD_EXECUTOR = Executors.newSingleThreadExecutor();
 
+    private static String detectCmbDcaEventType(String pkg, String text) {
+        boolean hasFund = text.contains("定投") || text.contains("基金");
+        boolean isCmb = "cmb.pb".equals(pkg) || text.contains("招商银行") || text.contains("招行");
+        if (!hasFund || !isCmb) {
+            return null;
+        }
+        if (text.contains("失败") || text.contains("余额不足") || text.contains("暂停")) {
+            return "DCA_FAILED";
+        }
+        if (text.contains("成功")) {
+            return "DCA_SUCCESS";
+        }
+        return null;
+    }
+
+    private void postDcaWebhookInBackground(String eventType, String rawText, long postTimeMillis) {
+        final String baseUrl = PaymentCaptureStore.getApiBaseUrl(this);
+        final String token = PaymentCaptureStore.getAccessToken(this);
+        if (baseUrl.isEmpty() || token.isEmpty()) {
+            return;
+        }
+        UPLOAD_EXECUTOR.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                SimpleDateFormat iso = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US);
+                iso.setTimeZone(TimeZone.getTimeZone("Asia/Shanghai"));
+                JSONObject body = new JSONObject();
+                body.put("event_type", eventType);
+                body.put("raw_text", rawText.isEmpty() ? eventType : rawText);
+                body.put("occurred_at", iso.format(new Date(postTimeMillis)));
+
+                URL url = new URL(baseUrl + "/api/v1/invest/webhooks/dca-event");
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(5000);
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                conn.setRequestProperty("Authorization", "Bearer " + token);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                conn.getResponseCode();
+            } catch (Exception ignored) {
+                // Best-effort background DCA webhook
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        });
+    }
+
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
         if (sbn == null) {
             return;
         }
         String pkg = sbn.getPackageName();
-        if (pkg == null || !ALLOWED_PACKAGES.contains(pkg)) {
+        boolean isSmsPkg = pkg != null && SMS_PACKAGES.contains(pkg);
+        if (pkg == null || (!ALLOWED_PACKAGES.contains(pkg) && !isSmsPkg)) {
             return;
         }
         Notification notification = sbn.getNotification();
@@ -88,11 +152,22 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
             ? bigText
             : (textSeq == null ? "" : textSeq.toString().trim());
 
+        String combined = rawTitle + " " + rawText;
+
+        if ("cmb.pb".equals(pkg) || isSmsPkg) {
+            String dcaEventType = detectCmbDcaEventType(pkg, combined);
+            if (dcaEventType != null) {
+                postDcaWebhookInBackground(dcaEventType, combined.trim(), sbn.getPostTime());
+                return;
+            }
+            if (isSmsPkg) {
+                return;
+            }
+        }
+
         if ("com.tencent.mm".equals(pkg) && !isWechatPaymentTitle(rawTitle)) {
             return;
         }
-
-        String combined = rawTitle + " " + rawText;
 
         if (containsExcludedKeyword(combined)
             || !containsPaymentKeyword(combined)

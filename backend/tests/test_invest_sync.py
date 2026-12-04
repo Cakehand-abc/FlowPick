@@ -1,0 +1,248 @@
+"""Phase 5B tests: CN trading calendar, DCA prebooking, webhook circuit-breaker, NAV settle."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+
+import pytest
+from httpx import AsyncClient
+from sqlalchemy import select
+
+from app.core.security import create_access_token
+from app.models.invest import InvestDcaSchedule, InvestFund, InvestLot
+from app.models.user import User
+from app.services.invest import ValuationProvider, seed_default_invest_portfolio
+from app.services.invest.calendar import is_cn_trading_day, next_trading_day
+from app.services.invest.dca_sync import handle_dca_webhook, run_dca_prebooking
+from app.services.invest.nav_sync import (
+    NavFetcher,
+    NavRecord,
+    settle_pending_lots,
+    sync_active_fund_navs,
+)
+
+SHANGHAI_TZ = timezone(timedelta(hours=8))
+
+
+def test_cn_trading_calendar_holidays_and_rollover() -> None:
+    """Weekends & 2026 statutory holidays are closed and roll forward to next trading day."""
+    # 2026-01-01 (Thu) & 2026-01-02 (Fri) New Year, 01-03/04 weekend -> 2026-01-05 (Mon)
+    assert is_cn_trading_day(date(2026, 1, 1)) is False
+    assert is_cn_trading_day(date(2026, 1, 3)) is False
+    assert is_cn_trading_day(date(2026, 1, 5)) is True
+    assert next_trading_day(date(2026, 1, 1)) == date(2026, 1, 5)
+
+
+@pytest.mark.asyncio
+async def test_dca_prebooking_idempotent_and_holiday_rollover(db_session) -> None:
+    """Monthly schedule on 2026-01-01 rolls to 2026-01-05 and prebooks idempotently."""
+    user = User(username="dca-user", password_hash="hashed", display_name="DCA User")
+    db_session.add(user)
+    await db_session.flush()
+    await seed_default_invest_portfolio(db_session, user.id)
+
+    sp500 = await db_session.scalar(
+        select(InvestFund).where(InvestFund.user_id == user.id, InvestFund.fund_code == "017641")
+    )
+    assert sp500 is not None
+    db_session.add(
+        InvestDcaSchedule(
+            user_id=user.id,
+            fund_id=sp500.id,
+            amount_cents=1000,
+            frequency="MONTHLY_DAYS",
+            schedule_days=[1],
+            match_keyword="标普500",
+            is_active=True,
+        )
+    )
+    await db_session.commit()
+
+    # Holiday 2026-01-01 -> skipped
+    res_holiday = await run_dca_prebooking(db_session, date(2026, 1, 1), user_id=user.id)
+    assert res_holiday.skipped is True
+    assert res_holiday.created_count == 0
+
+    # Rolled over to 2026-01-05 -> created 1, second run idempotent
+    res1 = await run_dca_prebooking(db_session, date(2026, 1, 5), user_id=user.id)
+    res2 = await run_dca_prebooking(db_session, date(2026, 1, 5), user_id=user.id)
+    assert res1.created_count == 1
+    assert res2.created_count == 0
+    assert res2.skipped_existing_count == 1
+
+
+@pytest.mark.asyncio
+async def test_dca_webhook_failed_and_success_idempotent(db_session) -> None:
+    """DCA_FAILED flips PENDING_BUY to FAILED; DCA_SUCCESS -> DEDUCTED."""
+    user = User(username="webhook-user", password_hash="hashed", display_name="Webhook User")
+    db_session.add(user)
+    await db_session.flush()
+    await seed_default_invest_portfolio(db_session, user.id)
+
+    sp500 = await db_session.scalar(
+        select(InvestFund).where(InvestFund.user_id == user.id, InvestFund.fund_code == "017641")
+    )
+    assert sp500 is not None
+    lot = InvestLot(
+        user_id=user.id,
+        fund_id=sp500.id,
+        source="DCA_AUTO",
+        trade_date=date(2026, 3, 2),
+        amount_cents=1000,
+        shares_1e2=0,
+        remaining_shares_1e2=0,
+        status="PENDING_BUY",
+    )
+    db_session.add(lot)
+    await db_session.commit()
+
+    occ = datetime(2026, 3, 2, 16, 0, tzinfo=SHANGHAI_TZ)
+    fail_res = await handle_dca_webhook(
+        db_session,
+        user_id=user.id,
+        event_type="DCA_FAILED",
+        raw_text="招商银行提醒：您定投的摩根标普500指数(QDII)A因余额不足扣款失败",
+        occurred_at=occ,
+    )
+    assert fail_res.matched is True
+    assert fail_res.new_status == "FAILED"
+    assert fail_res.alert_title is not None
+
+    state = await ValuationProvider().load_portfolio_state(
+        db_session, user.id, as_of_date=date(2026, 3, 2)
+    )
+    assert state.total_aum_cents == 0
+
+    # Idempotent SUCCESS flip
+    ok_res = await handle_dca_webhook(
+        db_session,
+        user_id=user.id,
+        event_type="DCA_SUCCESS",
+        raw_text="招商银行定投成功",
+        occurred_at=occ,
+        fund_code="017641",
+    )
+    assert ok_res.matched is True
+    assert ok_res.new_status == "DEDUCTED"
+
+
+@pytest.mark.asyncio
+async def test_nav_sync_and_integer_exact_settlement_with_fifo_sell(db_session) -> None:
+    """Outer-fee integer settlement (1000 cents, 12bp, nav 12345) + QDII T+2 + FIFO sell."""
+    user = User(username="settle-user", password_hash="hashed", display_name="Settle User")
+    db_session.add(user)
+    await db_session.flush()
+    await seed_default_invest_portfolio(db_session, user.id)
+
+    sp500 = await db_session.scalar(
+        select(InvestFund).where(InvestFund.user_id == user.id, InvestFund.fund_code == "017641")
+    )
+    assert sp500 is not None
+
+    # Existing confirmed lot + pending buy + pending sell
+    confirmed_lot = InvestLot(
+        user_id=user.id,
+        fund_id=sp500.id,
+        source="MANUAL",
+        trade_date=date(2026, 1, 10),
+        amount_cents=10000,
+        shares_1e2=10000,
+        remaining_shares_1e2=10000,
+        nav_1e4=10000,
+        status="CONFIRMED",
+    )
+    pending_buy = InvestLot(
+        user_id=user.id,
+        fund_id=sp500.id,
+        source="DCA_AUTO",
+        trade_date=date(2026, 3, 2),
+        amount_cents=1000,
+        shares_1e2=0,
+        remaining_shares_1e2=0,
+        status="PENDING_BUY",
+    )
+    pending_sell = InvestLot(
+        user_id=user.id,
+        fund_id=sp500.id,
+        source="MANUAL",
+        trade_date=date(2026, 3, 2),
+        amount_cents=5000,
+        shares_1e2=0,
+        remaining_shares_1e2=0,
+        status="PENDING_SELL",
+    )
+    db_session.add_all([confirmed_lot, pending_buy, pending_sell])
+    await db_session.commit()
+
+    class _MockFetcher(NavFetcher):
+        async def fetch_latest(self, fund_code: str) -> NavRecord | None:
+            return NavRecord(fund_code=fund_code, nav_date=date(2026, 3, 2), nav_1e4=12345)
+
+    sync_res = await sync_active_fund_navs(db_session, fetcher=_MockFetcher())
+    assert sync_res.synced_count == 7
+    assert sync_res.failed_codes == ()
+
+    settle_res = await settle_pending_lots(db_session, user_id=user.id)
+    assert settle_res.settled_buy_count == 1
+    assert settle_res.settled_sell_count == 1
+
+    await db_session.refresh(pending_buy)
+    await db_session.refresh(confirmed_lot)
+    # net_cents = (1000 * 10000) // 10012 = 998; shares_1e2 = (998 * 10000) // 12345 = 808
+    assert pending_buy.status == "CONFIRMED"
+    assert pending_buy.shares_1e2 == 808
+    assert pending_buy.nav_1e4 == 12345
+
+    # sell_shares_1e2 = (5000 * 10000) // 12345 = 4050 -> remaining = 10000 - 4050 = 5950
+    assert confirmed_lot.remaining_shares_1e2 == 5950
+
+
+@pytest.mark.asyncio
+async def test_invest_api_auth_and_cross_user_isolation(
+    async_client: AsyncClient, db_session
+) -> None:
+    """Invest endpoints require auth and isolate DCA schedules by user."""
+    unauth = await async_client.get("/api/v1/invest/dca-schedules")
+    assert unauth.status_code == 401
+
+    user_a = User(username="inv_a", password_hash="hashed", display_name="A")
+    user_b = User(username="inv_b", password_hash="hashed", display_name="B")
+    db_session.add_all([user_a, user_b])
+    await db_session.flush()
+    await seed_default_invest_portfolio(db_session, user_a.id)
+    await db_session.commit()
+
+    tok_a = create_access_token(str(user_a.id))
+    tok_b = create_access_token(str(user_b.id))
+    fund_a = await db_session.scalar(
+        select(InvestFund).where(InvestFund.user_id == user_a.id, InvestFund.fund_code == "017641")
+    )
+    assert fund_a is not None
+
+    create_resp = await async_client.post(
+        "/api/v1/invest/dca-schedules",
+        headers={"Authorization": f"Bearer {tok_a}"},
+        json={
+            "fund_id": fund_a.id,
+            "amount_cents": 1000,
+            "frequency": "TRADING_DAILY",
+            "schedule_days": [],
+            "match_keyword": "标普500",
+        },
+    )
+    assert create_resp.status_code == 201
+    sched_id = create_resp.json()["id"]
+
+    # User B cannot see or delete User A's schedule
+    list_b = await async_client.get(
+        "/api/v1/invest/dca-schedules",
+        headers={"Authorization": f"Bearer {tok_b}"},
+    )
+    assert list_b.status_code == 200
+    assert list_b.json() == []
+
+    del_b = await async_client.delete(
+        f"/api/v1/invest/dca-schedules/{sched_id}",
+        headers={"Authorization": f"Bearer {tok_b}"},
+    )
+    assert del_b.status_code == 404
