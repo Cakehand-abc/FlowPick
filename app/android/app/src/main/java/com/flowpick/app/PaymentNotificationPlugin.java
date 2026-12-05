@@ -210,4 +210,15 @@ public class PaymentNotificationPlugin extends Plugin {
         ret.put("sent", true);
         call.resolve(ret);
     }
+
+    @PluginMethod
+    public void getDeviceId(PluginCall call) {
+        String androidId = Settings.Secure.getString(
+            getContext().getContentResolver(),
+            Settings.Secure.ANDROID_ID
+        );
+        JSObject ret = new JSObject();
+        ret.put("deviceId", androidId == null ? "" : androidId);
+        call.resolve(ret);
+    }
 }

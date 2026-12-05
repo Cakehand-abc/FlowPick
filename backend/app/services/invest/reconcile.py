@@ -23,11 +23,11 @@ async def parse_holdings_screenshot(
     image_bytes: bytes,
     content_type: str,
 ) -> list[dict[str, Any]]:
-    """Call OpenAI-compatible VLM to extract holdings [{fund_code, fund_name, actual_shares_1e2}]."""
+    """Call VLM to extract holdings [{fund_code, fund_name, actual_shares_1e2}]."""
     if not settings.LLM_API_KEY or not settings.LLM_API_BASE_URL or not settings.LLM_MODEL:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="未配置 VLM 视觉模型（LLM_API_KEY / LLM_API_BASE_URL / LLM_MODEL），请使用手动校准",
+            detail="未配置 VLM 视觉模型（LLM_API_KEY / LLM_API_BASE_URL），请使用手动校准",
         )
 
     b64 = base64.b64encode(image_bytes).decode("ascii")
@@ -161,7 +161,7 @@ async def commit_reconcile(
     user_id: int,
     items: list[ReconcileCommitItem],
 ) -> int:
-    """Apply confirmed share calibrations (positive -> free-redemption CALIBRATION lot; negative -> FIFO)."""
+    """Apply confirmed share calibrations (positive -> CALIBRATION lot; negative -> FIFO)."""
     today_sh = datetime.now(SHANGHAI_TZ).date()
     adjusted = 0
 

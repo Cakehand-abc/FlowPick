@@ -48,6 +48,25 @@ export interface InvestFundItem {
   sellable_free_value_cents: number
   pending_buy_cents: number
   pending_sell_cents: number
+  cost_cents: number
+  unrealized_pnl_cents: number
+  unrealized_pnl_bp: number
+}
+
+export interface StrategyRuleItem {
+  id: number
+  fund_id: number
+  fund_code: string
+  fund_name: string
+  rule_type: 'TAKE_PROFIT' | 'BUY_DIP'
+  trigger_return_bp: number
+  action_mode: 'PERCENT' | 'FIXED_CENTS'
+  action_value: number
+  note: string
+  is_active: boolean
+  current_return_bp: number
+  triggered: boolean
+  trigger_message: string
 }
 
 export interface TradeInstruction {
@@ -111,12 +130,15 @@ export interface InvestOverview {
   config: InvestConfig
   total_active_aum_cents: number
   legacy_ignored_aum_cents: number
+  total_cost_cents: number
+  total_unrealized_pnl_cents: number
   ai_penetration_bp: number
   recent_failed_dca_count: number
   l1_metrics: L1Metric[]
   l2_metrics: L2Metric[]
   funds: InvestFundItem[]
   cash_buckets: CashBucketItem[]
+  strategy_rules: StrategyRuleItem[]
   default_plan: RebalancePlan
 }
 
@@ -263,4 +285,29 @@ export async function updateCashBucket(
 
 export async function deleteCashBucket(id: number): Promise<void> {
   await http.delete(`/api/v1/invest/cash-buckets/${id}`)
+}
+
+export async function createFund(payload: {
+  group_id: number
+  fund_code: string
+  fund_name: string
+  daily_purchase_limit_cents?: number | null
+}): Promise<void> {
+  await http.post('/api/v1/invest/funds', payload)
+}
+
+export async function createStrategyRule(payload: {
+  fund_id: number
+  rule_type: 'TAKE_PROFIT' | 'BUY_DIP'
+  trigger_return_bp: number
+  action_mode: 'PERCENT' | 'FIXED_CENTS'
+  action_value: number
+  note?: string
+}): Promise<StrategyRuleItem> {
+  const { data } = await http.post<StrategyRuleItem>('/api/v1/invest/strategy-rules', payload)
+  return data
+}
+
+export async function deleteStrategyRule(id: number): Promise<void> {
+  await http.delete(`/api/v1/invest/strategy-rules/${id}`)
 }

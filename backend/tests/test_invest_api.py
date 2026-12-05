@@ -6,16 +6,15 @@ from datetime import date
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
 
 from app.core.security import create_access_token
-from app.models.invest import InvestFund, InvestLot
+from app.models.invest import InvestLot
 from app.models.user import User
 
 
 @pytest.mark.asyncio
 async def test_overview_auto_seeds_and_evaluate(async_client: AsyncClient, db_session) -> None:
-    """GET /overview auto-seeds 6 groups & 7 funds; POST /evaluate returns COLD_START & comparison."""
+    """GET /overview auto-seeds 6 groups & 7 funds; POST /evaluate returns COLD_START."""
     user = User(username="ov_user", password_hash="hashed", display_name="OV")
     db_session.add(user)
     await db_session.commit()
@@ -92,7 +91,7 @@ async def test_reconcile_screenshot_and_commit_positive_and_negative(
     db_session,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """VLM screenshot reconcile + commit handles positive (free-redemption) & negative (FIFO) diffs."""
+    """VLM screenshot reconcile + commit handles positive & negative share diffs."""
     user = User(username="rec_user", password_hash="hashed", display_name="REC")
     db_session.add(user)
     await db_session.commit()
@@ -296,3 +295,102 @@ async def test_reconcile_screenshot_handles_dirty_fields(
     diffs = {d["fund_code"]: d for d in ss.json()["diffs"]}
     assert diffs["017641"]["actual_shares_1e2"] == 1234
     assert diffs["000311"]["actual_shares_1e2"] == 0
+
+
+@pytest.mark.asyncio
+async def test_device_trust_and_auto_login(async_client: AsyncClient, db_session) -> None:
+    """Trusted device can auto-login via device_id; untrusted device gets 401."""
+    bad = await async_client.post(
+        "/api/v1/auth/device-login",
+        json={"device_id": "unknown-device-999"},
+    )
+    assert bad.status_code == 401
+
+    user = User(username="dev_user", password_hash="hashed", display_name="Dev")
+    db_session.add(user)
+    await db_session.commit()
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+
+    trust = await async_client.post(
+        "/api/v1/auth/trust-device",
+        headers=headers,
+        json={"device_id": "android-abc-123", "label": "Phone"},
+    )
+    assert trust.status_code == 204
+
+    ok = await async_client.post(
+        "/api/v1/auth/device-login",
+        json={"device_id": "android-abc-123"},
+    )
+    assert ok.status_code == 200
+    assert ok.json()["user"]["username"] == "dev_user"
+
+
+@pytest.mark.asyncio
+async def test_fund_pnl_and_strategy_rule_trigger(
+    async_client: AsyncClient,
+    db_session,
+) -> None:
+    """Overview computes fund PnL and triggers TAKE_PROFIT strategy rules accurately."""
+    from app.models.invest import InvestNavHistory
+
+    user = User(username="strat_user", password_hash="hashed", display_name="Strat")
+    db_session.add(user)
+    await db_session.commit()
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+
+    ov = await async_client.get("/api/v1/invest/overview", headers=headers)
+    sp500_id = next(f["id"] for f in ov.json()["funds"] if f["fund_code"] == "017641")
+
+    # Confirmed 10000 shares cost 10000 cents (nav=1.0000), latest NAV moves to 1.2000 (+20%)
+    db_session.add(
+        InvestLot(
+            user_id=user.id,
+            fund_id=sp500_id,
+            source="MANUAL",
+            trade_date=date(2026, 1, 1),
+            amount_cents=10_000,
+            shares_1e2=10_000,
+            remaining_shares_1e2=10_000,
+            nav_1e4=10000,
+            status="CONFIRMED",
+        )
+    )
+    db_session.add(
+        InvestNavHistory(
+            fund_code="017641",
+            nav_date=date(2026, 3, 5),
+            nav_1e4=12000,
+        )
+    )
+    await db_session.commit()
+
+    rule_resp = await async_client.post(
+        "/api/v1/invest/strategy-rules",
+        headers=headers,
+        json={
+            "fund_id": sp500_id,
+            "rule_type": "TAKE_PROFIT",
+            "trigger_return_bp": 1500,
+            "action_mode": "PERCENT",
+            "action_value": 50,
+            "note": "止盈半仓",
+        },
+    )
+    assert rule_resp.status_code == 201
+    rule_id = rule_resp.json()["id"]
+
+    ov2 = await async_client.get("/api/v1/invest/overview", headers=headers)
+    assert ov2.status_code == 200
+    data = ov2.json()
+    assert data["total_cost_cents"] == 10_000
+    assert data["total_unrealized_pnl_cents"] == 2_000
+    sp = next(f for f in data["funds"] if f["id"] == sp500_id)
+    assert sp["unrealized_pnl_bp"] == 2000
+    assert len(data["strategy_rules"]) == 1
+    assert data["strategy_rules"][0]["triggered"] is True
+
+    del_resp = await async_client.delete(
+        f"/api/v1/invest/strategy-rules/{rule_id}", headers=headers
+    )
+    assert del_resp.status_code == 204

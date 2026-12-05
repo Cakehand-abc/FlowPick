@@ -1,9 +1,7 @@
 """Phase 5B & 5C investment dashboard, evaluation, CRUD, sync, webhook, and VLM reconcile API."""
 
-from __future__ import annotations
-
 from datetime import date, datetime, timedelta
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from pydantic import BaseModel, Field
@@ -20,6 +18,7 @@ from app.models.invest import (
     InvestGroup,
     InvestLot,
     InvestNavHistory,
+    InvestStrategyRule,
 )
 from app.models.user import User
 from app.schemas.invest import (
@@ -43,6 +42,8 @@ from app.schemas.invest import (
     ReconcileCommitRequest,
     ReconcileCommitResponse,
     ReconcileScreenshotResponse,
+    StrategyRuleCreate,
+    StrategyRuleOut,
     TradeInstructionOut,
 )
 from app.services.invest import (
@@ -63,6 +64,10 @@ from app.services.invest.reconcile import (
 )
 
 router = APIRouter(prefix="/invest", tags=["invest"])
+
+DbDep = Annotated[AsyncSession, Depends(get_db)]
+UserDep = Annotated[User, Depends(get_current_user)]
+UploadDep = Annotated[UploadFile, File(...)]
 
 MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024
 ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
@@ -240,8 +245,8 @@ def _solve_and_verify(
 
 @router.get("/overview", response_model=InvestOverviewOut)
 async def get_invest_overview(
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    db: DbDep,
+    current_user: UserDep,
 ) -> InvestOverviewOut:
     await seed_default_invest_portfolio(db, current_user.id)
     await db.commit()
@@ -335,6 +340,9 @@ async def get_invest_overview(
 
     funds_out: list[InvestFundOut] = []
     ai_weighted_sum = 0
+    total_cost_cents = 0
+    total_pnl_cents = 0
+    pnl_bp_by_fund: dict[int, tuple[int, int]] = {}
     for f in db_funds:
         f_lots = [lt for lt in lots if lt.fund_id == f.id]
         confirmed_shares = sum(
@@ -344,10 +352,21 @@ async def get_invest_overview(
             lt.amount_cents for lt in f_lots if lt.status in ("PENDING_BUY", "DEDUCTED")
         )
         pending_sell = sum(lt.amount_cents for lt in f_lots if lt.status == "PENDING_SELL")
+        confirmed_cost = sum(
+            (lt.amount_cents * lt.remaining_shares_1e2) // lt.shares_1e2
+            for lt in f_lots
+            if lt.status == "CONFIRMED" and lt.shares_1e2 > 0
+        )
+        cost_cents = confirmed_cost + pending_buy
         nav_1e4, nav_date = nav_info.get(f.fund_code, (10000, None))
         fv = fund_val_by_id.get(f.id)
         eff_val = fv.effective_value_cents if fv else 0
         free_val = fv.sellable_free_value_cents if fv else 0
+        pnl_cents = eff_val - cost_cents
+        pnl_bp = (pnl_cents * 10000) // cost_cents if cost_cents > 0 else 0
+        total_cost_cents += cost_cents
+        total_pnl_cents += pnl_cents
+        pnl_bp_by_fund[f.id] = (cost_cents, pnl_bp)
         if f.status == "ACTIVE":
             ai_weighted_sum += eff_val * f.ai_exposure_bp
 
@@ -371,8 +390,29 @@ async def get_invest_overview(
                 sellable_free_value_cents=free_val,
                 pending_buy_cents=pending_buy,
                 pending_sell_cents=pending_sell,
+                cost_cents=cost_cents,
+                unrealized_pnl_cents=pnl_cents,
+                unrealized_pnl_bp=pnl_bp,
             )
         )
+
+    fund_map = {f.id: f for f in db_funds}
+    raw_rules = (
+        await db.scalars(
+            select(InvestStrategyRule)
+            .where(InvestStrategyRule.user_id == current_user.id)
+            .order_by(InvestStrategyRule.id.asc())
+        )
+    ).all()
+    strategy_rules_out = [
+        _build_strategy_rule_out(
+            r,
+            fund_map.get(r.fund_id),
+            *pnl_bp_by_fund.get(r.fund_id, (0, 0)),
+        )
+        for r in raw_rules
+        if r.fund_id in fund_map
+    ]
 
     ai_penetration_bp = (
         ai_weighted_sum // state.total_aum_cents if state.total_aum_cents > 0 else 0
@@ -405,12 +445,15 @@ async def get_invest_overview(
         ),
         total_active_aum_cents=state.total_aum_cents,
         legacy_ignored_aum_cents=state.legacy_ignored_aum_cents,
+        total_cost_cents=total_cost_cents,
+        total_unrealized_pnl_cents=total_pnl_cents,
         ai_penetration_bp=ai_penetration_bp,
         recent_failed_dca_count=int(recent_failed or 0),
         l1_metrics=l1_metrics,
         l2_metrics=l2_metrics,
         funds=funds_out,
         cash_buckets=[CashBucketOut.model_validate(b) for b in cash_buckets],
+        strategy_rules=strategy_rules_out,
         default_plan=default_plan,
     )
 
@@ -418,8 +461,8 @@ async def get_invest_overview(
 @router.post("/evaluate", response_model=RebalancePlanOut)
 async def evaluate_rebalance(
     payload: EvaluateRequest,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    db: DbDep,
+    current_user: UserDep,
 ) -> RebalancePlanOut:
     await seed_default_invest_portfolio(db, current_user.id)
     await db.commit()
@@ -439,8 +482,8 @@ async def evaluate_rebalance(
 @router.put("/config", response_model=InvestConfigOut)
 async def update_invest_config(
     payload: InvestConfigUpdate,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    db: DbDep,
+    current_user: UserDep,
 ) -> InvestConfigOut:
     await seed_default_invest_portfolio(db, current_user.id)
     cfg = await db.scalar(select(InvestConfig).where(InvestConfig.user_id == current_user.id))
@@ -461,8 +504,8 @@ async def update_invest_config(
 @router.put("/groups/weights", status_code=status.HTTP_200_OK)
 async def update_group_weights(
     payload: GroupWeightsUpdate,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    db: DbDep,
+    current_user: UserDep,
 ) -> dict[str, str]:
     groups = (
         await db.scalars(select(InvestGroup).where(InvestGroup.user_id == current_user.id))
@@ -492,8 +535,8 @@ async def update_group_weights(
 
 @router.get("/funds")
 async def list_funds(
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    db: DbDep,
+    current_user: UserDep,
 ) -> list[dict]:
     funds = (
         await db.scalars(
@@ -522,8 +565,8 @@ async def list_funds(
 @router.post("/funds", status_code=status.HTTP_201_CREATED)
 async def create_fund(
     payload: InvestFundCreate,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    db: DbDep,
+    current_user: UserDep,
 ) -> dict:
     group = await db.scalar(
         select(InvestGroup).where(
@@ -547,6 +590,10 @@ async def create_fund(
     db.add(fund)
     await db.commit()
     await db.refresh(fund)
+    try:
+        await sync_active_fund_navs(db)
+    except Exception:
+        pass
     return {"id": fund.id, "fund_code": fund.fund_code, "fund_name": fund.fund_name}
 
 
@@ -554,8 +601,8 @@ async def create_fund(
 async def update_fund(
     fund_id: int,
     payload: InvestFundUpdate,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    db: DbDep,
+    current_user: UserDep,
 ) -> dict:
     fund = await db.scalar(
         select(InvestFund).where(InvestFund.id == fund_id, InvestFund.user_id == current_user.id)
@@ -568,6 +615,118 @@ async def update_fund(
     return {"id": fund.id, "status": fund.status}
 
 
+def _build_strategy_rule_out(
+    rule: InvestStrategyRule,
+    fund: InvestFund | None,
+    cost_cents: int,
+    current_return_bp: int,
+) -> StrategyRuleOut:
+    threshold = abs(rule.trigger_return_bp)
+    triggered = False
+    trigger_message = "未触发"
+    action_text = (
+        f"{rule.action_value}%"
+        if rule.action_mode == "PERCENT"
+        else f"¥{rule.action_value / 100:.2f}"
+    )
+    if rule.is_active and cost_cents > 0:
+        if rule.rule_type == "TAKE_PROFIT" and current_return_bp >= threshold:
+            triggered = True
+            trigger_message = f"已达止盈 +{threshold / 100:.2f}%，建议卖出 {action_text}"
+        elif rule.rule_type == "BUY_DIP" and current_return_bp <= -threshold:
+            triggered = True
+            trigger_message = f"已达回撤 -{threshold / 100:.2f}%，建议加仓 {action_text}"
+    return StrategyRuleOut(
+        id=rule.id,
+        fund_id=rule.fund_id,
+        fund_code=fund.fund_code if fund else "",
+        fund_name=fund.fund_name if fund else "",
+        rule_type=rule.rule_type,
+        trigger_return_bp=rule.trigger_return_bp,
+        action_mode=rule.action_mode,
+        action_value=rule.action_value,
+        note=rule.note,
+        is_active=rule.is_active,
+        current_return_bp=current_return_bp,
+        triggered=triggered,
+        trigger_message=trigger_message,
+    )
+
+
+@router.get("/strategy-rules", response_model=list[StrategyRuleOut])
+async def list_strategy_rules(
+    db: DbDep,
+    current_user: UserDep,
+) -> list[StrategyRuleOut]:
+    rules = (
+        await db.scalars(
+            select(InvestStrategyRule)
+            .where(InvestStrategyRule.user_id == current_user.id)
+            .order_by(InvestStrategyRule.id.asc())
+        )
+    ).all()
+    funds = (
+        await db.scalars(select(InvestFund).where(InvestFund.user_id == current_user.id))
+    ).all()
+    fund_map = {f.id: f for f in funds}
+    return [_build_strategy_rule_out(r, fund_map.get(r.fund_id), 0, 0) for r in rules]
+
+
+@router.post(
+    "/strategy-rules",
+    response_model=StrategyRuleOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_strategy_rule(
+    payload: StrategyRuleCreate,
+    db: DbDep,
+    current_user: UserDep,
+) -> StrategyRuleOut:
+    fund = await db.scalar(
+        select(InvestFund).where(
+            InvestFund.id == payload.fund_id, InvestFund.user_id == current_user.id
+        )
+    )
+    if fund is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fund not found")
+    if payload.action_mode == "PERCENT" and payload.action_value > 100:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="百分比动作值必须在 1 到 100 之间",
+        )
+    rule = InvestStrategyRule(
+        user_id=current_user.id,
+        fund_id=payload.fund_id,
+        rule_type=payload.rule_type,
+        trigger_return_bp=payload.trigger_return_bp,
+        action_mode=payload.action_mode,
+        action_value=payload.action_value,
+        note=payload.note.strip(),
+        is_active=True,
+    )
+    db.add(rule)
+    await db.commit()
+    await db.refresh(rule)
+    return _build_strategy_rule_out(rule, fund, 0, 0)
+
+
+@router.delete("/strategy-rules/{rule_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_strategy_rule(
+    rule_id: int,
+    db: DbDep,
+    current_user: UserDep,
+) -> None:
+    rule = await db.scalar(
+        select(InvestStrategyRule).where(
+            InvestStrategyRule.id == rule_id, InvestStrategyRule.user_id == current_user.id
+        )
+    )
+    if rule is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Strategy rule not found")
+    await db.delete(rule)
+    await db.commit()
+
+
 # ---------------------------------------------------------------------------
 # Phase 5C: Manual Trades & Lots
 # ---------------------------------------------------------------------------
@@ -576,8 +735,8 @@ async def update_fund(
 @router.post("/trades/manual", response_model=InvestLotOut, status_code=status.HTTP_201_CREATED)
 async def create_manual_trade(
     payload: ManualTradeCreate,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    db: DbDep,
+    current_user: UserDep,
 ) -> InvestLot:
     fund = await db.scalar(
         select(InvestFund).where(
@@ -656,8 +815,8 @@ async def create_manual_trade(
 
 @router.get("/lots", response_model=list[InvestLotOut])
 async def list_lots(
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    db: DbDep,
+    current_user: UserDep,
 ) -> list[InvestLot]:
     rows = (
         await db.scalars(
@@ -677,8 +836,8 @@ async def list_lots(
 
 @router.get("/cash-buckets", response_model=list[CashBucketOut])
 async def list_cash_buckets(
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    db: DbDep,
+    current_user: UserDep,
 ) -> list[InvestCashBucket]:
     rows = (
         await db.scalars(
@@ -693,8 +852,8 @@ async def list_cash_buckets(
 @router.post("/cash-buckets", response_model=CashBucketOut, status_code=status.HTTP_201_CREATED)
 async def create_cash_bucket(
     payload: CashBucketCreate,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    db: DbDep,
+    current_user: UserDep,
 ) -> InvestCashBucket:
     bucket = InvestCashBucket(
         user_id=current_user.id,
@@ -715,8 +874,8 @@ async def create_cash_bucket(
 async def update_cash_bucket(
     bucket_id: int,
     payload: CashBucketUpdate,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    db: DbDep,
+    current_user: UserDep,
 ) -> InvestCashBucket:
     bucket = await db.scalar(
         select(InvestCashBucket).where(
@@ -735,8 +894,8 @@ async def update_cash_bucket(
 @router.delete("/cash-buckets/{bucket_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_cash_bucket(
     bucket_id: int,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    db: DbDep,
+    current_user: UserDep,
 ) -> None:
     bucket = await db.scalar(
         select(InvestCashBucket).where(
@@ -756,9 +915,9 @@ async def delete_cash_bucket(
 
 @router.post("/reconcile/screenshot", response_model=ReconcileScreenshotResponse)
 async def reconcile_screenshot(
-    file: UploadFile = File(...),
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    file: UploadDep,
+    db: DbDep,
+    current_user: UserDep,
 ) -> ReconcileScreenshotResponse:
     if file.content_type not in ALLOWED_IMAGE_TYPES:
         raise HTTPException(
@@ -779,8 +938,8 @@ async def reconcile_screenshot(
 @router.post("/reconcile/commit", response_model=ReconcileCommitResponse)
 async def reconcile_commit(
     payload: ReconcileCommitRequest,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    db: DbDep,
+    current_user: UserDep,
 ) -> ReconcileCommitResponse:
     adjusted = await commit_reconcile(db, current_user.id, payload.items)
     return ReconcileCommitResponse(adjusted_count=adjusted)
@@ -794,8 +953,8 @@ async def reconcile_commit(
 @router.post("/webhooks/dca-event", response_model=DcaWebhookResponse)
 async def dca_event_webhook(
     payload: DcaWebhookPayload,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    db: DbDep,
+    current_user: UserDep,
 ) -> DcaWebhookResponse:
     res = await handle_dca_webhook(
         db,
@@ -817,8 +976,8 @@ async def dca_event_webhook(
 
 @router.post("/sync/nav", response_model=SyncNavResponse)
 async def trigger_nav_sync(
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    db: DbDep,
+    current_user: UserDep,
 ) -> SyncNavResponse:
     nav_res = await sync_active_fund_navs(db)
     settle_res = await settle_pending_lots(db, user_id=current_user.id)
@@ -833,9 +992,9 @@ async def trigger_nav_sync(
 
 @router.post("/sync/dca-prebook", response_model=SyncDcaPrebookResponse)
 async def trigger_dca_prebook(
+    db: DbDep,
+    current_user: UserDep,
     payload: SyncDcaPrebookPayload | None = None,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
 ) -> SyncDcaPrebookResponse:
     target = (
         payload.target_date
@@ -853,8 +1012,8 @@ async def trigger_dca_prebook(
 
 @router.get("/dca-schedules", response_model=list[DcaScheduleOut])
 async def list_dca_schedules(
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    db: DbDep,
+    current_user: UserDep,
 ) -> list[InvestDcaSchedule]:
     rows = (
         await db.scalars(
@@ -869,8 +1028,8 @@ async def list_dca_schedules(
 @router.post("/dca-schedules", response_model=DcaScheduleOut, status_code=status.HTTP_201_CREATED)
 async def create_dca_schedule(
     payload: DcaScheduleCreate,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    db: DbDep,
+    current_user: UserDep,
 ) -> InvestDcaSchedule:
     fund = await db.scalar(
         select(InvestFund).where(
@@ -900,8 +1059,8 @@ async def create_dca_schedule(
 async def update_dca_schedule(
     schedule_id: int,
     payload: DcaScheduleUpdate,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    db: DbDep,
+    current_user: UserDep,
 ) -> InvestDcaSchedule:
     sched = await db.scalar(
         select(InvestDcaSchedule).where(
@@ -924,8 +1083,8 @@ async def update_dca_schedule(
 @router.delete("/dca-schedules/{schedule_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_dca_schedule(
     schedule_id: int,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    db: DbDep,
+    current_user: UserDep,
 ) -> None:
     sched = await db.scalar(
         select(InvestDcaSchedule).where(

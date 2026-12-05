@@ -312,7 +312,10 @@ async def test_category_budget_thresholds_and_zero_limit(
     b_zero_list = (
         await async_client.get("/api/v1/budgets", headers=headers, params={"year_month": "2026-11"})
     ).json()
-    assert b_zero_list["category_budgets"][0]["status"] == "exceeded"
+    c1_zero = next(
+        b for b in b_zero_list["category_budgets"] if b["category_id"] == cat1["id"]
+    )
+    assert c1_zero["status"] == "exceeded"
 
     # Exact 80.0% -> warning, exact 100.0% -> exceeded
     await async_client.put(
@@ -657,7 +660,7 @@ async def test_coffee_recurring_budget_and_tiered_alerts(
     headers = await _auth_headers(async_client, db_session)
     acc = (await async_client.get("/api/v1/accounts", headers=headers)).json()["items"][0]
     cats = (await async_client.get("/api/v1/categories", headers=headers)).json()
-    coffee_cat = next(c for c in cats if c["type"] == "expense" and c["name"] == "咖啡零食")
+    coffee_cat = next(c for c in cats if c["type"] == "expense" and c["name"] == "咖啡")
     food_cat = next(c for c in cats if c["type"] == "expense" and c["name"] == "餐饮")
 
     # 1. Default recurring coffee budget (¥200 / 20000 cents) works across months

@@ -31,3 +31,12 @@ class AuthMeResponse(BaseModel):
 class ChangePasswordRequest(BaseModel):
     old_password: str = Field(min_length=1, max_length=128)
     new_password: str = Field(min_length=8, max_length=128)
+
+
+class DeviceLoginRequest(BaseModel):
+    device_id: str = Field(min_length=4, max_length=128)
+
+
+class TrustDeviceRequest(BaseModel):
+    device_id: str = Field(min_length=4, max_length=128)
+    label: str = Field(default="Android", max_length=64)

@@ -2,7 +2,7 @@
 import axios from 'axios'
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { showToast } from 'vant'
+import { showConfirmDialog, showToast } from 'vant'
 
 import { fetchTransactionByIdApi, type TransactionType } from '@/api/bookkeeping'
 import CalcKeypad from '@/components/CalcKeypad.vue'
@@ -229,6 +229,27 @@ async function handleSubmit(cents: number): Promise<void> {
     submitting.value = false
   }
 }
+
+async function handleDeleteCurrent(): Promise<void> {
+  if (!isEditMode.value || editId.value === null) {
+    return
+  }
+  try {
+    await showConfirmDialog({
+      title: '确认删除',
+      message: '删除后将自动恢复对应账户余额，是否继续？',
+    })
+  } catch {
+    return
+  }
+  try {
+    await store.deleteTransaction(editId.value)
+    showToast('已删除')
+    await router.replace('/')
+  } catch {
+    showToast('删除失败，请重试')
+  }
+}
 </script>
 
 <template>
@@ -237,12 +258,23 @@ async function handleSubmit(cents: number): Promise<void> {
       :title="isEditMode ? '编辑流水' : '记一笔'"
       left-arrow
       @click-left="router.back()"
-    />
+    >
+      <template #right>
+        <van-button
+          v-if="isEditMode"
+          size="mini"
+          type="danger"
+          plain
+          @click="handleDeleteCurrent"
+        >
+          删除
+        </van-button>
+      </template>
+    </van-nav-bar>
 
     <van-tabs v-model:active="activeType" shrink sticky>
       <van-tab title="支出" name="expense" />
       <van-tab title="收入" name="income" />
-      <van-tab title="转账" name="transfer" />
     </van-tabs>
 
     <div class="record-body">

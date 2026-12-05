@@ -78,19 +78,29 @@ function renderDailyChart(): void {
   }
   if (!dailyChart) {
     dailyChart = echarts.init(dailyEl.value)
+    dailyChart.getZr().on('click', (params) => {
+      if (!params.target) {
+        dailyChart?.dispatchAction({ type: 'hideTip' })
+      }
+    })
   }
   const days = monthlyStats.value.daily_series.map((d) => d.date.slice(8))
   const expenses = monthlyStats.value.daily_series.map((d) => d.expense_cents / 100)
-  const incomes = monthlyStats.value.daily_series.map((d) => d.income_cents / 100)
   dailyChart.setOption({
     tooltip: { trigger: 'axis' },
-    legend: { data: ['支出', '收入'], top: 0, textStyle: { fontSize: 11 } },
-    grid: { left: 36, right: 12, top: 28, bottom: 24 },
+    legend: { data: ['支出'], top: 0, textStyle: { fontSize: 11 } },
+    grid: { left: 40, right: 12, top: 28, bottom: 24 },
     xAxis: { type: 'category', data: days, axisLabel: { fontSize: 10 } },
     yAxis: { type: 'value', axisLabel: { fontSize: 10 } },
     series: [
-      { name: '支出', type: 'bar', data: expenses, itemStyle: { color: '#ff7a45' } },
-      { name: '收入', type: 'line', smooth: true, data: incomes, itemStyle: { color: '#52c41a' } },
+      {
+        name: '支出',
+        type: 'line',
+        smooth: true,
+        areaStyle: { opacity: 0.14 },
+        data: expenses,
+        itemStyle: { color: '#ff7a45' },
+      },
     ],
   })
 }
@@ -101,21 +111,44 @@ function renderTrendChart(): void {
   }
   if (!trendChart) {
     trendChart = echarts.init(trendEl.value)
+    trendChart.getZr().on('click', (params) => {
+      if (!params.target) {
+        trendChart?.dispatchAction({ type: 'hideTip' })
+      }
+    })
   }
   const labels = trendItems.value.map((i) => i.year_month.slice(2))
   const expenses = trendItems.value.map((i) => i.expense_cents / 100)
-  const incomes = trendItems.value.map((i) => i.income_cents / 100)
   trendChart.setOption({
     tooltip: { trigger: 'axis' },
-    legend: { data: ['支出', '收入'], top: 0, textStyle: { fontSize: 11 } },
-    grid: { left: 40, right: 12, top: 28, bottom: 24 },
+    legend: { data: ['支出'], top: 0, textStyle: { fontSize: 11 } },
+    grid: { left: 44, right: 12, top: 28, bottom: 24 },
     xAxis: { type: 'category', data: labels, axisLabel: { fontSize: 10 } },
     yAxis: { type: 'value', axisLabel: { fontSize: 10 } },
     series: [
-      { name: '支出', type: 'bar', data: expenses, itemStyle: { color: '#1677ff' } },
-      { name: '收入', type: 'bar', data: incomes, itemStyle: { color: '#52c41a' } },
+      {
+        name: '支出',
+        type: 'line',
+        smooth: true,
+        areaStyle: { opacity: 0.12 },
+        data: expenses,
+        itemStyle: { color: '#1677ff' },
+      },
     ],
   })
+}
+
+function handleStatsOutsideTap(evt: Event): void {
+  const t = evt.target as Node | null
+  if (t && pieEl.value && !pieEl.value.contains(t)) {
+    pieChart?.dispatchAction({ type: 'hideTip' })
+  }
+  if (t && dailyEl.value && !dailyEl.value.contains(t)) {
+    dailyChart?.dispatchAction({ type: 'hideTip' })
+  }
+  if (t && trendEl.value && !trendEl.value.contains(t)) {
+    trendChart?.dispatchAction({ type: 'hideTip' })
+  }
 }
 
 async function loadStats(): Promise<boolean> {
@@ -185,7 +218,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="fp-page stats-page">
+  <div class="fp-page stats-page" @click="handleStatsOutsideTap">
     <div class="month-bar">
       <van-button size="mini" icon="arrow-left" round @click="handleChangeMonth(-1)" />
       <span class="month-title">{{ formattedMonthTitle }}</span>
@@ -269,14 +302,14 @@ onBeforeUnmount(() => {
 
     <div class="card">
       <div class="card-head">
-        <span class="card-title">每日收支分布</span>
+        <span class="card-title">每日支出分布</span>
       </div>
       <div ref="dailyEl" class="chart-box" />
     </div>
 
     <div class="card">
       <div class="card-head">
-        <span class="card-title">近 6 个月收支趋势</span>
+        <span class="card-title">近 6 个月支出趋势</span>
       </div>
       <div ref="trendEl" class="chart-box" />
     </div>

@@ -44,3 +44,17 @@ export async function changePasswordApi(
     new_password: newPassword,
   })
 }
+
+export async function deviceLoginApi(deviceId: string): Promise<TokenResponse> {
+  const { data } = await apiClient.post<TokenResponse>('/api/v1/auth/device-login', {
+    device_id: deviceId,
+  })
+  return data
+}
+
+export async function trustDeviceApi(deviceId: string, label = 'Android'): Promise<void> {
+  await apiClient.post('/api/v1/auth/trust-device', {
+    device_id: deviceId,
+    label,
+  })
+}

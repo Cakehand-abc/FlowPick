@@ -3,7 +3,6 @@ import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { showToast } from 'vant'
 
-import { downloadTransactionsCsv } from '@/api/analytics'
 import { changePasswordApi } from '@/api/auth'
 import { ingestPendingApi } from '@/api/pending'
 import { paymentBridge } from '@/native/paymentBridge'
@@ -18,7 +17,6 @@ const authStore = useAuthStore()
 const bookkeepingStore = useBookkeepingStore()
 
 const serverInput = ref<string>(appStore.apiBaseUrl)
-const exporting = ref(false)
 const showPwdPopup = ref(false)
 const oldPassword = ref('')
 const newPassword = ref('')
@@ -45,14 +43,14 @@ async function handleTestBudgetAlert(): Promise<void> {
     {
       ledger_id: 1,
       category_id: 2,
-      category_name: '咖啡零食',
+      category_name: '咖啡',
       year_month: bookkeepingStore.yearMonth,
       threshold: 80,
       limit_cents: 20000,
       spent_cents: 16400,
       remaining_cents: 3600,
       usage_percent: 82.0,
-      title: '咖啡零食预算提醒（已用 82%）',
+      title: '咖啡预算提醒（已用 82%）',
       message: '本月已花 ¥164.00 / ¥200.00，剩余 ¥36.00，注意控制哦',
     },
   ])
@@ -111,18 +109,6 @@ async function handleSaveAndTest(): Promise<void> {
   }
 }
 
-async function handleExportCsv(): Promise<void> {
-  exporting.value = true
-  try {
-    await downloadTransactionsCsv({ year_month: bookkeepingStore.yearMonth })
-    showToast(`已导出 ${bookkeepingStore.yearMonth} 账单`)
-  } catch {
-    showToast('导出失败，请重试')
-  } finally {
-    exporting.value = false
-  }
-}
-
 async function handleChangePassword(): Promise<void> {
   if (!oldPassword.value || newPassword.value.length < 8) {
     showToast('请输入旧密码，且新密码不少于 8 位')
@@ -162,12 +148,6 @@ async function handleLogout(): Promise<void> {
       <van-cell title="账户管理（含银行卡尾号）" is-link to="/manage/accounts" />
       <van-cell title="分类管理" is-link to="/manage/categories" />
       <van-cell title="预算管理" is-link to="/manage/budgets" />
-      <van-cell
-        :title="`导出 ${bookkeepingStore.yearMonth} CSV 账单`"
-        :value="exporting ? '导出中...' : '下载'"
-        clickable
-        @click="handleExportCsv"
-      />
     </van-cell-group>
 
     <van-cell-group inset title="Android 支付通知捕获" style="margin-top: 14px">

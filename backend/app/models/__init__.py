@@ -11,6 +11,8 @@ from app.models.invest import (
     InvestGroup,
     InvestLot,
     InvestNavHistory,
+    InvestStrategyRule,
+    TrustedDevice,
 )
 from app.models.ledger import Ledger
 from app.models.merchant_rule import MerchantCategoryRule
@@ -31,10 +33,12 @@ __all__ = [
     "InvestGroup",
     "InvestLot",
     "InvestNavHistory",
+    "InvestStrategyRule",
     "Ledger",
     "MerchantCategoryRule",
     "PendingTransaction",
     "TimestampMixin",
     "Transaction",
+    "TrustedDevice",
     "User",
 ]

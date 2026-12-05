@@ -7,9 +7,12 @@ import {
   commitReconcile,
   createCashBucket,
   createDcaSchedule,
+  createFund,
   createManualTrade,
+  createStrategyRule,
   deleteCashBucket,
   deleteDcaSchedule,
+  deleteStrategyRule,
   evaluateRebalance,
   fetchInvestOverview,
   formatBp,
@@ -70,6 +73,22 @@ const showFundLimitSheet = ref(false)
 const editingFund = ref<InvestFundItem | null>(null)
 const editingFundLimitYuan = ref('')
 
+// Add new fund modal
+const showAddFundSheet = ref(false)
+const newFundGroupId = ref<number | null>(null)
+const newFundCode = ref('')
+const newFundName = ref('')
+const newFundLimitYuan = ref('')
+
+// Custom buy/sell strategy rule modal
+const showRuleSheet = ref(false)
+const ruleFundId = ref<number | null>(null)
+const ruleType = ref<'TAKE_PROFIT' | 'BUY_DIP'>('TAKE_PROFIT')
+const ruleTriggerPct = ref('15')
+const ruleActionMode = ref<'PERCENT' | 'FIXED_CENTS'>('PERCENT')
+const ruleActionVal = ref('50')
+const ruleNote = ref('')
+
 const activeCollapse = ref<string[]>([])
 const chartEl = ref<HTMLDivElement | null>(null)
 let chartInstance: echarts.ECharts | null = null
@@ -122,21 +141,32 @@ function bucketPercent(b: CashBucketItem): number {
   return Math.min(100, Math.round((b.current_cents * 100) / b.target_cents))
 }
 
+function formatSignedCents(cents: number): string {
+  const sign = cents > 0 ? '+' : cents < 0 ? '-' : ''
+  return `${sign}¥${formatCents(Math.abs(cents))}`
+}
+
 function renderChart(): void {
   if (!chartEl.value || !overview.value) return
   if (!chartInstance) {
     chartInstance = echarts.init(chartEl.value)
+    chartInstance.getZr().on('click', (params) => {
+      if (!params.target) {
+        chartInstance?.dispatchAction({ type: 'hideTip' })
+      }
+    })
   }
   const rows = overview.value.l2_metrics
   chartInstance.setOption({
     tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
-    legend: { data: ['当前占比(%)', '目标占比(%)'], bottom: 0 },
-    grid: { left: 88, right: 20, top: 12, bottom: 32 },
-    xAxis: { type: 'value', axisLabel: { formatter: '{value}%' } },
+    legend: { data: ['当前占比(%)', '目标占比(%)'], top: 0, textStyle: { fontSize: 11 } },
+    grid: { left: 112, right: 20, top: 34, bottom: 24 },
+    xAxis: { type: 'value', axisLabel: { formatter: '{value}%', fontSize: 10 } },
     yAxis: {
       type: 'category',
       data: rows.map((r) => r.name),
       inverse: true,
+      axisLabel: { fontSize: 11 },
     },
     series: [
       {
@@ -164,14 +194,25 @@ function renderChart(): void {
   })
 }
 
+function handleOutsideTap(evt: Event): void {
+  const target = evt.target as Node | null
+  if (target && chartEl.value && !chartEl.value.contains(target)) {
+    chartInstance?.dispatchAction({ type: 'hideTip' })
+  }
+}
+
 async function loadAll(): Promise<void> {
   loading.value = true
   try {
     const [ov, dca] = await Promise.all([fetchInvestOverview(), listDcaSchedules()])
     overview.value = ov
     dcaSchedules.value = dca
-    if (ov.funds.length > 0 && dcaFundId.value === null) {
-      dcaFundId.value = ov.funds[0].id
+    if (ov.funds.length > 0) {
+      if (dcaFundId.value === null) dcaFundId.value = ov.funds[0].id
+      if (ruleFundId.value === null) ruleFundId.value = ov.funds[0].id
+    }
+    if (ov.l2_metrics.length > 0 && newFundGroupId.value === null) {
+      newFundGroupId.value = ov.l2_metrics[0].group_id
     }
     const map: Record<number, string> = {}
     for (const f of ov.funds) {
@@ -411,6 +452,70 @@ async function handleSaveFundLimit(): Promise<void> {
   }
 }
 
+async function handleCreateFund(): Promise<void> {
+  if (newFundGroupId.value === null) return
+  const code = newFundCode.value.trim()
+  const name = newFundName.value.trim()
+  if (code.length < 4 || !name) {
+    showFailToast('请填写正确的基金代码与名称')
+    return
+  }
+  const rawLimit = newFundLimitYuan.value.trim()
+  const limitCents = rawLimit ? Math.round(Number(rawLimit) * 100) : null
+  try {
+    await createFund({
+      group_id: newFundGroupId.value,
+      fund_code: code,
+      fund_name: name,
+      daily_purchase_limit_cents: limitCents,
+    })
+    newFundCode.value = ''
+    newFundName.value = ''
+    newFundLimitYuan.value = ''
+    showAddFundSheet.value = false
+    showSuccessToast('已添加基金并尝试拉取净值')
+    await loadAll()
+  } catch {
+    showFailToast('新增基金失败')
+  }
+}
+
+async function handleCreateRule(): Promise<void> {
+  if (ruleFundId.value === null) {
+    showFailToast('请选择基金')
+    return
+  }
+  const pct = Number(ruleTriggerPct.value)
+  const valNum = Number(ruleActionVal.value)
+  if (!Number.isFinite(pct) || pct <= 0 || !Number.isFinite(valNum) || valNum <= 0) {
+    showFailToast('请输入大于 0 的阈值和动作数值')
+    return
+  }
+  const actionValue =
+    ruleActionMode.value === 'PERCENT' ? Math.round(valNum) : Math.round(valNum * 100)
+  try {
+    await createStrategyRule({
+      fund_id: ruleFundId.value,
+      rule_type: ruleType.value,
+      trigger_return_bp: Math.round(pct * 100),
+      action_mode: ruleActionMode.value,
+      action_value: actionValue,
+      note: ruleNote.value.trim(),
+    })
+    ruleNote.value = ''
+    showRuleSheet.value = false
+    showSuccessToast('已新增策略规则')
+    await loadAll()
+  } catch {
+    showFailToast('新增规则失败')
+  }
+}
+
+async function handleDeleteRule(id: number): Promise<void> {
+  await deleteStrategyRule(id)
+  await loadAll()
+}
+
 onMounted(() => {
   void loadAll()
 })
@@ -422,7 +527,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="invest-page">
+  <div class="invest-page" @click="handleOutsideTap">
     <van-nav-bar title="资产配置与再平衡">
       <template #right>
         <van-button size="mini" type="primary" :loading="syncing" @click="handleSyncNav">
@@ -438,6 +543,16 @@ onBeforeUnmount(() => {
           <div>
             <div class="muted">投资主仓总市值</div>
             <div class="aum-value">¥{{ formatCents(overview.total_active_aum_cents) }}</div>
+            <div class="small">
+              累计成本 ¥{{ formatCents(overview.total_cost_cents) }} · 浮盈
+              <span
+                :class="
+                  overview.total_unrealized_pnl_cents >= 0 ? 'pnl-up' : 'pnl-down'
+                "
+              >
+                {{ formatSignedCents(overview.total_unrealized_pnl_cents) }}
+              </span>
+            </div>
             <div v-if="overview.legacy_ignored_aum_cents > 0" class="muted small">
               已隔离遗留小仓：¥{{ formatCents(overview.legacy_ignored_aum_cents) }}
             </div>
@@ -462,7 +577,7 @@ onBeforeUnmount(() => {
 
         <div class="action-row">
           <van-button size="small" type="primary" plain @click="showEvalSheet = true">
-            发钱了 · 算怎么买
+            自定义试算
           </van-button>
           <van-button size="small" plain @click="showReconcileSheet = true">
             截图/手动校准
@@ -532,6 +647,11 @@ onBeforeUnmount(() => {
             :title="`底层 AI 穿透敞口 ${formatBp(overview.ai_penetration_bp)} · 基金明细`"
             name="funds"
           >
+            <div class="mb-8">
+              <van-button size="mini" type="primary" plain @click="showAddFundSheet = true">
+                + 新增基金（自动同步净值算浮亏）
+              </van-button>
+            </div>
             <div v-for="f in overview.funds" :key="f.id" class="fund-row">
               <div class="fund-info">
                 <div class="fund-title">
@@ -539,14 +659,19 @@ onBeforeUnmount(() => {
                   <van-tag v-if="f.status === 'LEGACY_HOLD'" type="default">遗留隔离</van-tag>
                 </div>
                 <div class="muted small">
-                  有效 ¥{{ formatCents(f.effective_value_cents) }} · 免赎回可卖
-                  ¥{{ formatCents(f.sellable_free_value_cents) }}
-                  <span v-if="f.daily_purchase_limit_cents !== null">
-                    · 日限购 ¥{{ formatCents(f.daily_purchase_limit_cents) }}
+                  有效 ¥{{ formatCents(f.effective_value_cents) }} · 成本
+                  ¥{{ formatCents(f.cost_cents) }} · 浮盈
+                  <span :class="f.unrealized_pnl_cents >= 0 ? 'pnl-up' : 'pnl-down'">
+                    {{ formatSignedCents(f.unrealized_pnl_cents) }}
+                    ({{ formatBp(f.unrealized_pnl_bp) }})
                   </span>
                 </div>
                 <div class="muted small">
-                  在途买 ¥{{ formatCents(f.pending_buy_cents) }}
+                  免赎回可卖 ¥{{ formatCents(f.sellable_free_value_cents) }} · 在途买
+                  ¥{{ formatCents(f.pending_buy_cents) }}
+                  <span v-if="f.daily_purchase_limit_cents !== null">
+                    · 日限购 ¥{{ formatCents(f.daily_purchase_limit_cents) }}
+                  </span>
                 </div>
               </div>
               <div class="fund-actions">
@@ -560,7 +685,42 @@ onBeforeUnmount(() => {
         </van-collapse>
       </div>
 
-      <!-- 3. 独立现金隔离池 & 定投计划 -->
+      <!-- 3. 自定义止盈 / 加仓策略规则 -->
+      <div class="card">
+        <div class="section-header">
+          <span class="section-title">自定义买卖 / 止盈加仓策略</span>
+          <van-button size="mini" plain type="primary" @click="showRuleSheet = true">
+            + 新增规则
+          </van-button>
+        </div>
+        <div v-if="overview.strategy_rules.length === 0" class="muted small">
+          暂无策略规则（可设置“涨超 +X% 卖出 Y%”或“跌超 -X% 加仓 Y 元”）
+        </div>
+        <div v-for="r in overview.strategy_rules" :key="r.id" class="bucket-row">
+          <div class="fund-info">
+            <div class="bucket-name">
+              <span>{{ r.fund_name }} ({{ r.fund_code }})</span>
+              <van-tag :type="r.triggered ? 'danger' : 'default'">
+                {{ r.triggered ? '已触发' : r.rule_type === 'TAKE_PROFIT' ? '止盈' : '逢低加仓' }}
+              </van-tag>
+            </div>
+            <div class="muted small">
+              {{
+                r.rule_type === 'TAKE_PROFIT'
+                  ? `涨超 +${formatBp(r.trigger_return_bp)} 卖出`
+                  : `跌超 -${formatBp(r.trigger_return_bp)} 加仓`
+              }}
+              {{ r.action_mode === 'PERCENT' ? `${r.action_value}%` : `¥${formatCents(r.action_value)}` }}
+              · {{ r.trigger_message }}
+            </div>
+          </div>
+          <van-button size="mini" plain type="danger" @click="handleDeleteRule(r.id)">
+            删除
+          </van-button>
+        </div>
+      </div>
+
+      <!-- 4. 独立现金隔离池 & 定投计划 -->
       <div class="card">
         <div class="section-header">
           <span class="section-title">独立现金隔离池（不计入投资仓）</span>
@@ -632,14 +792,14 @@ onBeforeUnmount(() => {
 
     <van-loading v-else-if="loading" class="center-loading" vertical>加载中...</van-loading>
 
-    <!-- 新增闲钱试算弹窗 -->
+    <!-- 自定义买入试算弹窗 -->
     <van-dialog
       v-model:show="showEvalSheet"
-      title="新增资金试算"
+      title="自定义买入试算"
       show-cancel-button
       @confirm="handleEvaluate"
     >
-      <van-field v-model="evalAmountYuan" type="number" label="新增金额(元)" placeholder="例如 2000" />
+      <van-field v-model="evalAmountYuan" type="number" label="投入金额(元)" placeholder="例如 2000" />
     </van-dialog>
 
     <!-- 截图/手动校准弹窗 -->
@@ -733,6 +893,58 @@ onBeforeUnmount(() => {
       </div>
     </van-dialog>
 
+    <!-- 新增基金弹窗 -->
+    <van-dialog
+      v-model:show="showAddFundSheet"
+      title="新增基金（自动算浮亏）"
+      show-cancel-button
+      @confirm="handleCreateFund"
+    >
+      <div class="dialog-pad">
+        <div class="small muted mb-4">所属配置分组</div>
+        <select v-model="newFundGroupId" class="native-select mb-8">
+          <option v-for="g in overview?.l2_metrics ?? []" :key="g.group_id" :value="g.group_id">
+            {{ g.name }}
+          </option>
+        </select>
+        <van-field v-model="newFundCode" label="基金代码" placeholder="如 110011" />
+        <van-field v-model="newFundName" label="基金名称" placeholder="如 易方达中小盘" />
+        <van-field v-model="newFundLimitYuan" type="number" label="日限购(元)" placeholder="留空不限" />
+      </div>
+    </van-dialog>
+
+    <!-- 新增止盈/加仓策略规则弹窗 -->
+    <van-dialog
+      v-model:show="showRuleSheet"
+      title="新增自定义策略规则"
+      show-cancel-button
+      @confirm="handleCreateRule"
+    >
+      <div class="dialog-pad">
+        <div class="small muted mb-4">选择基金</div>
+        <select v-model="ruleFundId" class="native-select mb-8">
+          <option v-for="f in overview?.funds ?? []" :key="f.id" :value="f.id">
+            {{ f.fund_name }} ({{ f.fund_code }})
+          </option>
+        </select>
+        <van-radio-group v-model="ruleType" direction="horizontal" class="mb-8">
+          <van-radio name="TAKE_PROFIT">涨超止盈</van-radio>
+          <van-radio name="BUY_DIP">跌超加仓</van-radio>
+        </van-radio-group>
+        <van-field v-model="ruleTriggerPct" type="number" label="触发幅度(%)" placeholder="如 15" />
+        <van-radio-group v-model="ruleActionMode" direction="horizontal" class="mb-8">
+          <van-radio name="PERCENT">按仓位比例(%)</van-radio>
+          <van-radio name="FIXED_CENTS">固定金额(元)</van-radio>
+        </van-radio-group>
+        <van-field
+          v-model="ruleActionVal"
+          type="number"
+          :label="ruleActionMode === 'PERCENT' ? '比例(%)' : '金额(元)'"
+        />
+        <van-field v-model="ruleNote" label="备注" placeholder="可选" />
+      </div>
+    </van-dialog>
+
     <!-- 修改基金单日限购额弹窗 -->
     <van-dialog
       v-model:show="showFundLimitSheet"
@@ -781,6 +993,14 @@ onBeforeUnmount(() => {
   font-size: 24px;
   font-weight: 700;
   margin: 4px 0;
+}
+.pnl-up {
+  color: #ee0a24;
+  font-weight: 600;
+}
+.pnl-down {
+  color: #07c160;
+  font-weight: 600;
 }
 .summary-text {
   font-size: 13px;
@@ -872,7 +1092,7 @@ onBeforeUnmount(() => {
 }
 .chart-box {
   width: 100%;
-  height: 240px;
+  height: 260px;
 }
 .muted {
   color: #969799;

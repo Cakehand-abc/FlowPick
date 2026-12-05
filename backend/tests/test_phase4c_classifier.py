@@ -155,7 +155,7 @@ async def test_llm_tool_calling_two_stage_and_fallback(
             return {"category_name": "OTHER_OR_NEW", "confidence": 0.4, "reason": "精品咖啡"}
         return {
             "action": "propose_new_category",
-            "category_name": "咖啡",
+            "category_name": "精品手冲",
             "icon_key": "food",
             "confidence": 0.9,
             "reason": "高频咖啡消费",
@@ -176,12 +176,12 @@ async def test_llm_tool_calling_two_stage_and_fallback(
         )
     ).json()
     assert p_b["classification_source"] == "llm_escalated"
-    assert p_b["suggested_new_category_name"] == "咖啡"
+    assert p_b["suggested_new_category_name"] == "精品手冲"
     assert p_b["suggested_new_category_icon"] == "food"
 
     # Category not created yet
     cats_before = (await async_client.get("/api/v1/categories", headers=headers)).json()
-    assert not any(c["name"] == "咖啡" for c in cats_before)
+    assert not any(c["name"] == "精品手冲" for c in cats_before)
 
     # Confirm with create_new_category=True
     c_b = await async_client.post(
@@ -190,7 +190,7 @@ async def test_llm_tool_calling_two_stage_and_fallback(
         json={"account_id": acc["id"], "create_new_category": True},
     )
     assert c_b.status_code == 200
-    assert c_b.json()["category_name"] == "咖啡"
+    assert c_b.json()["category_name"] == "精品手冲"
 
     # Case C: llm_first mode + LLM failure graceful fallback
     monkeypatch.setattr(settings, "CLASSIFIER_MODE", "llm_first")
@@ -213,7 +213,7 @@ async def test_llm_tool_calling_two_stage_and_fallback(
         )
     ).json()
     assert p_c["classification_source"] == "builtin_keyword"
-    assert p_c["suggested_category_name"] == "咖啡零食"
+    assert p_c["suggested_category_name"] == "咖啡"
 
 
 async def test_ccb_real_notification_and_generic_merchant_guard(

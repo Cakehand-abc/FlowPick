@@ -73,6 +73,34 @@ class InvestFundOut(BaseModel):
     sellable_free_value_cents: int
     pending_buy_cents: int
     pending_sell_cents: int
+    cost_cents: int = 0
+    unrealized_pnl_cents: int = 0
+    unrealized_pnl_bp: int = 0
+
+
+class StrategyRuleCreate(BaseModel):
+    fund_id: int
+    rule_type: Literal["TAKE_PROFIT", "BUY_DIP"]
+    trigger_return_bp: int = Field(gt=0, le=100000)
+    action_mode: Literal["PERCENT", "FIXED_CENTS"]
+    action_value: int = Field(gt=0, le=9_999_999_999)
+    note: str = Field(default="", max_length=200)
+
+
+class StrategyRuleOut(BaseModel):
+    id: int
+    fund_id: int
+    fund_code: str
+    fund_name: str
+    rule_type: str
+    trigger_return_bp: int
+    action_mode: str
+    action_value: int
+    note: str
+    is_active: bool
+    current_return_bp: int = 0
+    triggered: bool = False
+    trigger_message: str = ""
 
 
 class InvestFundCreate(BaseModel):
@@ -224,10 +252,13 @@ class InvestOverviewOut(BaseModel):
     config: InvestConfigOut
     total_active_aum_cents: int
     legacy_ignored_aum_cents: int
+    total_cost_cents: int = 0
+    total_unrealized_pnl_cents: int = 0
     ai_penetration_bp: int
     recent_failed_dca_count: int
     l1_metrics: list[L1MetricOut]
     l2_metrics: list[L2MetricOut]
     funds: list[InvestFundOut]
     cash_buckets: list[CashBucketOut]
+    strategy_rules: list[StrategyRuleOut] = Field(default_factory=list)
     default_plan: RebalancePlanOut

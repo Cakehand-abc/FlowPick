@@ -33,6 +33,7 @@ export interface PaymentNotificationPlugin {
     body: string
     notificationId: number
   }): Promise<{ sent: boolean }>
+  getDeviceId(): Promise<{ deviceId: string }>
   addListener(
     eventName: 'paymentCaptured',
     listenerFunc: (event: CapturedPaymentEvent) => void,
@@ -115,6 +116,18 @@ export const paymentBridge = {
     }
     const res = await NativePaymentBridge.showBudgetNotification(options)
     return res.sent
+  },
+
+  async getDeviceId(): Promise<string> {
+    if (!this.isNativeAndroid()) {
+      return ''
+    }
+    try {
+      const res = await NativePaymentBridge.getDeviceId()
+      return res.deviceId ?? ''
+    } catch {
+      return ''
+    }
   },
 
   getBgUploadEnabled(): boolean {

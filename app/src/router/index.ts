@@ -52,6 +52,7 @@ export const router = createRouter({
 })
 
 let handlerRegistered = false
+let deviceLoginAttempted = false
 
 router.beforeEach(async (to) => {
   const authStore = useAuthStore()
@@ -66,6 +67,11 @@ router.beforeEach(async (to) => {
   }
 
   authStore.syncTokenFromStorage()
+
+  if (!authStore.isAuthenticated && !deviceLoginAttempted) {
+    deviceLoginAttempted = true
+    await authStore.tryDeviceLogin()
+  }
 
   if (to.meta.public) {
     if (to.name === 'login' && authStore.isAuthenticated) {

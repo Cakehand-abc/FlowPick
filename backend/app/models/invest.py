@@ -294,3 +294,67 @@ class InvestCashBucket(Base, TimestampMixin):
         nullable=False,
         server_default=text("''"),
     )
+
+
+class TrustedDevice(Base, TimestampMixin):
+    """Trusted mobile device IDs allowed to auto-login without password."""
+
+    __tablename__ = "trusted_devices"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    device_id: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    label: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        server_default=text("'Android'"),
+    )
+
+
+class InvestStrategyRule(Base, TimestampMixin):
+    """Per-fund custom take-profit / buy-the-dip threshold rules."""
+
+    __tablename__ = "invest_strategy_rules"
+    __table_args__ = (
+        CheckConstraint(
+            "rule_type IN ('TAKE_PROFIT', 'BUY_DIP')",
+            name="ck_invest_strategy_rule_type",
+        ),
+        CheckConstraint(
+            "action_mode IN ('PERCENT', 'FIXED_CENTS')",
+            name="ck_invest_strategy_action_mode",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    fund_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("invest_funds.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    rule_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    trigger_return_bp: Mapped[int] = mapped_column(Integer, nullable=False)
+    action_mode: Mapped[str] = mapped_column(String(24), nullable=False)
+    action_value: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    note: Mapped[str] = mapped_column(
+        String(200),
+        nullable=False,
+        server_default=text("''"),
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        server_default=text("true"),
+    )

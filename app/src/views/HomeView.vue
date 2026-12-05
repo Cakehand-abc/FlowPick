@@ -5,6 +5,7 @@ import { showConfirmDialog, showToast } from 'vant'
 
 import { fetchBudgetsApi, upsertBudgetApi, type BudgetProgressOut } from '@/api/analytics'
 import type { TransactionItem, TransactionType } from '@/api/bookkeeping'
+import { fetchInvestOverview } from '@/api/invest'
 import { fetchPendingListApi } from '@/api/pending'
 import { useAuthStore } from '@/stores/auth'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
@@ -23,6 +24,18 @@ const pendingCount = ref<number>(0)
 const showFailedPopup = ref(false)
 const editingCatBudget = ref<BudgetProgressOut | null>(null)
 const quickLimitInput = ref('')
+const investAumCents = ref(0)
+const investPnlCents = ref(0)
+
+async function loadInvestSummary(): Promise<void> {
+  try {
+    const ov = await fetchInvestOverview()
+    investAumCents.value = ov.total_active_aum_cents + ov.legacy_ignored_aum_cents
+    investPnlCents.value = ov.total_unrealized_pnl_cents
+  } catch {
+    // ignore invest load errors on home
+  }
+}
 
 async function loadBudgetBar(): Promise<void> {
   try {
@@ -220,7 +233,12 @@ async function handleDelete(tx: TransactionItem): Promise<void> {
 
 onMounted(async () => {
   try {
-    await Promise.all([store.loadAll(), loadBudgetBar(), loadPendingCount()])
+    await Promise.all([
+      store.loadAll(),
+      loadBudgetBar(),
+      loadPendingCount(),
+      loadInvestSummary(),
+    ])
   } catch {
     showToast('拉取账务数据失败，请检查后端连接')
   }
@@ -238,13 +256,16 @@ onMounted(async () => {
     <div class="summary-card">
       <div class="summary-top">
         <span>日常账本 · {{ authStore.me?.username ?? '离线模式' }}</span>
-        <span>净资产 ¥ {{ formatCents(store.totalBalanceCents) }}</span>
+        <span>总资产(含基金) ¥ {{ formatCents(store.totalBalanceCents + investAumCents) }}</span>
       </div>
       <div class="summary-expense-label">{{ isFiltered ? '筛选结果支出' : '本月支出' }}</div>
       <div class="summary-amount">¥ {{ formatCents(store.summary.total_expense_cents) }}</div>
       <div class="summary-bottom">
-        <span>收入 ¥ {{ formatCents(store.summary.total_income_cents) }}</span>
-        <span>结余 ¥ {{ formatCents(store.summary.net_cents) }}</span>
+        <span>基金市值 ¥ {{ formatCents(investAumCents) }}</span>
+        <span>
+          基金浮盈
+          {{ investPnlCents >= 0 ? '+' : '-' }}¥{{ formatCents(Math.abs(investPnlCents)) }}
+        </span>
       </div>
     </div>
 

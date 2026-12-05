@@ -21,7 +21,8 @@ DEFAULT_ACCOUNTS: tuple[tuple[str, str], ...] = (
 
 DEFAULT_EXPENSE_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("餐饮", "food"),
-    ("咖啡零食", "coffee"),
+    ("咖啡", "coffee"),
+    ("零食", "snack"),
     ("交通", "transport"),
     ("购物", "shopping"),
     ("日用", "daily"),
@@ -88,11 +89,15 @@ async def bootstrap_owner_and_defaults(session: AsyncSession) -> User:
                 )
             )
 
-    preset_cat_count = await session.scalar(
-        select(func.count()).select_from(Category).where(Category.user_id.is_(None))
+    existing_global = set(
+        (
+            await session.execute(
+                select(Category.type, Category.name).where(Category.user_id.is_(None))
+            )
+        ).all()
     )
-    if not preset_cat_count:
-        for idx, (name, icon) in enumerate(DEFAULT_EXPENSE_CATEGORIES, start=1):
+    for idx, (name, icon) in enumerate(DEFAULT_EXPENSE_CATEGORIES, start=1):
+        if ("expense", name) not in existing_global:
             session.add(
                 Category(
                     user_id=None,
@@ -102,7 +107,8 @@ async def bootstrap_owner_and_defaults(session: AsyncSession) -> User:
                     sort_order=idx,
                 )
             )
-        for idx, (name, icon) in enumerate(DEFAULT_INCOME_CATEGORIES, start=1):
+    for idx, (name, icon) in enumerate(DEFAULT_INCOME_CATEGORIES, start=1):
+        if ("income", name) not in existing_global:
             session.add(
                 Category(
                     user_id=None,
@@ -118,18 +124,37 @@ async def bootstrap_owner_and_defaults(session: AsyncSession) -> User:
         select(Category).where(
             Category.user_id.is_(None),
             Category.type == "expense",
-            Category.name == "咖啡零食",
+            Category.name == "咖啡",
         )
     )
     if coffee_cat is None:
         coffee_cat = Category(
             user_id=None,
             type="expense",
-            name="咖啡零食",
+            name="咖啡",
             icon="coffee",
             sort_order=2,
         )
         session.add(coffee_cat)
+        await session.flush()
+
+    snack_cat = await session.scalar(
+        select(Category).where(
+            Category.user_id.is_(None),
+            Category.type == "expense",
+            Category.name == "零食",
+        )
+    )
+    if snack_cat is None:
+        session.add(
+            Category(
+                user_id=None,
+                type="expense",
+                name="零食",
+                icon="snack",
+                sort_order=3,
+            )
+        )
         await session.flush()
 
     existing_coffee_budget = await session.scalar(
