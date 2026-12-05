@@ -56,7 +56,11 @@ from app.services.invest import (
     seed_default_invest_portfolio,
 )
 from app.services.invest.dca_sync import handle_dca_webhook, run_dca_prebooking
-from app.services.invest.nav_sync import settle_pending_lots, sync_active_fund_navs
+from app.services.invest.nav_sync import (
+    settle_pending_lots,
+    sync_active_fund_navs,
+    sync_single_fund_nav,
+)
 from app.services.invest.reconcile import (
     build_reconcile_diffs,
     commit_reconcile,
@@ -355,26 +359,31 @@ async def get_invest_overview(
         confirmed_cost = sum(
             (lt.amount_cents * lt.remaining_shares_1e2) // lt.shares_1e2
             for lt in f_lots
-            if lt.status == "CONFIRMED" and lt.shares_1e2 > 0
+            if lt.status == "CONFIRMED" and (lt.shares_1e2 or 0) > 0
         )
         cost_cents = confirmed_cost + pending_buy
         nav_1e4, nav_date = nav_info.get(f.fund_code, (10000, None))
         fv = fund_val_by_id.get(f.id)
-        eff_val = fv.effective_value_cents if fv else 0
-        free_val = fv.sellable_free_value_cents if fv else 0
+        if fv is not None:
+            eff_val = fv.effective_value_cents
+            free_val = fv.sellable_free_value_cents
+        else:
+            confirmed_cents = (confirmed_shares * nav_1e4) // 10000
+            eff_val = max(0, confirmed_cents + pending_buy - pending_sell)
+            free_val = 0
         pnl_cents = eff_val - cost_cents
         pnl_bp = (pnl_cents * 10000) // cost_cents if cost_cents > 0 else 0
-        total_cost_cents += cost_cents
-        total_pnl_cents += pnl_cents
-        pnl_bp_by_fund[f.id] = (cost_cents, pnl_bp)
         if f.status == "ACTIVE":
+            total_cost_cents += cost_cents
+            total_pnl_cents += pnl_cents
             ai_weighted_sum += eff_val * f.ai_exposure_bp
+        pnl_bp_by_fund[f.id] = (cost_cents, pnl_bp)
 
         funds_out.append(
             InvestFundOut(
                 id=f.id,
                 group_id=f.group_id,
-                group_code=group_code_by_id.get(f.group_id, ""),
+                group_code=group_code_by_id.get(f.group_id, "") if f.group_id else "",
                 fund_code=f.fund_code,
                 fund_name=f.fund_name,
                 buy_fee_bp=f.buy_fee_bp,
@@ -568,13 +577,19 @@ async def create_fund(
     db: DbDep,
     current_user: UserDep,
 ) -> dict:
-    group = await db.scalar(
-        select(InvestGroup).where(
-            InvestGroup.id == payload.group_id, InvestGroup.user_id == current_user.id
+    if payload.status == "ACTIVE" and payload.group_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="活跃基金必须指定所属分组",
         )
-    )
-    if group is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
+    if payload.group_id is not None:
+        group = await db.scalar(
+            select(InvestGroup).where(
+                InvestGroup.id == payload.group_id, InvestGroup.user_id == current_user.id
+            )
+        )
+        if group is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Group not found")
     fund = InvestFund(
         user_id=current_user.id,
         group_id=payload.group_id,
@@ -591,7 +606,7 @@ async def create_fund(
     await db.commit()
     await db.refresh(fund)
     try:
-        await sync_active_fund_navs(db)
+        await sync_single_fund_nav(db, fund.fund_code)
     except Exception:
         pass
     return {"id": fund.id, "fund_code": fund.fund_code, "fund_name": fund.fund_name}
@@ -653,6 +668,55 @@ def _build_strategy_rule_out(
     )
 
 
+async def _compute_strategy_fund_metrics(
+    db: AsyncSession,
+    user_id: int,
+    funds: list[InvestFund],
+) -> dict[int, tuple[int, int]]:
+    if not funds:
+        return {}
+    fund_ids = [f.id for f in funds]
+    fund_codes = list({f.fund_code for f in funds})
+    lots = (
+        await db.scalars(
+            select(InvestLot).where(InvestLot.user_id == user_id, InvestLot.fund_id.in_(fund_ids))
+        )
+    ).all()
+    nav_by_code: dict[str, int] = {}
+    if fund_codes:
+        nav_rows = (
+            await db.execute(
+                select(InvestNavHistory.fund_code, InvestNavHistory.nav_1e4)
+                .distinct(InvestNavHistory.fund_code)
+                .where(InvestNavHistory.fund_code.in_(fund_codes))
+                .order_by(InvestNavHistory.fund_code, InvestNavHistory.nav_date.desc())
+            )
+        ).all()
+        for code, nav_1e4 in nav_rows:
+            nav_by_code[code] = int(nav_1e4)
+    metrics: dict[int, tuple[int, int]] = {}
+    for f in funds:
+        f_lots = [lt for lt in lots if lt.fund_id == f.id]
+        confirmed_shares = sum(
+            lt.remaining_shares_1e2 for lt in f_lots if lt.status == "CONFIRMED"
+        )
+        pending_buy = sum(
+            lt.amount_cents for lt in f_lots if lt.status in ("PENDING_BUY", "DEDUCTED")
+        )
+        pending_sell = sum(lt.amount_cents for lt in f_lots if lt.status == "PENDING_SELL")
+        confirmed_cost = sum(
+            (lt.amount_cents * lt.remaining_shares_1e2) // lt.shares_1e2
+            for lt in f_lots
+            if lt.status == "CONFIRMED" and (lt.shares_1e2 or 0) > 0
+        )
+        cost_cents = confirmed_cost + pending_buy
+        nav_1e4 = nav_by_code.get(f.fund_code, 10000)
+        eff_val = max(0, (confirmed_shares * nav_1e4) // 10000 + pending_buy - pending_sell)
+        pnl_bp = ((eff_val - cost_cents) * 10000) // cost_cents if cost_cents > 0 else 0
+        metrics[f.id] = (cost_cents, pnl_bp)
+    return metrics
+
+
 @router.get("/strategy-rules", response_model=list[StrategyRuleOut])
 async def list_strategy_rules(
     db: DbDep,
@@ -665,11 +729,20 @@ async def list_strategy_rules(
             .order_by(InvestStrategyRule.id.asc())
         )
     ).all()
-    funds = (
-        await db.scalars(select(InvestFund).where(InvestFund.user_id == current_user.id))
-    ).all()
+    funds = list(
+        (await db.scalars(select(InvestFund).where(InvestFund.user_id == current_user.id))).all()
+    )
     fund_map = {f.id: f for f in funds}
-    return [_build_strategy_rule_out(r, fund_map.get(r.fund_id), 0, 0) for r in rules]
+    metrics = await _compute_strategy_fund_metrics(db, current_user.id, funds)
+    return [
+        _build_strategy_rule_out(
+            r,
+            fund_map.get(r.fund_id),
+            metrics.get(r.fund_id, (0, 0))[0],
+            metrics.get(r.fund_id, (0, 0))[1],
+        )
+        for r in rules
+    ]
 
 
 @router.post(
@@ -707,7 +780,9 @@ async def create_strategy_rule(
     db.add(rule)
     await db.commit()
     await db.refresh(rule)
-    return _build_strategy_rule_out(rule, fund, 0, 0)
+    metrics = await _compute_strategy_fund_metrics(db, current_user.id, [fund])
+    cost_cents, cur_bp = metrics.get(fund.id, (0, 0))
+    return _build_strategy_rule_out(rule, fund, cost_cents, cur_bp)
 
 
 @router.delete("/strategy-rules/{rule_id}", status_code=status.HTTP_204_NO_CONTENT)

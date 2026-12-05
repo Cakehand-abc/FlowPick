@@ -56,7 +56,7 @@ class L2MetricOut(BaseModel):
 
 class InvestFundOut(BaseModel):
     id: int
-    group_id: int
+    group_id: int | None
     group_code: str
     fund_code: str
     fund_name: str
@@ -104,7 +104,7 @@ class StrategyRuleOut(BaseModel):
 
 
 class InvestFundCreate(BaseModel):
-    group_id: int
+    group_id: int | None = None
     fund_code: str = Field(min_length=4, max_length=16)
     fund_name: str = Field(min_length=1, max_length=100)
     buy_fee_bp: int = Field(default=12, ge=0, le=500)
@@ -238,6 +238,7 @@ class ReconcileScreenshotResponse(BaseModel):
 class ReconcileCommitItem(BaseModel):
     fund_id: int
     actual_shares_1e2: int = Field(ge=0)
+    actual_cost_cents: int | None = Field(default=None, ge=0)
 
 
 class ReconcileCommitRequest(BaseModel):

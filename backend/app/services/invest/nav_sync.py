@@ -74,6 +74,46 @@ class NavFetcher:
         return records[0] if records else None
 
 
+async def _upsert_nav_records(
+    db: AsyncSession,
+    recs: list[NavRecord],
+    now_utc: datetime,
+) -> None:
+    for rec in recs:
+        stmt = (
+            pg_insert(InvestNavHistory)
+            .values(
+                fund_code=rec.fund_code,
+                nav_date=rec.nav_date,
+                nav_1e4=rec.nav_1e4,
+                fetched_at=now_utc,
+            )
+            .on_conflict_do_update(
+                index_elements=["fund_code", "nav_date"],
+                set_={"nav_1e4": rec.nav_1e4, "fetched_at": now_utc},
+            )
+        )
+        await db.execute(stmt)
+
+
+async def sync_single_fund_nav(
+    db: AsyncSession,
+    fund_code: str,
+    fetcher: NavFetcher | None = None,
+) -> int:
+    """Fetch and upsert recent NAV history for a single fund code."""
+    nav_fetcher = fetcher or NavFetcher()
+    recs = await nav_fetcher.fetch_recent(fund_code, page_size=10)
+    if not recs:
+        latest = await nav_fetcher.fetch_latest(fund_code)
+        recs = [latest] if latest is not None else []
+    if not recs:
+        return 0
+    await _upsert_nav_records(db, recs, datetime.now(UTC))
+    await db.commit()
+    return len(recs)
+
+
 async def sync_active_fund_navs(
     db: AsyncSession,
     fetcher: NavFetcher | None = None,
@@ -113,21 +153,7 @@ async def sync_active_fund_navs(
         if not recs:
             failed.append(code)
             continue
-        for rec in recs:
-            stmt = (
-                pg_insert(InvestNavHistory)
-                .values(
-                    fund_code=rec.fund_code,
-                    nav_date=rec.nav_date,
-                    nav_1e4=rec.nav_1e4,
-                    fetched_at=now_utc,
-                )
-                .on_conflict_do_update(
-                    index_elements=["fund_code", "nav_date"],
-                    set_={"nav_1e4": rec.nav_1e4, "fetched_at": now_utc},
-                )
-            )
-            await db.execute(stmt)
+        await _upsert_nav_records(db, recs, now_utc)
         synced += 1
 
     if synced > 0:

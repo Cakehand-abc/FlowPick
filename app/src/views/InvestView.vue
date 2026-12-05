@@ -29,6 +29,7 @@ import {
   type RebalancePlan,
   type ReconcileDiffItem,
 } from '@/api/invest'
+import { notifyStrategyAlerts } from '@/utils/budgetAlerts'
 
 const loading = ref(false)
 const syncing = ref(false)
@@ -46,6 +47,7 @@ const showReconcileSheet = ref(false)
 const reconciling = ref(false)
 const reconcileDiffs = ref<ReconcileDiffItem[]>([])
 const manualSharesMap = ref<Record<number, string>>({})
+const manualCostMap = ref<Record<number, string>>({})
 
 // Cash bucket modal
 const showBucketSheet = ref(false)
@@ -215,10 +217,14 @@ async function loadAll(): Promise<void> {
       newFundGroupId.value = ov.l2_metrics[0].group_id
     }
     const map: Record<number, string> = {}
+    const costMap: Record<number, string> = {}
     for (const f of ov.funds) {
       map[f.id] = (f.confirmed_shares_1e2 / 100).toFixed(2)
+      costMap[f.id] = ''
     }
     manualSharesMap.value = map
+    manualCostMap.value = costMap
+    void notifyStrategyAlerts(ov.strategy_rules)
     await nextTick()
     renderChart()
   } catch (err) {
@@ -305,16 +311,27 @@ async function handleScreenshotChange(evt: Event): Promise<void> {
 
 async function handleCommitReconcile(): Promise<void> {
   if (!overview.value) return
-  const items: { fund_id: number; actual_shares_1e2: number }[] = []
+  const items: { fund_id: number; actual_shares_1e2: number; actual_cost_cents?: number | null }[] = []
   for (const f of overview.value.funds) {
     const val = Number(manualSharesMap.value[f.id] ?? '')
     if (!Number.isFinite(val) || val < 0) {
       showFailToast(`${f.fund_name} 份额无效`)
       return
     }
+    const costText = (manualCostMap.value[f.id] ?? '').trim()
+    let actualCostCents: number | null = null
+    if (costText !== '') {
+      const costVal = Number(costText)
+      if (!Number.isFinite(costVal) || costVal < 0) {
+        showFailToast(`${f.fund_name} 持仓成本无效`)
+        return
+      }
+      actualCostCents = Math.round(costVal * 100)
+    }
     items.push({
       fund_id: f.id,
       actual_shares_1e2: Math.round(val * 100),
+      actual_cost_cents: actualCostCents,
     })
   }
   try {
@@ -657,6 +674,7 @@ onBeforeUnmount(() => {
                 <div class="fund-title">
                   {{ f.fund_name }} ({{ f.fund_code }})
                   <van-tag v-if="f.status === 'LEGACY_HOLD'" type="default">遗留隔离</van-tag>
+                  <van-tag v-if="!f.latest_nav_date" type="warning" plain>待同步净值</van-tag>
                 </div>
                 <div class="muted small">
                   有效 ¥{{ formatCents(f.effective_value_cents) }} · 成本
@@ -829,6 +847,12 @@ onBeforeUnmount(() => {
               type="number"
               label="实际份额"
               placeholder="0.00"
+            />
+            <van-field
+              v-model="manualCostMap[f.id]"
+              type="number"
+              label="新增成本(元)"
+              placeholder="留空按最新净值自动估算"
             />
           </div>
         </div>

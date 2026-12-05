@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.constants import SHANGHAI_TZ
-from app.models.invest import InvestFund, InvestLot
+from app.models.invest import InvestFund, InvestLot, InvestNavHistory
 from app.schemas.invest import ReconcileCommitItem, ReconcileDiffItem
 
 
@@ -198,16 +198,28 @@ async def commit_reconcile(
             continue
 
         if diff > 0:
+            latest_nav = await db.scalar(
+                select(InvestNavHistory.nav_1e4)
+                .where(InvestNavHistory.fund_code == fund.fund_code)
+                .order_by(InvestNavHistory.nav_date.desc())
+                .limit(1)
+            )
+            nav_used = int(latest_nav) if latest_nav is not None and latest_nav > 0 else 10000
+            lot_cost_cents = (
+                item.actual_cost_cents
+                if item.actual_cost_cents is not None
+                else (diff * nav_used) // 10000
+            )
             db.add(
                 InvestLot(
                     user_id=user_id,
                     fund_id=fund.id,
                     source="CALIBRATION",
                     trade_date=today_sh - timedelta(days=fund.free_redemption_days),
-                    amount_cents=0,
+                    amount_cents=lot_cost_cents,
                     shares_1e2=diff,
                     remaining_shares_1e2=diff,
-                    nav_1e4=None,
+                    nav_1e4=nav_used,
                     status="CONFIRMED",
                 )
             )

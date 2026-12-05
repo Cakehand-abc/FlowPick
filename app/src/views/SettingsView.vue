@@ -12,6 +12,7 @@ import { useBookkeepingStore } from '@/stores/bookkeeping'
 import { notifyBudgetAlerts } from '@/utils/budgetAlerts'
 
 const router = useRouter()
+const isDev = import.meta.env.DEV
 const appStore = useAppStore()
 const authStore = useAuthStore()
 const bookkeepingStore = useBookkeepingStore()
@@ -176,6 +177,7 @@ async function handleLogout(): Promise<void> {
         </template>
       </van-cell>
       <van-cell
+        v-if="isDev"
         title="模拟微信支付通知（测试 ±5 分钟合并）"
         is-link
         @click="handleMockWechatNotify"
@@ -187,6 +189,7 @@ async function handleLogout(): Promise<void> {
         @click="handleRequestPostNotify"
       />
       <van-cell
+        v-if="isDev"
         title="测试系统通知栏预警（演示数据）"
         is-link
         @click="handleTestBudgetAlert"

@@ -19,6 +19,7 @@ import { resolveCategoryIcon } from '@/utils/icons'
 import { formatCents } from '@/utils/money'
 
 const router = useRouter()
+const isDev = import.meta.env.DEV
 const store = useBookkeepingStore()
 
 const items = ref<PendingTransactionItem[]>([])
@@ -192,7 +193,7 @@ onMounted(async () => {
       >
         立即同步邮箱
       </van-button>
-      <van-button size="small" plain type="primary" round @click="showMockPopup = true">
+      <van-button v-if="isDev" size="small" plain type="primary" round @click="showMockPopup = true">
         模拟银行邮件测试
       </van-button>
     </div>

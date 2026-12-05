@@ -31,7 +31,7 @@ export interface L2Metric {
 
 export interface InvestFundItem {
   id: number
-  group_id: number
+  group_id: number | null
   group_code: string
   fund_code: string
   fund_name: string
@@ -181,7 +181,7 @@ export async function syncInvestNav(): Promise<{
   settled_buy_count: number
   settled_sell_count: number
 }> {
-  const { data } = await http.post('/api/v1/invest/sync/nav')
+  const { data } = await http.post('/api/v1/invest/sync/nav', undefined, { timeout: 25000 })
   return data
 }
 
@@ -230,12 +230,13 @@ export async function reconcileScreenshot(file: File): Promise<{ diffs: Reconcil
   const { data } = await http.postForm<{ diffs: ReconcileDiffItem[] }>(
     '/api/v1/invest/reconcile/screenshot',
     form,
+    { timeout: 45000 },
   )
   return data
 }
 
 export async function commitReconcile(
-  items: { fund_id: number; actual_shares_1e2: number }[],
+  items: { fund_id: number; actual_shares_1e2: number; actual_cost_cents?: number | null }[],
 ): Promise<{ adjusted_count: number }> {
   const { data } = await http.post<{ adjusted_count: number }>(
     '/api/v1/invest/reconcile/commit',
@@ -288,12 +289,12 @@ export async function deleteCashBucket(id: number): Promise<void> {
 }
 
 export async function createFund(payload: {
-  group_id: number
+  group_id: number | null
   fund_code: string
   fund_name: string
   daily_purchase_limit_cents?: number | null
 }): Promise<void> {
-  await http.post('/api/v1/invest/funds', payload)
+  await http.post('/api/v1/invest/funds', payload, { timeout: 25000 })
 }
 
 export async function createStrategyRule(payload: {
