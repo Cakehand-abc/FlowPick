@@ -400,8 +400,15 @@ async def test_fund_pnl_and_strategy_rule_trigger(
 async def test_v21_milestones_dca_suggest_and_legacy_pnl_isolation(
     async_client: AsyncClient,
     db_session,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Milestones, DCA suggester & LEGACY_HOLD isolation from main portfolio cost/PnL."""
+
+    async def _noop_sync(*_args, **_kwargs) -> int:
+        return 0
+
+    monkeypatch.setattr("app.api.v1.invest.sync_single_fund_nav", _noop_sync)
+
     user = User(username="v21_user", password_hash="hashed", display_name="V21")
     db_session.add(user)
     await db_session.commit()
@@ -415,8 +422,8 @@ async def test_v21_milestones_dca_suggest_and_legacy_pnl_isolation(
         headers=headers,
         json={
             "group_id": None,
-            "fund_code": "090010",
-            "fund_name": "大成标普500等权重",
+            "fund_code": "999001",
+            "fund_name": "测试遗留隔离基金",
             "status": "LEGACY_HOLD",
         },
     )
