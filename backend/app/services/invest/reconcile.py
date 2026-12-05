@@ -210,12 +210,14 @@ async def commit_reconcile(
                 if item.actual_cost_cents is not None
                 else (diff * nav_used) // 10000
             )
+            calib_date = today_sh - timedelta(days=fund.free_redemption_days)
             db.add(
                 InvestLot(
                     user_id=user_id,
                     fund_id=fund.id,
                     source="CALIBRATION",
-                    trade_date=today_sh - timedelta(days=fund.free_redemption_days),
+                    trade_date=calib_date,
+                    confirm_date=calib_date,
                     amount_cents=lot_cost_cents,
                     shares_1e2=diff,
                     remaining_shares_1e2=diff,

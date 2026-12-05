@@ -394,3 +394,76 @@ async def test_fund_pnl_and_strategy_rule_trigger(
         f"/api/v1/invest/strategy-rules/{rule_id}", headers=headers
     )
     assert del_resp.status_code == 204
+
+
+@pytest.mark.asyncio
+async def test_v21_milestones_dca_suggest_and_legacy_pnl_isolation(
+    async_client: AsyncClient,
+    db_session,
+) -> None:
+    """Milestones, DCA suggester & LEGACY_HOLD isolation from main portfolio cost/PnL."""
+    user = User(username="v21_user", password_hash="hashed", display_name="V21")
+    db_session.add(user)
+    await db_session.commit()
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+
+    # Initialize seed and create a LEGACY_HOLD fund with confirmed cost=10,000, NAV=1.0000
+    ov0 = await async_client.get("/api/v1/invest/overview", headers=headers)
+    assert ov0.status_code == 200
+    leg_resp = await async_client.post(
+        "/api/v1/invest/funds",
+        headers=headers,
+        json={
+            "group_id": None,
+            "fund_code": "090010",
+            "fund_name": "大成标普500等权重",
+            "status": "LEGACY_HOLD",
+        },
+    )
+    assert leg_resp.status_code == 201
+    leg_id = leg_resp.json()["id"]
+
+    db_session.add(
+        InvestLot(
+            user_id=user.id,
+            fund_id=leg_id,
+            source="MANUAL",
+            trade_date=date(2026, 1, 1),
+            confirm_date=date(2026, 1, 2),
+            amount_cents=10_000,
+            shares_1e2=10_000,
+            remaining_shares_1e2=10_000,
+            nav_1e4=10000,
+            status="CONFIRMED",
+        )
+    )
+    await db_session.commit()
+
+    ov1 = await async_client.get("/api/v1/invest/overview", headers=headers)
+    assert ov1.status_code == 200
+    d1 = ov1.json()
+    assert d1["legacy_ignored_aum_cents"] == 10_000
+    assert d1["total_active_aum_cents"] == 0
+    assert d1["total_cost_cents"] == 0
+    assert d1["total_unrealized_pnl_cents"] == 0
+
+    m_resp = await async_client.post(
+        "/api/v1/invest/milestones/simulate",
+        headers=headers,
+        json={"annual_return_bp": 720, "monthly_contribution_cents": 200_000},
+    )
+    assert m_resp.status_code == 200
+    m_data = m_resp.json()
+    assert len(m_data["items"]) == 4
+    assert m_data["items"][0]["months_needed"] > 0
+    assert m_data["items"][0]["compound_gain_cents"] > 0
+
+    s_resp = await async_client.post(
+        "/api/v1/invest/dca-schedules/suggest",
+        headers=headers,
+        json={"monthly_budget_cents": 300_000},
+    )
+    assert s_resp.status_code == 200
+    s_data = s_resp.json()
+    assert len(s_data["items"]) >= 6
+    assert any("QDII" in w for w in s_data["warnings"])

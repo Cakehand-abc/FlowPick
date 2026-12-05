@@ -19,7 +19,7 @@ class ValuationProvider:
     def compute_fund_valuation(
         *,
         fund_id: int,
-        group_id: int,
+        group_id: int | None,
         fund_code: str,
         fund_name: str,
         annual_fee_bp: int,
@@ -58,6 +58,7 @@ class ValuationProvider:
         cfg_row = await db.scalar(select(InvestConfig).where(InvestConfig.user_id == user_id))
         config = (
             InvestConfigData(
+                cold_start_min_aum_cents=cfg_row.cold_start_min_aum_cents,
                 rebalance_min_aum_cents=cfg_row.rebalance_min_aum_cents,
                 weight_deviation_bp=cfg_row.weight_deviation_bp,
                 min_trade_amount_cents=cfg_row.min_trade_amount_cents,
@@ -106,12 +107,13 @@ class ValuationProvider:
             confirmed_shares = sum(
                 lt.remaining_shares_1e2 for lt in f_lots if lt.status == "CONFIRMED"
             )
-            free_cutoff = as_of_date - timedelta(days=f.free_redemption_days)
-            free_shares = sum(
-                lt.remaining_shares_1e2
-                for lt in f_lots
-                if lt.status == "CONFIRMED" and lt.trade_date <= free_cutoff
-            )
+            free_shares = 0
+            for lt in f_lots:
+                if lt.status != "CONFIRMED" or lt.remaining_shares_1e2 <= 0:
+                    continue
+                eff_confirm = lt.confirm_date or (lt.trade_date + timedelta(days=f.settle_days))
+                if (as_of_date - eff_confirm).days >= f.free_redemption_days:
+                    free_shares += lt.remaining_shares_1e2
             pending_buy = sum(
                 lt.amount_cents for lt in f_lots if lt.status in {"PENDING_BUY", "DEDUCTED"}
             )
@@ -134,7 +136,7 @@ class ValuationProvider:
             )
             if fv.status == "LEGACY_HOLD":
                 legacy_aum += fv.effective_value_cents
-            elif f.group_id in funds_by_group:
+            elif f.group_id is not None and f.group_id in funds_by_group:
                 funds_by_group[f.group_id].append(fv)
 
         group_vals = tuple(

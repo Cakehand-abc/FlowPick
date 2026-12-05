@@ -33,9 +33,8 @@ class DcaWebhookResult:
     alert_body: str | None = None
 
 
-def _matches_monthly_schedule(schedule_days: list[int], target_date: date) -> bool:
-    """Check if any scheduled day in target_date's month (or prev month) rolls onto target_date."""
-    # Check current month and previous month (for end-of-month holidays rolling into next month)
+def _monthly_nominal_date(schedule_days: list[int], target_date: date) -> date | None:
+    """Return nominal date in target_date's month (or prev month) rolling onto target_date."""
     candidates: list[tuple[int, int]] = [(target_date.year, target_date.month)]
     if target_date.month == 1:
         candidates.append((target_date.year - 1, 12))
@@ -50,8 +49,23 @@ def _matches_monthly_schedule(schedule_days: list[int], target_date: date) -> bo
             clamped = min(day_num, last_dom)
             base_d = date(year, month, clamped)
             if next_trading_day(base_d) == target_date:
-                return True
-    return False
+                return base_d
+    return None
+
+
+def _biweekly_nominal_date(anchor_date: date | None, target_date: date) -> date | None:
+    """Return biweekly nominal date d_k = anchor_date + 14k rolling onto target_date."""
+    if anchor_date is None or target_date < anchor_date:
+        return None
+    days_since = (target_date - anchor_date).days
+    k_max = days_since // 14
+    for k in (k_max, k_max - 1):
+        if k < 0:
+            continue
+        nominal = anchor_date + timedelta(days=14 * k)
+        if next_trading_day(nominal) == target_date:
+            return nominal
+    return None
 
 
 async def run_dca_prebooking(
@@ -84,23 +98,35 @@ async def run_dca_prebooking(
     skipped_existing = 0
 
     for sched, fund in rows:
-        due = False
+        nominal_d: date | None = None
         if sched.frequency == "TRADING_DAILY":
-            due = True
+            nominal_d = target_date
+        elif sched.frequency == "BIWEEKLY":
+            nominal_d = _biweekly_nominal_date(sched.anchor_date, target_date)
         elif sched.frequency == "MONTHLY_DAYS":
-            due = _matches_monthly_schedule(sched.schedule_days or [], target_date)
+            nominal_d = _monthly_nominal_date(sched.schedule_days or [], target_date)
 
-        if not due:
+        if nominal_d is None:
             continue
 
         existing = await db.scalar(
             select(InvestLot.id).where(
                 InvestLot.user_id == sched.user_id,
-                InvestLot.fund_id == fund.id,
+                InvestLot.schedule_id == sched.id,
+                InvestLot.nominal_date == nominal_d,
                 InvestLot.source == "DCA_AUTO",
-                InvestLot.trade_date == target_date,
             )
         )
+        if existing is None:
+            existing = await db.scalar(
+                select(InvestLot.id).where(
+                    InvestLot.user_id == sched.user_id,
+                    InvestLot.fund_id == fund.id,
+                    InvestLot.source == "DCA_AUTO",
+                    InvestLot.schedule_id.is_(None),
+                    InvestLot.trade_date == target_date,
+                )
+            )
         if existing is not None:
             skipped_existing += 1
             continue
@@ -109,7 +135,9 @@ async def run_dca_prebooking(
             InvestLot(
                 user_id=sched.user_id,
                 fund_id=fund.id,
+                schedule_id=sched.id,
                 source="DCA_AUTO",
+                nominal_date=nominal_d,
                 trade_date=target_date,
                 amount_cents=sched.amount_cents,
                 shares_1e2=0,

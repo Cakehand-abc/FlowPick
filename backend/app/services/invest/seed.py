@@ -12,14 +12,14 @@ DEFAULT_GROUPS: tuple[tuple[str, str, str, int, int], ...] = (
     ("BOND", "BOND", "纯债基金", 1000, 6),
 )
 
-DEFAULT_FUNDS: tuple[tuple[str, str, str, int, int, int | None, int, int], ...] = (
-    ("US_SP500", "017641", "摩根标普500指数(QDII)A", 12, 50, 1000, 7, 3500),
-    ("US_NDX100", "019172", "摩根纳斯达克100指数(QDII)A", 12, 50, 1000, 7, 6000),
-    ("US_NDX100", "016452", "南方纳斯达克100指数(QDII)A", 12, 50, 1000, 7, 6000),
-    ("CN_CSI300", "000311", "景顺长城沪深300指数增强A", 10, 50, None, 7, 1500),
-    ("CN_DIVIDEND", "020602", "易方达红利低波ETF联接A", 10, 50, None, 7, 0),
-    ("GOLD", "008701", "华夏黄金ETF联接A", 10, 50, None, 7, 0),
-    ("BOND", "005623", "广发中债1-3年农发债A", 5, 25, None, 30, 0),
+DEFAULT_FUNDS: tuple[tuple[str, str, str, int, int, int | None, int, int, int], ...] = (
+    ("US_SP500", "017641", "摩根标普500指数(QDII)A", 12, 50, 1000, 7, 3500, 2),
+    ("US_NDX100", "019172", "摩根纳斯达克100指数(QDII)A", 12, 50, 1000, 7, 6000, 2),
+    ("US_NDX100", "016452", "南方纳斯达克100指数(QDII)A", 12, 50, 1000, 7, 6000, 2),
+    ("CN_CSI300", "000311", "景顺长城沪深300指数增强A", 10, 50, None, 7, 1500, 1),
+    ("CN_DIVIDEND", "020602", "易方达红利低波ETF联接A", 10, 50, None, 7, 0, 1),
+    ("GOLD", "008701", "华夏黄金ETF联接A", 10, 50, None, 7, 0, 1),
+    ("BOND", "005623", "广发中债1-3年农发债A", 5, 25, None, 30, 0, 1),
 )
 
 
@@ -62,6 +62,7 @@ async def seed_default_invest_portfolio(db: AsyncSession, user_id: int) -> None:
             limit_cents,
             free_days,
             ai_bp,
+            settle_days,
         ) in DEFAULT_FUNDS:
             grp = groups_by_code.get(grp_code)
             if grp is None:
@@ -78,6 +79,7 @@ async def seed_default_invest_portfolio(db: AsyncSession, user_id: int) -> None:
                     annual_fee_bp=ann_bp,
                     daily_purchase_limit_cents=limit_cents,
                     free_redemption_days=free_days,
+                    settle_days=settle_days,
                     ai_exposure_bp=ai_bp,
                     status="ACTIVE",
                 )

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import httpx
@@ -212,6 +212,7 @@ async def settle_pending_lots(
             lot.shares_1e2 = shares_1e2
             lot.remaining_shares_1e2 = shares_1e2
             lot.nav_1e4 = nav_1e4
+            lot.confirm_date = lot.trade_date + timedelta(days=fund.settle_days)
             lot.status = "CONFIRMED"
             settled_buy += 1
         elif lot.status == "PENDING_SELL":
@@ -238,7 +239,8 @@ async def settle_pending_lots(
             lot.shares_1e2 = (lot.amount_cents * 10000) // nav_1e4
             lot.remaining_shares_1e2 = 0
             lot.nav_1e4 = nav_1e4
-            lot.status = "CONFIRMED"
+            lot.confirm_date = lot.trade_date + timedelta(days=fund.settle_days)
+            lot.status = "SETTLED_SELL"
             settled_sell += 1
 
     if settled_buy > 0 or settled_sell > 0:

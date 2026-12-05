@@ -494,6 +494,39 @@ def test_tc07b_zero_sell_short_circuit_redirects_new_cash() -> None:
     assert plan.mode == "ZERO_SELL_SHORT_CIRCUIT"
     assert all(i.action == "BUY" for i in plan.instructions)
     assert sum(i.amount_cents for i in plan.instructions) + plan.park_cash_cents == 500_000
+    by_code = {i.fund_code: i.amount_cents for i in plan.instructions}
+    assert by_code["017641"] == 21_000
+    assert by_code["019172"] + by_code["016452"] == 42_000
+    assert by_code["000311"] == 288_377
+    assert by_code["020602"] == 104_258
+    assert by_code["005623"] == 44_365
+    assert plan.park_cash_cents == 0
+
+
+def test_tc08_ultra_small_cold_start_debounce() -> None:
+    """TC-08: Ultra-small AUM 58,461 (<500,000) + LEGACY_HOLD 5,088, new_cash=0 -> NO_OP."""
+    groups = _make_real_groups(
+        {
+            "US_SP500": 7_161,
+            "US_NDX100": 7_000,
+            "CN_CSI300": 30_300,
+            "CN_DIVIDEND": 14_000,
+            "GOLD": 0,
+            "BOND": 0,
+        },
+        legacy_csi_value_cents=5_088,
+    )
+    state = PortfolioState(
+        config=InvestConfigData(),
+        groups=groups,
+        total_aum_cents=58_461,
+        legacy_ignored_aum_cents=5_088,
+        is_annual_check_day=False,
+    )
+    plan = RebalanceSolver().solve(state, new_cash_cents=0)
+    InvariantVerifier().verify(state, plan)
+    assert plan.mode == "NO_OP"
+    assert plan.instructions == ()
 
 
 def test_legacy_hold_isolation() -> None:
@@ -635,6 +668,7 @@ async def test_seed_default_invest_portfolio_idempotent(db_session) -> None:
         await db_session.execute(select(InvestFund).where(InvestFund.user_id == user.id))
     ).scalars().all()
 
+    assert cfg.cold_start_min_aum_cents == 500_000
     assert cfg.rebalance_min_aum_cents == 3_000_000
     assert len(groups) == 6
     assert sum(g.target_weight_bp for g in groups) == 10_000

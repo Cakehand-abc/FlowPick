@@ -8,6 +8,7 @@ class InvariantViolationError(Exception):
 
 @dataclass(frozen=True)
 class InvestConfigData:
+    cold_start_min_aum_cents: int = 500_000
     rebalance_min_aum_cents: int = 3_000_000
     weight_deviation_bp: int = 500
     min_trade_amount_cents: int = 10_000
@@ -18,7 +19,7 @@ class InvestConfigData:
 @dataclass(frozen=True)
 class FundValuation:
     fund_id: int
-    group_id: int
+    group_id: int | None
     fund_code: str
     fund_name: str
     annual_fee_bp: int

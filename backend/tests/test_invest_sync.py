@@ -370,3 +370,45 @@ async def test_nav_sync_fetch_recent_backfills_multi_day_pending_lots(db_session
     await db_session.refresh(old_pending)
     assert old_pending.status == "CONFIRMED"
     assert old_pending.nav_1e4 == 10000
+    assert old_pending.confirm_date == date(2026, 3, 2) + timedelta(days=sp500.settle_days)
+
+
+@pytest.mark.asyncio
+async def test_biweekly_dca_schedule_holiday_rollover_and_idempotency(db_session) -> None:
+    """BIWEEKLY schedule rolls anchor 2026-01-01 -> 2026-01-05 and prebooks 2026-01-15 once."""
+    user = User(username="biweekly_u", password_hash="hashed", display_name="BW")
+    db_session.add(user)
+    await db_session.flush()
+    await seed_default_invest_portfolio(db_session, user.id)
+
+    csi = await db_session.scalar(
+        select(InvestFund).where(InvestFund.user_id == user.id, InvestFund.fund_code == "000311")
+    )
+    assert csi is not None
+    sched = InvestDcaSchedule(
+        user_id=user.id,
+        fund_id=csi.id,
+        amount_cents=25_000,
+        frequency="BIWEEKLY",
+        anchor_date=date(2026, 1, 1),
+        schedule_days=[],
+        match_keyword="沪深300",
+        is_active=True,
+    )
+    db_session.add(sched)
+    await db_session.commit()
+
+    # Anchor 2026-01-01 holiday rolls to 2026-01-05
+    r0 = await run_dca_prebooking(db_session, date(2026, 1, 5), user_id=user.id)
+    assert r0.created_count == 1
+
+    # Non-biweekly trading day 2026-01-08 -> skipped
+    r_mid = await run_dca_prebooking(db_session, date(2026, 1, 8), user_id=user.id)
+    assert r_mid.created_count == 0
+
+    # Next biweekly date 2026-01-15 -> created once, repeat idempotent
+    r1 = await run_dca_prebooking(db_session, date(2026, 1, 15), user_id=user.id)
+    r2 = await run_dca_prebooking(db_session, date(2026, 1, 15), user_id=user.id)
+    assert r1.created_count == 1
+    assert r2.created_count == 0
+    assert r2.skipped_existing_count == 1

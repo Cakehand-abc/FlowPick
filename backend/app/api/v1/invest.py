@@ -26,6 +26,9 @@ from app.schemas.invest import (
     CashBucketOut,
     CashBucketUpdate,
     ComparisonRowOut,
+    DcaSuggestItemOut,
+    DcaSuggestRequest,
+    DcaSuggestResponse,
     EvaluateRequest,
     GroupWeightsUpdate,
     InvestConfigOut,
@@ -38,6 +41,9 @@ from app.schemas.invest import (
     L1MetricOut,
     L2MetricOut,
     ManualTradeCreate,
+    MilestoneItemOut,
+    MilestoneSimulateRequest,
+    MilestoneSimulateResponse,
     RebalancePlanOut,
     ReconcileCommitRequest,
     ReconcileCommitResponse,
@@ -120,7 +126,8 @@ class SyncDcaPrebookResponse(BaseModel):
 class DcaScheduleCreate(BaseModel):
     fund_id: int
     amount_cents: int = Field(gt=0, le=9_999_999_999)
-    frequency: Literal["TRADING_DAILY", "MONTHLY_DAYS"]
+    frequency: Literal["TRADING_DAILY", "BIWEEKLY", "MONTHLY_DAYS"]
+    anchor_date: date | None = None
     schedule_days: list[int] = Field(default_factory=list)
     match_keyword: str = Field(default="", max_length=128)
     is_active: bool = True
@@ -128,7 +135,8 @@ class DcaScheduleCreate(BaseModel):
 
 class DcaScheduleUpdate(BaseModel):
     amount_cents: int | None = Field(default=None, gt=0, le=9_999_999_999)
-    frequency: Literal["TRADING_DAILY", "MONTHLY_DAYS"] | None = None
+    frequency: Literal["TRADING_DAILY", "BIWEEKLY", "MONTHLY_DAYS"] | None = None
+    anchor_date: date | None = None
     schedule_days: list[int] | None = None
     match_keyword: str | None = Field(default=None, max_length=128)
     is_active: bool | None = None
@@ -139,6 +147,7 @@ class DcaScheduleOut(BaseModel):
     fund_id: int
     amount_cents: int
     frequency: str
+    anchor_date: date | None = None
     schedule_days: list[int]
     match_keyword: str
     is_active: bool
@@ -274,7 +283,11 @@ async def get_invest_overview(
             continue
         t_bp = l1_agg[ac]["target_bp"]
         val = l1_agg[ac]["val"]
-        cur_bp = (val * 10000) // state.total_aum_cents if state.total_aum_cents > 0 else 0
+        cur_bp = (
+            (val * 10000 + state.total_aum_cents // 2) // state.total_aum_cents
+            if state.total_aum_cents > 0
+            else 0
+        )
         l1_metrics.append(
             L1MetricOut(
                 asset_class=ac,
@@ -289,7 +302,8 @@ async def get_invest_overview(
     l2_metrics: list[L2MetricOut] = []
     for g in state.groups:
         cur_bp = (
-            (g.effective_value_cents * 10000) // state.total_aum_cents
+            (g.effective_value_cents * 10000 + state.total_aum_cents // 2)
+            // state.total_aum_cents
             if state.total_aum_cents > 0
             else 0
         )
@@ -390,6 +404,7 @@ async def get_invest_overview(
                 annual_fee_bp=f.annual_fee_bp,
                 daily_purchase_limit_cents=f.daily_purchase_limit_cents,
                 free_redemption_days=f.free_redemption_days,
+                settle_days=f.settle_days,
                 ai_exposure_bp=f.ai_exposure_bp,
                 status=f.status,
                 latest_nav_1e4=nav_1e4,
@@ -446,6 +461,7 @@ async def get_invest_overview(
 
     return InvestOverviewOut(
         config=InvestConfigOut(
+            cold_start_min_aum_cents=state.config.cold_start_min_aum_cents,
             rebalance_min_aum_cents=state.config.rebalance_min_aum_cents,
             weight_deviation_bp=state.config.weight_deviation_bp,
             min_trade_amount_cents=state.config.min_trade_amount_cents,
@@ -502,6 +518,7 @@ async def update_invest_config(
     await db.commit()
     await db.refresh(cfg)
     return InvestConfigOut(
+        cold_start_min_aum_cents=cfg.cold_start_min_aum_cents,
         rebalance_min_aum_cents=cfg.rebalance_min_aum_cents,
         weight_deviation_bp=cfg.weight_deviation_bp,
         min_trade_amount_cents=cfg.min_trade_amount_cents,
@@ -564,6 +581,7 @@ async def list_funds(
             "annual_fee_bp": f.annual_fee_bp,
             "daily_purchase_limit_cents": f.daily_purchase_limit_cents,
             "free_redemption_days": f.free_redemption_days,
+            "settle_days": f.settle_days,
             "ai_exposure_bp": f.ai_exposure_bp,
             "status": f.status,
         }
@@ -599,6 +617,7 @@ async def create_fund(
         annual_fee_bp=payload.annual_fee_bp,
         daily_purchase_limit_cents=payload.daily_purchase_limit_cents,
         free_redemption_days=payload.free_redemption_days,
+        settle_days=payload.settle_days,
         ai_exposure_bp=payload.ai_exposure_bp,
         status=payload.status,
     )
@@ -823,6 +842,7 @@ async def create_manual_trade(
 
     t_date = payload.trade_date or datetime.now(SHANGHAI_TZ).date()
     nav_used: int | None = None
+    confirm_dt: date | None = None
     if payload.already_confirmed:
         latest_nav = await db.scalar(
             select(InvestNavHistory.nav_1e4)
@@ -831,8 +851,9 @@ async def create_manual_trade(
             .limit(1)
         )
         nav_used = int(latest_nav) if latest_nav is not None and latest_nav > 0 else 10000
-        lot_status = "CONFIRMED"
+        confirm_dt = t_date
         if payload.action == "BUY":
+            lot_status = "CONFIRMED"
             if payload.shares_1e2 is not None:
                 shares = payload.shares_1e2
             else:
@@ -840,6 +861,7 @@ async def create_manual_trade(
                 shares = (net_cents * 10000) // nav_used
             rem_shares = shares
         else:
+            lot_status = "SETTLED_SELL"
             shares = (
                 payload.shares_1e2
                 if payload.shares_1e2 is not None
@@ -876,6 +898,7 @@ async def create_manual_trade(
         fund_id=fund.id,
         source=payload.source,
         trade_date=t_date,
+        confirm_date=confirm_dt,
         amount_cents=payload.amount_cents,
         shares_1e2=shares,
         remaining_shares_1e2=rem_shares,
@@ -1114,12 +1137,23 @@ async def create_dca_schedule(
     )
     if fund is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fund not found")
+    if payload.frequency == "BIWEEKLY" and payload.anchor_date is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="双周定投必须指定起始基准日期 (anchor_date)",
+        )
+    if payload.frequency == "MONTHLY_DAYS" and not payload.schedule_days:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="按月定投必须指定至少一个扣款日",
+        )
 
     sched = InvestDcaSchedule(
         user_id=current_user.id,
         fund_id=payload.fund_id,
         amount_cents=payload.amount_cents,
         frequency=payload.frequency,
+        anchor_date=payload.anchor_date,
         schedule_days=payload.schedule_days,
         match_keyword=(payload.match_keyword or "").strip(),
         is_active=payload.is_active,
@@ -1150,6 +1184,16 @@ async def update_dca_schedule(
         if field == "match_keyword":
             val = (val or "").strip()
         setattr(sched, field, val)
+    if sched.frequency == "BIWEEKLY" and sched.anchor_date is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="双周定投必须指定起始基准日期 (anchor_date)",
+        )
+    if sched.frequency == "MONTHLY_DAYS" and not sched.schedule_days:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="按月定投必须指定至少一个扣款日",
+        )
     await db.commit()
     await db.refresh(sched)
     return sched
@@ -1171,3 +1215,211 @@ async def delete_dca_schedule(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Schedule not found")
     await db.delete(sched)
     await db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Phase 5 V2.1: Milestones Simulator & DCA Tier Suggester
+# ---------------------------------------------------------------------------
+
+
+def _add_months_ym(base: date, months: int) -> str:
+    total = base.year * 12 + (base.month - 1) + months
+    return f"{total // 12:04d}-{(total % 12) + 1:02d}"
+
+
+@router.post("/milestones/simulate", response_model=MilestoneSimulateResponse)
+async def simulate_milestones(
+    payload: MilestoneSimulateRequest,
+    db: DbDep,
+    current_user: UserDep,
+) -> MilestoneSimulateResponse:
+    await seed_default_invest_portfolio(db, current_user.id)
+    await db.commit()
+
+    today_sh = datetime.now(SHANGHAI_TZ).date()
+    state = await ValuationProvider().load_portfolio_state(
+        db, current_user.id, as_of_date=today_sh
+    )
+    v0 = state.total_aum_cents
+    phases = sorted(payload.contribution_phases or [], key=lambda p: p.start_month)
+
+    def _monthly_contrib(m: int) -> int:
+        amt = payload.monthly_contribution_cents
+        for ph in phases:
+            if ph.start_month <= m:
+                amt = ph.monthly_cents
+        return amt
+
+    targets = sorted(set(payload.milestones_cents))
+    hits: dict[int, tuple[int, int, int]] = {}
+    for t in targets:
+        if t <= v0:
+            hits[t] = (0, v0, v0)
+
+    v_curr = v0
+    principal = v0
+    max_months = 600
+    for m in range(1, max_months + 1):
+        if len(hits) == len(targets):
+            break
+        c_m = _monthly_contrib(m)
+        v_curr = (v_curr * (120000 + payload.annual_return_bp)) // 120000 + c_m
+        principal += c_m
+        for t in targets:
+            if t not in hits and v_curr >= t:
+                hits[t] = (m, v_curr, principal)
+
+    items: list[MilestoneItemOut] = []
+    for t in sorted(payload.milestones_cents):
+        progress_bp = min(10000, (v0 * 10000) // t) if t > 0 else 10000
+        if t in hits:
+            m_need, proj_val, princ = hits[t]
+            items.append(
+                MilestoneItemOut(
+                    target_cents=t,
+                    progress_bp=progress_bp,
+                    reached=(m_need == 0),
+                    months_needed=m_need,
+                    estimated_year_month=_add_months_ym(today_sh, m_need),
+                    projected_value_cents=proj_val,
+                    principal_cents=princ,
+                    compound_gain_cents=max(0, proj_val - princ),
+                )
+            )
+        else:
+            items.append(
+                MilestoneItemOut(
+                    target_cents=t,
+                    progress_bp=progress_bp,
+                    reached=False,
+                    months_needed=None,
+                    estimated_year_month=None,
+                    projected_value_cents=v_curr,
+                    principal_cents=principal,
+                    compound_gain_cents=max(0, v_curr - principal),
+                )
+            )
+
+    return MilestoneSimulateResponse(
+        current_aum_cents=v0,
+        annual_return_bp=payload.annual_return_bp,
+        items=items,
+    )
+
+
+@router.post("/dca-schedules/suggest", response_model=DcaSuggestResponse)
+async def suggest_dca_schedules(
+    payload: DcaSuggestRequest,
+    db: DbDep,
+    current_user: UserDep,
+) -> DcaSuggestResponse:
+    await seed_default_invest_portfolio(db, current_user.id)
+    await db.commit()
+
+    cfg = await db.scalar(select(InvestConfig).where(InvestConfig.user_id == current_user.id))
+    trading_days = cfg.monthly_trading_days if cfg is not None else 21
+    groups = (
+        await db.scalars(
+            select(InvestGroup)
+            .where(InvestGroup.user_id == current_user.id)
+            .order_by(InvestGroup.sort_order.asc(), InvestGroup.id.asc())
+        )
+    ).all()
+    funds = (
+        await db.scalars(
+            select(InvestFund)
+            .where(InvestFund.user_id == current_user.id, InvestFund.status == "ACTIVE")
+            .order_by(InvestFund.annual_fee_bp.asc(), InvestFund.id.asc())
+        )
+    ).all()
+
+    funds_by_gid: dict[int, list[InvestFund]] = {g.id: [] for g in groups}
+    for f in funds:
+        if f.group_id is not None and f.group_id in funds_by_gid:
+            funds_by_gid[f.group_id].append(f)
+
+    items: list[DcaSuggestItemOut] = []
+    warnings: list[str] = []
+
+    for g in groups:
+        g_funds = funds_by_gid.get(g.id, [])
+        if not g_funds:
+            continue
+        g_budget = (payload.monthly_budget_cents * g.target_weight_bp) // 10000
+        if g_budget <= 0:
+            continue
+
+        unlimited = [f for f in g_funds if f.daily_purchase_limit_cents is None]
+        if not unlimited:
+            caps = [(f, (f.daily_purchase_limit_cents or 0) * trading_days) for f in g_funds]
+            total_cap = sum(c for _, c in caps)
+            rem = min(g_budget, total_cap)
+            for idx, (f, f_cap) in enumerate(caps):
+                if rem <= 0 or (f.daily_purchase_limit_cents or 0) <= 0:
+                    break
+                target_slice = rem if idx == len(caps) - 1 else (rem * f_cap) // max(1, total_cap)
+                raw_daily = min(f.daily_purchase_limit_cents or 0, target_slice // trading_days)
+                daily_amt = (raw_daily // 100) * 100
+                if daily_amt == 0 and raw_daily > 0:
+                    daily_amt = raw_daily
+                if daily_amt > 0:
+                    monthly_eq = daily_amt * trading_days
+                    rem -= monthly_eq
+                    items.append(
+                        DcaSuggestItemOut(
+                            fund_id=f.id,
+                            fund_code=f.fund_code,
+                            fund_name=f.fund_name,
+                            group_code=g.code,
+                            recommended_frequency="TRADING_DAILY",
+                            suggested_amount_cents=daily_amt,
+                            monthly_equivalent_cents=monthly_eq,
+                            note=(
+                                f"受限购约束，按每日 ¥{daily_amt / 100:.2f}"
+                                f" × {trading_days} 交易日"
+                            ),
+                        )
+                    )
+            if g_budget > total_cap:
+                overflow = g_budget - total_cap
+                warnings.append(
+                    f"{g.name} ({g.code}) 目标月投 ¥{g_budget / 100:.2f} 超出当前 QDII "
+                    f"月限额 ¥{total_cap / 100:.2f}（溢出 ¥{overflow / 100:.2f}/月），"
+                    "建议增开同指数基金或切换直销 I 类份额"
+                )
+        else:
+            chosen = unlimited[0]
+            if g.asset_class == "BOND":
+                amt = max(100, (g_budget // 100) * 100)
+                items.append(
+                    DcaSuggestItemOut(
+                        fund_id=chosen.id,
+                        fund_code=chosen.fund_code,
+                        fund_name=chosen.fund_name,
+                        group_code=g.code,
+                        recommended_frequency="MONTHLY_DAYS",
+                        suggested_amount_cents=amt,
+                        monthly_equivalent_cents=amt,
+                        note="建议每月固定 19 号扣款 1 次",
+                    )
+                )
+            else:
+                per_exec = max(100, ((g_budget // 2) // 100) * 100)
+                items.append(
+                    DcaSuggestItemOut(
+                        fund_id=chosen.id,
+                        fund_code=chosen.fund_code,
+                        fund_name=chosen.fund_name,
+                        group_code=g.code,
+                        recommended_frequency="BIWEEKLY",
+                        suggested_amount_cents=per_exec,
+                        monthly_equivalent_cents=per_exec * 2,
+                        note="建议每两周周四扣款（约每月 2 次）",
+                    )
+                )
+
+    return DcaSuggestResponse(
+        monthly_budget_cents=payload.monthly_budget_cents,
+        items=items,
+        warnings=warnings,
+    )

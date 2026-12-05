@@ -1,6 +1,7 @@
 import { apiClient as http } from './client'
 
 export interface InvestConfig {
+  cold_start_min_aum_cents: number
   rebalance_min_aum_cents: number
   weight_deviation_bp: number
   min_trade_amount_cents: number
@@ -39,6 +40,7 @@ export interface InvestFundItem {
   annual_fee_bp: number
   daily_purchase_limit_cents: number | null
   free_redemption_days: number
+  settle_days: number
   ai_exposure_bp: number
   status: 'ACTIVE' | 'LEGACY_HOLD'
   latest_nav_1e4: number
@@ -120,10 +122,45 @@ export interface DcaScheduleItem {
   id: number
   fund_id: number
   amount_cents: number
-  frequency: 'TRADING_DAILY' | 'MONTHLY_DAYS'
+  frequency: 'TRADING_DAILY' | 'BIWEEKLY' | 'MONTHLY_DAYS'
+  anchor_date: string | null
   schedule_days: number[]
   match_keyword: string
   is_active: boolean
+}
+
+export interface MilestoneItem {
+  target_cents: number
+  progress_bp: number
+  reached: boolean
+  months_needed: number | null
+  estimated_year_month: string | null
+  projected_value_cents: number
+  principal_cents: number
+  compound_gain_cents: number
+}
+
+export interface MilestoneSimulateResponse {
+  current_aum_cents: number
+  annual_return_bp: number
+  items: MilestoneItem[]
+}
+
+export interface DcaSuggestItem {
+  fund_id: number
+  fund_code: string
+  fund_name: string
+  group_code: string
+  recommended_frequency: 'TRADING_DAILY' | 'BIWEEKLY' | 'MONTHLY_DAYS'
+  suggested_amount_cents: number
+  monthly_equivalent_cents: number
+  note: string
+}
+
+export interface DcaSuggestResponse {
+  monthly_budget_cents: number
+  items: DcaSuggestItem[]
+  warnings: string[]
 }
 
 export interface InvestOverview {
@@ -253,11 +290,34 @@ export async function listDcaSchedules(): Promise<DcaScheduleItem[]> {
 export async function createDcaSchedule(payload: {
   fund_id: number
   amount_cents: number
-  frequency: 'TRADING_DAILY' | 'MONTHLY_DAYS'
+  frequency: 'TRADING_DAILY' | 'BIWEEKLY' | 'MONTHLY_DAYS'
+  anchor_date?: string | null
   schedule_days: number[]
   match_keyword?: string
 }): Promise<DcaScheduleItem> {
   const { data } = await http.post<DcaScheduleItem>('/api/v1/invest/dca-schedules', payload)
+  return data
+}
+
+export async function simulateMilestones(payload: {
+  annual_return_bp: number
+  monthly_contribution_cents: number
+  milestones_cents?: number[]
+}): Promise<MilestoneSimulateResponse> {
+  const { data } = await http.post<MilestoneSimulateResponse>(
+    '/api/v1/invest/milestones/simulate',
+    payload,
+  )
+  return data
+}
+
+export async function suggestDcaSchedules(
+  monthlyBudgetCents: number,
+): Promise<DcaSuggestResponse> {
+  const { data } = await http.post<DcaSuggestResponse>(
+    '/api/v1/invest/dca-schedules/suggest',
+    { monthly_budget_cents: monthlyBudgetCents },
+  )
   return data
 }
 

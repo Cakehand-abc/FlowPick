@@ -7,6 +7,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     UniqueConstraint,
@@ -29,6 +30,11 @@ class InvestConfig(Base, TimestampMixin):
         BigInteger,
         ForeignKey("users.id", ondelete="CASCADE"),
         primary_key=True,
+    )
+    cold_start_min_aum_cents: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        server_default=text("500000"),
     )
     rebalance_min_aum_cents: Mapped[int] = mapped_column(
         BigInteger,
@@ -110,10 +116,10 @@ class InvestFund(Base, TimestampMixin):
         index=True,
         nullable=False,
     )
-    group_id: Mapped[int] = mapped_column(
+    group_id: Mapped[int | None] = mapped_column(
         BigInteger,
         ForeignKey("invest_groups.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
     )
     account_id: Mapped[str] = mapped_column(
         String(32),
@@ -143,6 +149,11 @@ class InvestFund(Base, TimestampMixin):
         nullable=False,
         server_default=text("7"),
     )
+    settle_days: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("1"),
+    )
     status: Mapped[str] = mapped_column(
         String(16),
         nullable=False,
@@ -161,7 +172,7 @@ class InvestDcaSchedule(Base, TimestampMixin):
     __tablename__ = "invest_dca_schedules"
     __table_args__ = (
         CheckConstraint(
-            "frequency IN ('TRADING_DAILY', 'MONTHLY_DAYS')",
+            "frequency IN ('TRADING_DAILY', 'BIWEEKLY', 'MONTHLY_DAYS')",
             name="ck_invest_dca_frequency",
         ),
     )
@@ -180,6 +191,7 @@ class InvestDcaSchedule(Base, TimestampMixin):
     )
     amount_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
     frequency: Mapped[str] = mapped_column(String(24), nullable=False)
+    anchor_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     schedule_days: Mapped[list[int]] = mapped_column(
         JSONB,
         nullable=False,
@@ -207,8 +219,21 @@ class InvestLot(Base):
             name="ck_invest_lots_source",
         ),
         CheckConstraint(
-            "status IN ('PENDING_BUY', 'DEDUCTED', 'CONFIRMED', 'FAILED', 'PENDING_SELL')",
+            "status IN ("
+            "'PENDING_BUY', 'DEDUCTED', 'CONFIRMED', "
+            "'FAILED', 'PENDING_SELL', 'SETTLED_SELL'"
+            ")",
             name="ck_invest_lots_status",
+        ),
+        Index(
+            "uq_invest_lots_dca_auto",
+            "user_id",
+            "schedule_id",
+            "nominal_date",
+            unique=True,
+            postgresql_where=text(
+                "source = 'DCA_AUTO' AND schedule_id IS NOT NULL AND nominal_date IS NOT NULL"
+            ),
         ),
     )
 
@@ -225,9 +250,16 @@ class InvestLot(Base):
         index=True,
         nullable=False,
     )
+    schedule_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("invest_dca_schedules.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     source: Mapped[str] = mapped_column(String(24), nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False)
+    nominal_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    confirm_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     amount_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
     shares_1e2: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     remaining_shares_1e2: Mapped[int] = mapped_column(

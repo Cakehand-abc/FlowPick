@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 
 
 class InvestConfigOut(BaseModel):
+    cold_start_min_aum_cents: int
     rebalance_min_aum_cents: int
     weight_deviation_bp: int
     min_trade_amount_cents: int
@@ -17,6 +18,7 @@ class InvestConfigOut(BaseModel):
 
 
 class InvestConfigUpdate(BaseModel):
+    cold_start_min_aum_cents: int | None = Field(default=None, ge=0, le=9_999_999_999)
     rebalance_min_aum_cents: int | None = Field(default=None, ge=0, le=9_999_999_999)
     weight_deviation_bp: int | None = Field(default=None, ge=50, le=5000)
     min_trade_amount_cents: int | None = Field(default=None, ge=100, le=100_000_000)
@@ -64,6 +66,7 @@ class InvestFundOut(BaseModel):
     annual_fee_bp: int
     daily_purchase_limit_cents: int | None
     free_redemption_days: int
+    settle_days: int = 1
     ai_exposure_bp: int
     status: str
     latest_nav_1e4: int
@@ -111,6 +114,7 @@ class InvestFundCreate(BaseModel):
     annual_fee_bp: int = Field(default=50, ge=0, le=500)
     daily_purchase_limit_cents: int | None = Field(default=None, ge=100, le=9_999_999_999)
     free_redemption_days: int = Field(default=7, ge=0, le=3650)
+    settle_days: int = Field(default=1, ge=0, le=30)
     ai_exposure_bp: int = Field(default=0, ge=0, le=10000)
     status: Literal["ACTIVE", "LEGACY_HOLD"] = "ACTIVE"
 
@@ -121,6 +125,7 @@ class InvestFundUpdate(BaseModel):
     annual_fee_bp: int | None = Field(default=None, ge=0, le=500)
     daily_purchase_limit_cents: int | None = Field(default=None, ge=100, le=9_999_999_999)
     free_redemption_days: int | None = Field(default=None, ge=0, le=3650)
+    settle_days: int | None = Field(default=None, ge=0, le=30)
     ai_exposure_bp: int | None = Field(default=None, ge=0, le=10000)
     status: Literal["ACTIVE", "LEGACY_HOLD"] | None = None
 
@@ -263,3 +268,57 @@ class InvestOverviewOut(BaseModel):
     cash_buckets: list[CashBucketOut]
     strategy_rules: list[StrategyRuleOut] = Field(default_factory=list)
     default_plan: RebalancePlanOut
+
+
+class MilestoneContributionPhase(BaseModel):
+    start_month: int = Field(ge=1, le=600)
+    monthly_cents: int = Field(ge=0, le=9_999_999_999)
+
+
+class MilestoneSimulateRequest(BaseModel):
+    milestones_cents: list[int] = Field(
+        default=[20_000_000, 50_000_000, 80_000_000, 200_000_000],
+        min_length=1,
+        max_length=12,
+    )
+    annual_return_bp: int = Field(default=720, ge=0, le=5000)
+    monthly_contribution_cents: int = Field(default=200_000, ge=0, le=9_999_999_999)
+    contribution_phases: list[MilestoneContributionPhase] | None = None
+
+
+class MilestoneItemOut(BaseModel):
+    target_cents: int
+    progress_bp: int
+    reached: bool
+    months_needed: int | None
+    estimated_year_month: str | None
+    projected_value_cents: int
+    principal_cents: int
+    compound_gain_cents: int
+
+
+class MilestoneSimulateResponse(BaseModel):
+    current_aum_cents: int
+    annual_return_bp: int
+    items: list[MilestoneItemOut]
+
+
+class DcaSuggestRequest(BaseModel):
+    monthly_budget_cents: int = Field(ge=10_000, le=9_999_999_999)
+
+
+class DcaSuggestItemOut(BaseModel):
+    fund_id: int
+    fund_code: str
+    fund_name: str
+    group_code: str
+    recommended_frequency: Literal["TRADING_DAILY", "BIWEEKLY", "MONTHLY_DAYS"]
+    suggested_amount_cents: int
+    monthly_equivalent_cents: int
+    note: str
+
+
+class DcaSuggestResponse(BaseModel):
+    monthly_budget_cents: int
+    items: list[DcaSuggestItemOut]
+    warnings: list[str]
