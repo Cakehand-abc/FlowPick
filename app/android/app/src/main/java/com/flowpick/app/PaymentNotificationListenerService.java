@@ -14,8 +14,11 @@ import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -96,6 +99,15 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
     }
 
     private void showDcaFailedNotification(String summary) {
+        showSystemNotification(
+            "招行定投扣款失败",
+            summary.isEmpty() ? "请检查银行卡余额" : summary,
+            (int) (System.currentTimeMillis() & 0x7fffffff),
+            android.R.drawable.ic_dialog_alert
+        );
+    }
+
+    private void showSystemNotification(String title, String body, int notificationId, int smallIcon) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
             && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED) {
@@ -114,12 +126,13 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
             }
         }
         NotificationCompat.Builder builder = new NotificationCompat.Builder(this, channelId)
-            .setSmallIcon(android.R.drawable.ic_dialog_alert)
-            .setContentTitle("招行定投扣款失败")
-            .setContentText(summary.isEmpty() ? "请检查银行卡余额" : summary)
+            .setSmallIcon(smallIcon)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true);
-        NotificationManagerCompat.from(this).notify((int) (System.currentTimeMillis() & 0x7fffffff), builder.build());
+        NotificationManagerCompat.from(this).notify(notificationId, builder.build());
     }
 
     private void postDcaWebhookInBackground(String eventType, String rawText, long postTimeMillis) {
@@ -314,6 +327,36 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
                 int code = conn.getResponseCode();
                 if (code >= 200 && code < 300) {
                     PaymentCaptureStore.removeByExternalId(getApplicationContext(), externalId);
+                    try (InputStream is = conn.getInputStream();
+                         ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+                        byte[] buf = new byte[1024];
+                        int n;
+                        while ((n = is.read(buf)) != -1) {
+                            baos.write(buf, 0, n);
+                        }
+                        String respText = baos.toString(StandardCharsets.UTF_8.name());
+                        JSONObject resp = new JSONObject(respText);
+                        JSONArray alerts = resp.optJSONArray("budget_alerts");
+                        if (alerts != null) {
+                            for (int i = 0; i < alerts.length(); i++) {
+                                JSONObject item = alerts.optJSONObject(i);
+                                if (item == null) {
+                                    continue;
+                                }
+                                int catId = item.optInt("category_id", 0);
+                                int threshold = item.optInt("threshold", 80);
+                                String title = item.optString("title", "FlowPick 预算提醒");
+                                String msg = item.optString("message", "");
+                                showSystemNotification(
+                                    title,
+                                    msg,
+                                    catId * 1000 + threshold,
+                                    android.R.drawable.ic_dialog_info
+                                );
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    }
                 }
             } catch (Exception ignored) {
             } finally {

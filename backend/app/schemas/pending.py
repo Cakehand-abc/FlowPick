@@ -4,6 +4,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core.constants import MAX_AMOUNT_CENTS, normalize_to_utc
+from app.schemas.budget import BudgetAlertItem
 
 PendingSource = Literal["email_imap", "android_notify", "manual_import"]
 PendingStatus = Literal["pending", "confirmed", "ignored", "merged"]
@@ -70,6 +71,7 @@ class PendingTransactionOut(BaseModel):
     classification_reason: str
     suggested_new_category_name: str | None = None
     suggested_new_category_icon: str | None = None
+    budget_alerts: list[BudgetAlertItem] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 

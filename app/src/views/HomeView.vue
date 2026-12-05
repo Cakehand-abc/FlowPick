@@ -11,6 +11,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
 import { useOfflineQueueStore } from '@/stores/offlineQueue'
 import { formatYearMonthTitle, getBudgetColor, toShanghaiDateKey } from '@/utils/formatters'
+import { notifyStrategyAlerts } from '@/utils/budgetAlerts'
 import { resolveAccountIcon, resolveCategoryIcon } from '@/utils/icons'
 import { formatCents, yuanToCents } from '@/utils/money'
 
@@ -34,6 +35,7 @@ async function loadInvestSummary(): Promise<void> {
     investAumCents.value = ov.total_active_aum_cents + ov.legacy_ignored_aum_cents
     investPnlCents.value = ov.total_unrealized_pnl_cents
     triggeredRulesCount.value = ov.strategy_rules.filter((r) => r.triggered).length
+    void notifyStrategyAlerts(ov.strategy_rules)
   } catch {
     // ignore invest load errors on home
   }

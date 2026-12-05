@@ -8,6 +8,7 @@ import { paymentBridge, type CapturedPaymentEvent } from '@/native/paymentBridge
 import { useAuthStore } from '@/stores/auth'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
 import { isRetryableNetworkError, useOfflineQueueStore } from '@/stores/offlineQueue'
+import { notifyBudgetAlerts } from '@/utils/budgetAlerts'
 
 const route = useRoute()
 const authStore = useAuthStore()
@@ -29,8 +30,9 @@ async function handleCapturedEvent(evt: CapturedPaymentEvent): Promise<void> {
     occurred_at: evt.capturedAt,
   }
   try {
-    await ingestPendingApi(payload)
+    const ingested = await ingestPendingApi(payload)
     await paymentBridge.removePendingEvent(evt.externalId)
+    void notifyBudgetAlerts(ingested.budget_alerts)
   } catch (err) {
     if (isRetryableNetworkError(err)) {
       offlineStore.enqueuePending(payload)
@@ -75,6 +77,10 @@ watch(
 onMounted(async () => {
   if (authStore.isAuthenticated) {
     void paymentBridge.syncStoredAuthConfig()
+  }
+  if (paymentBridge.isNativeAndroid() && !localStorage.getItem('flowpick_asked_post_notify')) {
+    localStorage.setItem('flowpick_asked_post_notify', '1')
+    void paymentBridge.requestPostNotificationPermission()
   }
   listenerHandle = await paymentBridge.onPaymentCaptured((evt) => {
     void handleCapturedEvent(evt)

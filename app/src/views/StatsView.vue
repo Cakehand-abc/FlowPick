@@ -13,7 +13,7 @@ import {
   type TrendMonthPoint,
 } from '@/api/analytics'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
-import { formatYearMonthTitle, getBudgetColor } from '@/utils/formatters'
+import { formatYearMonthTitle, getBudgetColor, toShanghaiDateKey } from '@/utils/formatters'
 import { resolveCategoryIcon } from '@/utils/icons'
 import { formatCents } from '@/utils/money'
 
@@ -25,6 +25,7 @@ const monthlyStats = ref<MonthlyStatsResponse | null>(null)
 const trendItems = ref<TrendMonthPoint[]>([])
 const totalBudget = ref<BudgetProgressOut | null>(null)
 const pieType = ref<'expense' | 'income'>('expense')
+const dailyMode = ref<'daily' | 'cumulative'>('daily')
 
 const pieEl = ref<HTMLElement | null>(null)
 const dailyEl = ref<HTMLElement | null>(null)
@@ -84,25 +85,70 @@ function renderDailyChart(): void {
       }
     })
   }
-  const days = monthlyStats.value.daily_series.map((d) => d.date.slice(8))
-  const expenses = monthlyStats.value.daily_series.map((d) => d.expense_cents / 100)
-  dailyChart.setOption({
-    tooltip: { trigger: 'axis' },
-    legend: { data: ['支出'], top: 0, textStyle: { fontSize: 11 } },
-    grid: { left: 40, right: 12, top: 28, bottom: 24 },
-    xAxis: { type: 'category', data: days, axisLabel: { fontSize: 10 } },
-    yAxis: { type: 'value', axisLabel: { fontSize: 10 } },
-    series: [
-      {
-        name: '支出',
-        type: 'line',
-        smooth: true,
-        areaStyle: { opacity: 0.14 },
-        data: expenses,
-        itemStyle: { color: '#ff7a45' },
+  const todayKey = toShanghaiDateKey(new Date().toISOString())
+  const currentYm = todayKey.slice(0, 7)
+  const rawSeries = monthlyStats.value.daily_series
+  const filteredSeries =
+    store.yearMonth === currentYm
+      ? rawSeries.filter((d) => d.date <= todayKey)
+      : rawSeries
+  const seriesData = filteredSeries.length > 0 ? filteredSeries : rawSeries
+
+  const days = seriesData.map((d) => `${Number(d.date.slice(8))}日`)
+  const values: number[] = []
+  let runningCents = 0
+  for (const d of seriesData) {
+    if (dailyMode.value === 'cumulative') {
+      runningCents += d.expense_cents
+      values.push(Number((runningCents / 100).toFixed(2)))
+    } else {
+      values.push(d.expense_cents / 100)
+    }
+  }
+
+  dailyChart.setOption(
+    {
+      tooltip: {
+        trigger: 'axis',
+        axisPointer: { type: 'line', lineStyle: { color: '#1677ff', type: 'dashed' } },
+        valueFormatter: (v: unknown) => `¥${Number(v ?? 0).toFixed(2)}`,
       },
-    ],
-  })
+      grid: { left: 42, right: 14, top: 16, bottom: 24 },
+      xAxis: {
+        type: 'category',
+        boundaryGap: false,
+        data: days,
+        axisLine: { lineStyle: { color: '#e5e6eb' } },
+        axisTick: { show: false },
+        axisLabel: { fontSize: 10, color: '#86909c', hideOverlap: true },
+      },
+      yAxis: {
+        type: 'value',
+        axisLabel: { fontSize: 10, color: '#86909c' },
+        splitLine: { lineStyle: { type: 'dashed', color: '#f0f2f5' } },
+      },
+      series: [
+        {
+          name: dailyMode.value === 'cumulative' ? '累计支出' : '当日支出',
+          type: 'line',
+          smooth: false,
+          showSymbol: false,
+          symbol: 'circle',
+          symbolSize: 6,
+          data: values,
+          lineStyle: { width: 2, color: '#1677ff' },
+          itemStyle: { color: '#1677ff' },
+          areaStyle: {
+            color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+              { offset: 0, color: 'rgba(22, 119, 255, 0.22)' },
+              { offset: 1, color: 'rgba(22, 119, 255, 0.01)' },
+            ]),
+          },
+        },
+      ],
+    },
+    true,
+  )
 }
 
 function renderTrendChart(): void {
@@ -198,6 +244,10 @@ function handleResize(): void {
 
 watch(pieType, () => {
   renderPieChart()
+})
+
+watch(dailyMode, () => {
+  renderDailyChart()
 })
 
 onMounted(async () => {
@@ -301,7 +351,11 @@ onBeforeUnmount(() => {
 
     <div class="card">
       <div class="card-head">
-        <span class="card-title">每日支出分布</span>
+        <span class="card-title">每日支出走势</span>
+        <van-tabs v-model:active="dailyMode" type="card" shrink>
+          <van-tab title="每日" name="daily" />
+          <van-tab title="累计" name="cumulative" />
+        </van-tabs>
       </div>
       <div ref="dailyEl" class="chart-box" />
     </div>

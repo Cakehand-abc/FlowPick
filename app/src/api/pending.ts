@@ -1,4 +1,4 @@
-import type { TransactionItem, TransactionType } from './bookkeeping'
+import type { BudgetAlertItem, TransactionItem, TransactionType } from './bookkeeping'
 import { apiClient } from './client'
 
 export type PendingSource = 'email_imap' | 'android_notify' | 'manual_import'
@@ -31,6 +31,7 @@ export interface PendingTransactionItem {
   classification_reason: string
   suggested_new_category_name: string | null
   suggested_new_category_icon: string | null
+  budget_alerts?: BudgetAlertItem[]
   created_at: string
   updated_at: string
 }

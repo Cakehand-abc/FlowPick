@@ -314,6 +314,7 @@ async def ingest_candidate(
         return await _to_pending_out(db, raced), "skipped"
     await db.refresh(pending)
 
+    budget_alerts = []
     if (
         settings.AUTO_CONFIRM_PENDING_ENABLED
         and pending.status == "pending"
@@ -351,7 +352,7 @@ async def ingest_candidate(
                     .limit(1)
                 )
         if acc_id is not None:
-            await confirm_pending(
+            confirmed_tx = await confirm_pending(
                 db,
                 user_id,
                 pending.id,
@@ -360,9 +361,12 @@ async def ingest_candidate(
                     category_id=pending.suggested_category_id,
                 ),
             )
+            budget_alerts = list(confirmed_tx.budget_alerts)
             await db.refresh(pending)
 
-    return await _to_pending_out(db, pending), "created"
+    out = await _to_pending_out(db, pending)
+    out.budget_alerts = budget_alerts
+    return out, "created"
 
 
 async def list_pending(

@@ -39,7 +39,7 @@ async function handleRequestPostNotify(): Promise<void> {
 }
 
 async function handleTestBudgetAlert(): Promise<void> {
-  await notifyBudgetAlerts([
+  const sentNative = await notifyBudgetAlerts([
     {
       ledger_id: 1,
       category_id: 2,
@@ -50,10 +50,14 @@ async function handleTestBudgetAlert(): Promise<void> {
       spent_cents: 16400,
       remaining_cents: 3600,
       usage_percent: 82.0,
-      title: '咖啡预算提醒（已用 82%）',
-      message: '本月已花 ¥164.00 / ¥200.00，剩余 ¥36.00，注意控制哦',
+      title: '[演示] 咖啡预算提醒（已用 82%）',
+      message: '示例提示：本月已花 ¥164.00 / ¥200.00，剩余 ¥36.00',
     },
   ])
+  await refreshNotifyPermission()
+  if (sentNative) {
+    showToast('已推送至手机通知栏（演示数据）')
+  }
 }
 
 async function handleToggleBgUpload(val: boolean): Promise<void> {
@@ -66,14 +70,15 @@ async function handleToggleBgUpload(val: boolean): Promise<void> {
 async function handleMockWechatNotify(): Promise<void> {
   const evt = paymentBridge.createMockEvent(2350, '楼下面馆')
   try {
-    await ingestPendingApi({
+    const res = await ingestPendingApi({
       source: 'android_notify',
       external_id: `mock-${Date.now()}`,
       raw_subject: evt.rawTitle,
       raw_text: evt.rawText,
       occurred_at: evt.capturedAt,
     })
-    showToast('已投递模拟微信支付通知至待确认池')
+    void notifyBudgetAlerts(res.budget_alerts)
+    showToast('已投递模拟微信支付通知')
   } catch {
     showToast('投递失败，请检查后端连接')
   }
@@ -182,7 +187,7 @@ async function handleLogout(): Promise<void> {
         @click="handleRequestPostNotify"
       />
       <van-cell
-        title="测试 80% 预警通知"
+        title="测试系统通知栏预警（演示数据）"
         is-link
         @click="handleTestBudgetAlert"
       />
