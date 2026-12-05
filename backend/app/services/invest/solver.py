@@ -517,7 +517,11 @@ class RebalanceSolver:
             still_overweight = _has_overweight_drift(
                 groups, after_sc, v_new, targets_bp, config.weight_deviation_bp
             )
-            if (park_sc == 0 and not still_any_drift) or (park_sc > 0 and not still_overweight):
+            if (
+                balanced_now
+                or (park_sc == 0 and not still_any_drift)
+                or (park_sc > 0 and not still_overweight)
+            ):
                 instructions = []
                 for g in groups:
                     instructions.extend(

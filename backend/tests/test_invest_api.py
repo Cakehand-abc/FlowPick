@@ -474,3 +474,42 @@ async def test_v21_milestones_dca_suggest_and_legacy_pnl_isolation(
     s_data = s_resp.json()
     assert len(s_data["items"]) >= 6
     assert any("QDII" in w for w in s_data["warnings"])
+
+
+@pytest.mark.asyncio
+async def test_legacy_fund_without_group_cannot_activate(
+    async_client: AsyncClient,
+    db_session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Enabling a LEGACY_HOLD fund with group_id=None must fail with 422."""
+
+    async def _noop_sync(*_args, **_kwargs) -> int:
+        return 0
+
+    monkeypatch.setattr("app.api.v1.invest.sync_single_fund_nav", _noop_sync)
+
+    user = User(username="orphan_leg", password_hash="hashed", display_name="Orphan")
+    db_session.add(user)
+    await db_session.commit()
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+
+    create_resp = await async_client.post(
+        "/api/v1/invest/funds",
+        headers=headers,
+        json={
+            "group_id": None,
+            "fund_code": "999002",
+            "fund_name": "无分组遗留基金",
+            "status": "LEGACY_HOLD",
+        },
+    )
+    assert create_resp.status_code == 201
+    fund_id = create_resp.json()["id"]
+
+    patch_resp = await async_client.patch(
+        f"/api/v1/invest/funds/{fund_id}",
+        headers=headers,
+        json={"status": "ACTIVE"},
+    )
+    assert patch_resp.status_code == 422

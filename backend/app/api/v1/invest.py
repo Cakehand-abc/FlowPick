@@ -645,6 +645,11 @@ async def update_fund(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fund not found")
     for field, val in payload.model_dump(exclude_unset=True).items():
         setattr(fund, field, val)
+    if fund.status == "ACTIVE" and fund.group_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="活跃基金必须绑定所属配置分组后才能启用",
+        )
     await db.commit()
     return {"id": fund.id, "status": fund.status}
 

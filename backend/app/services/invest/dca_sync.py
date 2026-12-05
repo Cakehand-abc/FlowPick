@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Literal
 
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.constants import SHANGHAI_TZ
@@ -109,30 +110,22 @@ async def run_dca_prebooking(
         if nominal_d is None:
             continue
 
-        existing = await db.scalar(
+        legacy_existing = await db.scalar(
             select(InvestLot.id).where(
                 InvestLot.user_id == sched.user_id,
-                InvestLot.schedule_id == sched.id,
-                InvestLot.nominal_date == nominal_d,
+                InvestLot.fund_id == fund.id,
                 InvestLot.source == "DCA_AUTO",
+                InvestLot.schedule_id.is_(None),
+                InvestLot.trade_date == target_date,
             )
         )
-        if existing is None:
-            existing = await db.scalar(
-                select(InvestLot.id).where(
-                    InvestLot.user_id == sched.user_id,
-                    InvestLot.fund_id == fund.id,
-                    InvestLot.source == "DCA_AUTO",
-                    InvestLot.schedule_id.is_(None),
-                    InvestLot.trade_date == target_date,
-                )
-            )
-        if existing is not None:
+        if legacy_existing is not None:
             skipped_existing += 1
             continue
 
-        db.add(
-            InvestLot(
+        insert_stmt = (
+            pg_insert(InvestLot)
+            .values(
                 user_id=sched.user_id,
                 fund_id=fund.id,
                 schedule_id=sched.id,
@@ -145,8 +138,19 @@ async def run_dca_prebooking(
                 nav_1e4=None,
                 status="PENDING_BUY",
             )
+            .on_conflict_do_nothing(
+                index_elements=["user_id", "schedule_id", "nominal_date"],
+                index_where=text(
+                    "source = 'DCA_AUTO' AND schedule_id IS NOT NULL AND nominal_date IS NOT NULL"
+                ),
+            )
+            .returning(InvestLot.id)
         )
-        created += 1
+        inserted_id = await db.scalar(insert_stmt)
+        if inserted_id is None:
+            skipped_existing += 1
+        else:
+            created += 1
 
     if created > 0:
         await db.commit()
