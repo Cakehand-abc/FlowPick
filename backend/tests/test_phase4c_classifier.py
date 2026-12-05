@@ -347,3 +347,32 @@ async def test_llm_null_confidence_and_dedup_skips_llm(
     assert r2.status_code == 200
     assert r2.json()["status"] == "merged"
     assert call_count == before_calls
+
+
+async def test_auto_confirm_pending_enabled_books_transaction(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = await _auth_headers(async_client, db_session)
+    monkeypatch.setattr(settings, "AUTO_CONFIRM_PENDING_ENABLED", True)
+    monkeypatch.setattr(settings, "AUTO_CONFIRM_MIN_CONFIDENCE", 7500)
+
+    ing = await async_client.post(
+        "/api/v1/pending/ingest",
+        headers=headers,
+        json={
+            "source": "android_notify",
+            "external_id": "auto-book-1",
+            "raw_subject": "微信支付",
+            "raw_text": "微信支付已支付18.00元 收款方瑞幸咖啡",
+            "occurred_at": "2026-11-30T15:30:00+08:00",
+        },
+    )
+    assert ing.status_code == 201
+    item = ing.json()
+    assert item["status"] == "confirmed"
+    assert item["confirmed_tx_id"] is not None
+
+    txs = (await async_client.get("/api/v1/transactions", headers=headers)).json()["items"]
+    assert any(t["id"] == item["confirmed_tx_id"] and t["amount_cents"] == 1800 for t in txs)

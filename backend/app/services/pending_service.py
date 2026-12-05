@@ -8,6 +8,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.models.account import Account
 from app.models.category import Category
 from app.models.merchant_rule import MerchantCategoryRule
@@ -312,6 +313,55 @@ async def ingest_candidate(
     if raced is not None:
         return await _to_pending_out(db, raced), "skipped"
     await db.refresh(pending)
+
+    if (
+        settings.AUTO_CONFIRM_PENDING_ENABLED
+        and pending.status == "pending"
+        and pending.type in ("expense", "income")
+        and pending.suggested_category_id is not None
+        and not pending.suggested_new_category_name
+        and pending.classification_confidence >= settings.AUTO_CONFIRM_MIN_CONFIDENCE
+    ):
+        acc_id = pending.matched_account_id
+        if acc_id is None:
+            combined_text = f"{payload.raw_subject} {payload.raw_text}"
+            inferred_type: str | None = None
+            if "微信" in combined_text:
+                inferred_type = "wechat"
+            elif "支付宝" in combined_text:
+                inferred_type = "alipay"
+            elif any(k in combined_text for k in ("银行", "卡", "银联")):
+                inferred_type = "bank"
+            if inferred_type is not None:
+                acc_id = await db.scalar(
+                    select(Account.id)
+                    .where(
+                        Account.user_id == user_id,
+                        Account.type == inferred_type,
+                        Account.is_archived.is_(False),
+                    )
+                    .order_by(Account.sort_order.asc(), Account.id.asc())
+                    .limit(1)
+                )
+            if acc_id is None:
+                acc_id = await db.scalar(
+                    select(Account.id)
+                    .where(Account.user_id == user_id, Account.is_archived.is_(False))
+                    .order_by(Account.sort_order.asc(), Account.id.asc())
+                    .limit(1)
+                )
+        if acc_id is not None:
+            await confirm_pending(
+                db,
+                user_id,
+                pending.id,
+                PendingConfirmRequest(
+                    account_id=acc_id,
+                    category_id=pending.suggested_category_id,
+                ),
+            )
+            await db.refresh(pending)
+
     return await _to_pending_out(db, pending), "created"
 
 

@@ -26,12 +26,14 @@ const editingCatBudget = ref<BudgetProgressOut | null>(null)
 const quickLimitInput = ref('')
 const investAumCents = ref(0)
 const investPnlCents = ref(0)
+const triggeredRulesCount = ref(0)
 
 async function loadInvestSummary(): Promise<void> {
   try {
     const ov = await fetchInvestOverview()
     investAumCents.value = ov.total_active_aum_cents + ov.legacy_ignored_aum_cents
     investPnlCents.value = ov.total_unrealized_pnl_cents
+    triggeredRulesCount.value = ov.strategy_rules.filter((r) => r.triggered).length
   } catch {
     // ignore invest load errors on home
   }
@@ -251,6 +253,14 @@ onMounted(async () => {
       <van-button size="mini" icon="arrow-left" round @click="handleChangeMonth(-1)" />
       <span class="month-title">{{ formattedMonthTitle }}</span>
       <van-button size="mini" icon="arrow" round @click="handleChangeMonth(1)" />
+      <van-button
+        size="mini"
+        icon="plus"
+        round
+        plain
+        aria-label="补记一笔"
+        @click="router.push('/record')"
+      />
     </div>
 
     <div class="summary-card">
@@ -312,6 +322,15 @@ onMounted(async () => {
         stroke-width="6"
         style="margin-top: 6px"
       />
+    </div>
+
+    <div
+      v-if="triggeredRulesCount > 0"
+      class="failed-banner"
+      @click="router.push('/invest')"
+    >
+      <span>有 {{ triggeredRulesCount }} 条基金止盈/加仓策略已触发</span>
+      <span>去查看 ›</span>
     </div>
 
     <div
@@ -485,10 +504,6 @@ onMounted(async () => {
         </div>
       </div>
     </van-popup>
-
-    <button type="button" class="fab-add" aria-label="记一笔" @click="router.push('/record')">
-      <van-icon name="plus" size="26" />
-    </button>
   </div>
 </template>
 

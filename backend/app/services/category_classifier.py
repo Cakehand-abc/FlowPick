@@ -164,6 +164,7 @@ async def _call_llm_tool(
                     ],
                     "tool_choice": {"type": "function", "function": {"name": tool_name}},
                     "temperature": 0,
+                    "enable_thinking": settings.LLM_ENABLE_THINKING,
                 },
             )
             resp.raise_for_status()

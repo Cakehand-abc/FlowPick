@@ -46,6 +46,10 @@ class Settings(BaseSettings):
     LLM_MODEL: str = ""
     CLASSIFIER_MODE: Literal["rules_first", "llm_first"] = "rules_first"
     LLM_CLASSIFY_TIMEOUT_SECONDS: float = 10.0
+    LLM_ENABLE_THINKING: bool = False
+    AUTO_CONFIRM_PENDING_ENABLED: bool = False
+    AUTO_CONFIRM_MIN_CONFIDENCE: int = 7500
+    WEB_DIST_DIR: str = "/opt/flowpick/web"
 
     # Phase 5B: Investment NAV sync & DCA prebooking cron
     INVEST_CRON_ENABLED: bool = False

@@ -3,9 +3,12 @@ import contextlib
 import logging
 from contextlib import asynccontextmanager
 from datetime import date, datetime
+from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.api.v1 import api_router
 from app.core.config import settings
@@ -98,6 +101,27 @@ def create_app() -> FastAPI:
     )
 
     application.include_router(api_router, prefix=settings.API_V1_PREFIX)
+
+    web_dir = Path(settings.WEB_DIST_DIR)
+    index_file = web_dir / "index.html"
+    if web_dir.is_dir() and index_file.is_file():
+        assets_dir = web_dir / "assets"
+        if assets_dir.is_dir():
+            application.mount("/assets", StaticFiles(directory=str(assets_dir)), name="web-assets")
+
+        @application.get("/{full_path:path}", include_in_schema=False)
+        async def serve_spa(full_path: str) -> FileResponse:
+            if full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="Not Found")
+            candidate = (web_dir / full_path).resolve()
+            if (
+                full_path
+                and candidate.is_relative_to(web_dir.resolve())
+                and candidate.is_file()
+            ):
+                return FileResponse(candidate)
+            return FileResponse(index_file)
+
     return application
 
 

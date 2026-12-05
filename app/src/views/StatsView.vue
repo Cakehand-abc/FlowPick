@@ -128,11 +128,10 @@ function renderTrendChart(): void {
     series: [
       {
         name: '支出',
-        type: 'line',
-        smooth: true,
-        areaStyle: { opacity: 0.12 },
+        type: 'bar',
+        barMaxWidth: 26,
         data: expenses,
-        itemStyle: { color: '#1677ff' },
+        itemStyle: { color: '#1677ff', borderRadius: [6, 6, 0, 0] },
       },
     ],
   })

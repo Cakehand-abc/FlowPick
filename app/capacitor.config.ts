@@ -5,6 +5,7 @@ const config: CapacitorConfig = {
   appName: 'FlowPick',
   webDir: 'dist',
   server: {
+    url: 'http://8.156.43.67:8000',
     androidScheme: 'http',
     cleartext: true,
   },
