@@ -374,5 +374,11 @@ async def test_auto_confirm_pending_enabled_books_transaction(
     assert item["status"] == "confirmed"
     assert item["confirmed_tx_id"] is not None
 
-    txs = (await async_client.get("/api/v1/transactions", headers=headers)).json()["items"]
+    txs = (
+        await async_client.get(
+            "/api/v1/transactions",
+            headers=headers,
+            params={"year_month": "2026-11"},
+        )
+    ).json()["items"]
     assert any(t["id"] == item["confirmed_tx_id"] and t["amount_cents"] == 1800 for t in txs)
