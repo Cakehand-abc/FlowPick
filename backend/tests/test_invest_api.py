@@ -689,3 +689,59 @@ async def test_reconcile_amount_and_profit_mode(
     f2 = next(f for f in ov2.json()["funds"] if f["id"] == fund_id)
     assert f2["confirmed_shares_1e2"] == 20000
     assert f2["cost_cents"] == 23500
+
+
+@pytest.mark.asyncio
+async def test_fuzzy_match_and_auto_create_missing_fund(
+    async_client: AsyncClient,
+    db_session,
+) -> None:
+    """Screenshot reconcile matches suffix variants and auto-creates unseen funds."""
+    from app.services.invest.reconcile import build_reconcile_diffs
+
+    user = User(username="fuzzy_user", password_hash="hashed", display_name="FZ")
+    db_session.add(user)
+    await db_session.commit()
+    tok = create_access_token(str(user.id))
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    ov = await async_client.get("/api/v1/invest/overview", headers=headers)
+    assert ov.status_code == 200
+
+    diffs = await build_reconcile_diffs(
+        db_session,
+        user.id,
+        [
+            {
+                "fund_code": None,
+                "fund_name": "摩根纳斯达克100指数(QDII)人民币A",
+                "actual_value_cents": 3008,
+                "holding_profit_cents": 8,
+            },
+            {
+                "fund_code": None,
+                "fund_name": "易方达中证红利低波动ETF联接发起式A",
+                "actual_value_cents": 9034,
+                "holding_profit_cents": 34,
+            },
+            {
+                "fund_code": None,
+                "fund_name": "华夏沪深300ETF联接A",
+                "actual_value_cents": 29949,
+                "holding_profit_cents": -51,
+            },
+        ],
+        auto_create=True,
+    )
+    assert len(diffs) == 3
+    assert diffs[0].matched is True and diffs[0].fund_code == "019172"
+    assert diffs[0].auto_created is False
+    assert diffs[1].matched is True and diffs[1].fund_code == "020602"
+    assert diffs[1].auto_created is False
+    assert diffs[2].matched is True and diffs[2].fund_code == "000051"
+    assert diffs[2].auto_created is True
+
+    ov_after = await async_client.get("/api/v1/invest/overview", headers=headers)
+    codes = {f["fund_code"]: f for f in ov_after.json()["funds"]}
+    assert "000051" in codes
+    assert codes["000051"]["group_code"] == "CN_CSI300"

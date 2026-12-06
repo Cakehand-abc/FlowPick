@@ -189,6 +189,7 @@ export interface ReconcileDiffItem {
   actual_value_cents?: number | null
   actual_cost_cents?: number | null
   matched: boolean
+  auto_created?: boolean
 }
 
 export function formatCents(cents: number): string {

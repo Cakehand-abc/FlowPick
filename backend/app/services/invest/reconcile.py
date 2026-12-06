@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import re
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from fastapi import HTTPException, status
@@ -16,15 +19,160 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.constants import SHANGHAI_TZ
 from app.core.logging_config import log_event
-from app.models.invest import InvestFund, InvestLot, InvestNavHistory
+from app.models.invest import InvestFund, InvestGroup, InvestLot, InvestNavHistory
 from app.schemas.invest import ReconcileCommitItem, ReconcileDiffItem
+from app.services.invest.nav_sync import sync_single_fund_nav
+
+_NOISE_RE = re.compile(
+    r"(?:[(（]QDII[)）]|[(（]LOF[)）]|[(（]ETF联接[)）]|人民币|发起式|联接|指数|证券投资基金|ETF|LOF|[\s()（）\-·])",
+    re.IGNORECASE,
+)
+_SHARE_CLASS_RE = re.compile(r"([ACEI])$", re.IGNORECASE)
+
+_COMMON_FUND_CODES: tuple[tuple[str, str], ...] = (
+    ("华夏沪深300", "000051"),
+    ("大成标普500等权重", "096001"),
+    ("广发中债1-3年农发债", "009504"),
+    ("华夏黄金", "008701"),
+    ("易方达红利低波", "020602"),
+    ("易方达中证红利低波", "020602"),
+    ("摩根标普500", "017641"),
+    ("摩根纳斯达克100", "019172"),
+    ("南方纳斯达克100", "016452"),
+    ("景顺长城沪深300", "000311"),
+    ("博时黄金", "002610"),
+    ("华安黄金", "000216"),
+)
+
+
+def _normalize_fund_name(name: str) -> tuple[str, str]:
+    """Strip platform noise tokens and return (core_name, share_class)."""
+    stripped = _NOISE_RE.sub("", name.strip())
+    stripped = stripped.replace("中证", "").replace("低波动", "低波")
+    m = _SHARE_CLASS_RE.search(stripped)
+    share_class = m.group(1).upper() if m else ""
+    core = stripped[: -len(share_class)] if share_class else stripped
+    return core, share_class
+
+
+def _fuzzy_match_fund(fname: str, funds: list[InvestFund]) -> InvestFund | None:
+    """Match screenshot fund name against user's funds ignoring platform suffix differences."""
+    target_core, target_cls = _normalize_fund_name(fname)
+    if not target_core:
+        return None
+
+    for f in funds:
+        f_core, f_cls = _normalize_fund_name(f.fund_name)
+        if f_core == target_core and (not target_cls or not f_cls or target_cls == f_cls):
+            return f
+
+    for f in funds:
+        f_core, f_cls = _normalize_fund_name(f.fund_name)
+        if not f_core or (target_cls and f_cls and target_cls != f_cls):
+            continue
+        if (
+            min(len(f_core), len(target_core)) >= 4
+            and (f_core in target_core or target_core in f_core)
+        ):
+            return f
+
+    best_fund: InvestFund | None = None
+    best_score = 0.0
+    t_chars = set(target_core)
+    for f in funds:
+        f_core, f_cls = _normalize_fund_name(f.fund_name)
+        if not f_core or (target_cls and f_cls and target_cls != f_cls):
+            continue
+        f_chars = set(f_core)
+        inter = len(t_chars & f_chars)
+        union = len(t_chars | f_chars)
+        jaccard = inter / union if union else 0.0
+        overlap = inter / min(len(t_chars), len(f_chars))
+        same_brand = len(f_core) >= 2 and len(target_core) >= 2 and f_core[:2] == target_core[:2]
+        if (same_brand and overlap >= 0.72 and jaccard >= 0.50) or jaccard >= 0.80:
+            if jaccard > best_score:
+                best_score = jaccard
+                best_fund = f
+    return best_fund
+
+
+async def _lookup_fund_code(
+    fund_name: str,
+    hint_code: Any,
+    used_codes: set[str],
+) -> str:
+    """Resolve 6-digit fund code via VLM hint, built-in table, Eastmoney search, or synthetic."""
+    if hint_code is not None:
+        cleaned = str(hint_code).strip()
+        if re.fullmatch(r"\d{6}", cleaned):
+            return cleaned
+
+    target_core, _ = _normalize_fund_name(fund_name)
+    for key, code in _COMMON_FUND_CODES:
+        key_core, _ = _normalize_fund_name(key)
+        if key_core and (key_core in target_core or target_core in key_core):
+            return code
+
+    if settings.APP_ENV != "test" and fund_name:
+        try:
+            url = (
+                "https://fundsuggest.eastmoney.com/FundSearch/api/FundSearchAPI.ashx"
+                f"?m=1&key={quote(fund_name[:40])}"
+            )
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.get(url)
+                if resp.status_code == 200:
+                    datas = resp.json().get("Datas") or []
+                    for row in datas:
+                        code = str(row.get("CODE") or "").strip()
+                        cat = str(row.get("CATEGORYDESC") or "")
+                        if re.fullmatch(r"\d{6}", code) and (not cat or "基金" in cat):
+                            return code
+        except Exception:
+            pass
+
+    seed_num = int(hashlib.sha256(fund_name.encode("utf-8")).hexdigest()[:6], 16) % 100000
+    while True:
+        candidate = f"9{seed_num:05d}"
+        if candidate not in used_codes:
+            return candidate
+        seed_num = (seed_num + 1) % 100000
+
+
+def _infer_group_id(
+    fname: str,
+    hint_group_code: Any,
+    groups: list[InvestGroup],
+) -> int | None:
+    """Map fund name or VLM group hint to the best matching user InvestGroup id."""
+    if not groups:
+        return None
+    by_code = {g.code: g.id for g in groups}
+    if isinstance(hint_group_code, str) and hint_group_code.strip() in by_code:
+        return by_code[hint_group_code.strip()]
+
+    lowered = fname.upper()
+    rules: tuple[tuple[tuple[str, ...], str], ...] = (
+        (("标普", "S&P", "500"), "US_SP500"),
+        (("纳斯达克", "纳指", "NDX", "NASDAQ"), "US_NDX100"),
+        (("沪深300", "CSI300", "300"), "CN_CSI300"),
+        (("红利", "低波", "DIVIDEND"), "CN_DIVIDEND"),
+        (("黄金", "GOLD"), "GOLD"),
+        (("债", "BOND"), "BOND"),
+    )
+    for kws, g_code in rules:
+        if any(kw in lowered for kw in kws) and g_code in by_code:
+            return by_code[g_code]
+    return groups[0].id
 
 
 async def parse_holdings_screenshot(
     image_bytes: bytes,
     content_type: str,
+    existing_funds: list[InvestFund] | None = None,
+    existing_groups: list[InvestGroup] | None = None,
 ) -> list[dict[str, Any]]:
-    """Call VLM to extract holdings [{fund_code, fund_name, actual_shares_1e2}]."""
+    """Call VLM to extract holdings [{fund_code, fund_name, group_code, actual_shares_1e2, ...}]."""
     vlm_key = (settings.VLM_API_KEY or settings.LLM_API_KEY).strip()
     vlm_base = (settings.VLM_API_BASE_URL or settings.LLM_API_BASE_URL).strip()
     vlm_model = (settings.VLM_MODEL or settings.LLM_MODEL).strip()
@@ -41,13 +189,30 @@ async def parse_holdings_screenshot(
     data_url = f"data:{content_type};base64,{b64}"
     base_url = vlm_base.rstrip("/")
 
+    hints_block = ""
+    if existing_funds:
+        fund_lines = "\n".join(
+            f"- {f.fund_code}: {f.fund_name}" for f in existing_funds[:30]
+        )
+        hints_block += (
+            "\n用户系统已有基金库（若截图中的基金与下列某只属于同一只基金——"
+            "例如多了“人民币”、“发起式”、“(QDII)”等平台后缀——"
+            "请直接把 fund_code 填成下方对应的 6 位代码）：\n"
+            f"{fund_lines}\n"
+        )
+    if existing_groups:
+        grp_lines = ", ".join(f"{g.code}({g.name})" for g in existing_groups)
+        hints_block += f"可选配置分组 group_code：{grp_lines}\n"
+
     prompt = (
         "请从这张基金持仓截图中提取每只基金的持仓信息（支持招行、支付宝、天天基金、且慢等任意平台）。"
         "严格返回 JSON 数组，不要输出任何额外文字。格式："
         '[{"fund_code": "017641"或null, "fund_name": "基金名称", '
+        '"group_code": "可选配置分组code或null", '
         '"actual_shares_1e2": 整数(份额乘100取整，无份额填null), '
         '"actual_value_cents": 整数(当前持仓金额乘100取整，无填null), '
         '"holding_profit_cents": 整数(持仓收益乘100取整，可为负数，无填null)}]'
+        f"{hints_block}"
     )
 
     payload = {
@@ -139,11 +304,16 @@ async def build_reconcile_diffs(
     db: AsyncSession,
     user_id: int,
     extracted: list[dict[str, Any]],
+    *,
+    auto_create: bool = False,
 ) -> list[ReconcileDiffItem]:
-    """Compare extracted VLM holdings against user's confirmed book shares."""
-    funds = (
-        await db.scalars(select(InvestFund).where(InvestFund.user_id == user_id))
-    ).all()
+    """Compare extracted VLM holdings against user's funds, optionally auto-creating missing."""
+    funds = list(
+        (await db.scalars(select(InvestFund).where(InvestFund.user_id == user_id))).all()
+    )
+    groups = list(
+        (await db.scalars(select(InvestGroup).where(InvestGroup.user_id == user_id))).all()
+    )
     lots = (
         await db.scalars(
             select(InvestLot).where(
@@ -177,6 +347,7 @@ async def build_reconcile_diffs(
     for item in extracted:
         fcode = item.get("fund_code")
         fname = str(item.get("fund_name") or "").strip()
+        hint_group = item.get("group_code")
         parsed_shares = _parse_opt_int(item.get("actual_shares_1e2"), allow_negative=False)
         val_cents = _parse_opt_int(item.get("actual_value_cents"), allow_negative=False)
         profit_cents = _parse_opt_int(item.get("holding_profit_cents"), allow_negative=True)
@@ -188,10 +359,52 @@ async def build_reconcile_diffs(
 
         matched_fund = by_code.get(str(fcode)) if fcode else None
         if matched_fund is None and fname:
-            for f in funds:
-                if fname in f.fund_name or f.fund_name in fname:
-                    matched_fund = f
-                    break
+            matched_fund = _fuzzy_match_fund(fname, funds)
+
+        auto_created = False
+        if matched_fund is None and auto_create and fname:
+            resolved_code = await _lookup_fund_code(fname, fcode, set(by_code.keys()))
+            if resolved_code in by_code:
+                matched_fund = by_code[resolved_code]
+            else:
+                group_id = _infer_group_id(fname, hint_group, groups)
+                new_fund = InvestFund(
+                    user_id=user_id,
+                    group_id=group_id,
+                    fund_code=resolved_code,
+                    fund_name=fname[:128],
+                    status="ACTIVE",
+                    settle_days=1,
+                )
+                db.add(new_fund)
+                await db.commit()
+                await db.refresh(new_fund)
+                funds.append(new_fund)
+                by_code[resolved_code] = new_fund
+                matched_fund = new_fund
+                auto_created = True
+                log_event(
+                    "invest_reconcile",
+                    "auto_create_fund",
+                    user_id=user_id,
+                    fund_id=new_fund.id,
+                    fund_code=resolved_code,
+                    fund_name=new_fund.fund_name,
+                    group_id=group_id,
+                )
+                if settings.APP_ENV != "test" and not resolved_code.startswith("9"):
+                    try:
+                        await sync_single_fund_nav(db, resolved_code)
+                        nav_val = await db.scalar(
+                            select(InvestNavHistory.nav_1e4)
+                            .where(InvestNavHistory.fund_code == resolved_code)
+                            .order_by(InvestNavHistory.nav_date.desc())
+                            .limit(1)
+                        )
+                        if nav_val and nav_val > 0:
+                            latest_nav_by_code[resolved_code] = int(nav_val)
+                    except Exception:
+                        pass
 
         actual_1e2 = parsed_shares or 0
         if actual_1e2 == 0 and val_cents and val_cents > 0 and matched_fund is not None:
@@ -212,6 +425,7 @@ async def build_reconcile_diffs(
                     actual_value_cents=val_cents,
                     actual_cost_cents=actual_cost_cents,
                     matched=True,
+                    auto_created=auto_created,
                 )
             )
         else:
@@ -226,6 +440,7 @@ async def build_reconcile_diffs(
                     actual_value_cents=val_cents,
                     actual_cost_cents=actual_cost_cents,
                     matched=False,
+                    auto_created=False,
                 )
             )
     return diffs

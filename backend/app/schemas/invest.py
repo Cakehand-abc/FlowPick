@@ -236,6 +236,7 @@ class ReconcileDiffItem(BaseModel):
     actual_value_cents: int | None = None
     actual_cost_cents: int | None = None
     matched: bool
+    auto_created: bool = False
 
 
 class ReconcileScreenshotResponse(BaseModel):

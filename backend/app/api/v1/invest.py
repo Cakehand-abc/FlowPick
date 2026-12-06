@@ -1126,8 +1126,23 @@ async def reconcile_screenshot(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="图片大小不能超过 8MB",
         )
-    extracted = await parse_holdings_screenshot(data, file.content_type)
-    diffs = await build_reconcile_diffs(db, current_user.id, extracted)
+    await seed_default_invest_portfolio(db, current_user.id)
+    await db.commit()
+    existing_funds = list(
+        (await db.scalars(select(InvestFund).where(InvestFund.user_id == current_user.id))).all()
+    )
+    existing_groups = list(
+        (await db.scalars(select(InvestGroup).where(InvestGroup.user_id == current_user.id))).all()
+    )
+    extracted = await parse_holdings_screenshot(
+        data,
+        file.content_type,
+        existing_funds=existing_funds,
+        existing_groups=existing_groups,
+    )
+    diffs = await build_reconcile_diffs(
+        db, current_user.id, extracted, auto_create=True
+    )
     return ReconcileScreenshotResponse(diffs=diffs)
 
 

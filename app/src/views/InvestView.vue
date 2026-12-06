@@ -58,6 +58,7 @@ const showReconcileSheet = ref(false)
 const reconciling = ref(false)
 const reconcileMode = ref<'amount' | 'shares'>('amount')
 const reconcileDiffs = ref<ReconcileDiffItem[]>([])
+const reconcileSummaryBanner = ref('')
 const unmatchedReconcileNames = ref<string[]>([])
 const manualSharesMap = ref<Record<number, string>>({})
 const manualCostMap = ref<Record<number, string>>({})
@@ -416,13 +417,23 @@ function handleCloseEvalPlan(): void {
 
 async function runReconcileFile(file: File): Promise<void> {
   reconciling.value = true
+  reconcileSummaryBanner.value = ''
   unmatchedReconcileNames.value = []
   try {
     const res = await reconcileScreenshot(file)
+    if (res.diffs.some((d) => d.auto_created)) {
+      await loadAll()
+    }
     reconcileDiffs.value = res.diffs
     const unmatched: string[] = []
+    let matchedCount = 0
+    let autoCreatedCount = 0
     for (const d of res.diffs) {
       if (d.fund_id !== null) {
+        matchedCount += 1
+        if (d.auto_created) {
+          autoCreatedCount += 1
+        }
         manualSharesMap.value[d.fund_id] = (d.actual_shares_1e2 / 100).toFixed(2)
         if (d.actual_value_cents !== null && d.actual_value_cents !== undefined) {
           manualAmountMap.value[d.fund_id] = (d.actual_value_cents / 100).toFixed(2)
@@ -441,7 +452,13 @@ async function runReconcileFile(file: File): Promise<void> {
       }
     }
     unmatchedReconcileNames.value = unmatched
-    showSuccessToast('截图识别完成，请核对后提交')
+    if (matchedCount > 0) {
+      reconcileSummaryBanner.value =
+        autoCreatedCount > 0
+          ? `已自动识别 ${matchedCount} 只基金（含自动新增 ${autoCreatedCount} 只），核对后点击下方「确认写入持仓」`
+          : `已自动识别 ${matchedCount} 只基金，核对金额与收益后点击下方「确认写入持仓」`
+    }
+    showSuccessToast('截图识别完成，请核对后写入持仓')
   } catch (err) {
     showFailToast(err instanceof Error ? err.message : '截图识别失败，可直接手动输入金额')
   } finally {
@@ -548,6 +565,7 @@ async function handleCommitReconcile(): Promise<void> {
     showSuccessToast(`校准完成，已调整 ${res.adjusted_count} 只基金`)
     showReconcileSheet.value = false
     reconcileDiffs.value = []
+    reconcileSummaryBanner.value = ''
     unmatchedReconcileNames.value = []
     await loadAll()
   } catch {
@@ -1302,71 +1320,129 @@ onMounted(async () => {
       <van-field v-model="evalAmountYuan" type="number" label="投入金额(元)" placeholder="例如 2000" />
     </van-dialog>
 
-    <!-- 截图/手动校准弹窗 -->
-    <van-dialog
+    <!-- 截图/手动校准底部弹出层（招行质感，零手动建账负担） -->
+    <van-popup
       v-model:show="showReconcileSheet"
-      title="持仓校准"
-      show-cancel-button
-      confirm-button-text="提交校准"
-      @confirm="handleCommitReconcile"
+      position="bottom"
+      round
+      closeable
+      class="reconcile-popup"
     >
-      <div class="dialog-pad">
-        <div class="muted small mb-8" style="line-height: 1.45">
-          支持招行、支付宝、天天基金等任意平台截图，或直接照抄首页金额与收益（无需找份额）
+      <div class="reconcile-shell">
+        <div class="reconcile-header">
+          <div class="reconcile-title">持仓校准</div>
+          <div class="muted small">支持招行 / 支付宝 / 天天基金截图，未添加基金自动创建并写入</div>
         </div>
-        <input type="file" accept="image/*" class="mb-8" @change="handleScreenshotChange" />
-        <van-radio-group v-model="reconcileMode" direction="horizontal" class="mb-8">
-          <van-radio name="amount" style="font-size: 12px">按金额+收益（推荐，免找份额）</van-radio>
-          <van-radio name="shares" style="font-size: 12px">按份额+成本（精确）</van-radio>
-        </van-radio-group>
-        <div v-if="reconciling" class="muted small mb-8">正在识别截图...</div>
-        <div v-if="unmatchedReconcileNames.length > 0" class="note-item small mb-8">
-          截图中有未添加基金：{{ unmatchedReconcileNames.join('、') }}，请先点「+ 新增基金」再校准。
-        </div>
-        <div v-if="overview" class="reconcile-list">
-          <div v-for="f in overview.funds" :key="f.id" class="reconcile-item">
-            <div class="small">
-              <strong>{{ f.fund_name }}</strong> ({{ f.fund_code }}) · 账面
-              {{ (f.confirmed_shares_1e2 / 100).toFixed(2) }} 份
-              <span v-if="diffByFundId[f.id]" class="diff-tag">
-                · 识别差异
-                {{ diffByFundId[f.id].diff_shares_1e2 >= 0 ? '+' : '' }}
-                {{ (diffByFundId[f.id].diff_shares_1e2 / 100).toFixed(2) }} 份
-              </span>
+
+        <div class="reconcile-body">
+          <label class="upload-dropzone">
+            <input
+              type="file"
+              accept="image/*"
+              class="sr-only-input"
+              @change="handleScreenshotChange"
+            />
+            <van-loading v-if="reconciling" size="24" color="#df4244" />
+            <van-icon v-else name="photograph" size="26" color="#df4244" />
+            <div class="upload-main-text">
+              {{ reconciling ? '正在识别截图并自动匹配基金...' : '点击选择持仓截图，AI 自动识别并建账' }}
             </div>
-            <template v-if="reconcileMode === 'amount'">
-              <van-field
-                v-model="manualAmountMap[f.id]"
-                type="number"
-                label="持仓金额(元)"
-                placeholder="0.00"
-              />
-              <van-field
-                v-model="manualProfitMap[f.id]"
-                type="text"
-                inputmode="decimal"
-                label="持仓收益(元)"
-                placeholder="可正可负，留空按净值估算"
-              />
-            </template>
-            <template v-else>
-              <van-field
-                v-model="manualSharesMap[f.id]"
-                type="number"
-                label="实际份额"
-                placeholder="0.00"
-              />
-              <van-field
-                v-model="manualCostMap[f.id]"
-                type="number"
-                label="持仓成本(元)"
-                placeholder="留空按最新净值自动估算"
-              />
-            </template>
+            <div class="upload-sub-text">识别后自动匹配并补全持仓，无需手工新增基金</div>
+          </label>
+
+          <div class="mode-switch">
+            <button
+              type="button"
+              class="mode-pill"
+              :class="{ active: reconcileMode === 'amount' }"
+              @click="reconcileMode = 'amount'"
+            >
+              按金额+收益（推荐）
+            </button>
+            <button
+              type="button"
+              class="mode-pill"
+              :class="{ active: reconcileMode === 'shares' }"
+              @click="reconcileMode = 'shares'"
+            >
+              按份额+成本
+            </button>
+          </div>
+
+          <div v-if="reconcileSummaryBanner" class="reconcile-ok-banner">
+            {{ reconcileSummaryBanner }}
+          </div>
+          <div v-if="unmatchedReconcileNames.length > 0" class="note-item small">
+            未能自动归类的条目：{{ unmatchedReconcileNames.join('、') }}
+          </div>
+
+          <div v-if="overview" class="reconcile-cards">
+            <div v-for="f in overview.funds" :key="f.id" class="reconcile-fund-card">
+              <div class="reconcile-fund-head">
+                <div class="fund-name-wrap">
+                  <strong class="reconcile-fund-name">{{ f.fund_name }}</strong>
+                  <span class="muted small">{{ f.fund_code }}</span>
+                </div>
+                <span v-if="diffByFundId[f.id]?.auto_created" class="pill-ok">自动新增</span>
+                <span v-else-if="diffByFundId[f.id]?.matched" class="pill-ok">已识别</span>
+              </div>
+
+              <div v-if="reconcileMode === 'amount'" class="reconcile-input-grid">
+                <label class="reconcile-field">
+                  <span class="muted small">持仓金额(元)</span>
+                  <input
+                    v-model="manualAmountMap[f.id]"
+                    type="number"
+                    step="0.01"
+                    class="reconcile-input"
+                    placeholder="0.00"
+                  />
+                </label>
+                <label class="reconcile-field">
+                  <span class="muted small">持仓收益(元)</span>
+                  <input
+                    v-model="manualProfitMap[f.id]"
+                    type="text"
+                    inputmode="decimal"
+                    class="reconcile-input"
+                    placeholder="可正可负，留空估算"
+                  />
+                </label>
+              </div>
+
+              <div v-else class="reconcile-input-grid">
+                <label class="reconcile-field">
+                  <span class="muted small">实际份额</span>
+                  <input
+                    v-model="manualSharesMap[f.id]"
+                    type="number"
+                    step="0.01"
+                    class="reconcile-input"
+                    placeholder="0.00"
+                  />
+                </label>
+                <label class="reconcile-field">
+                  <span class="muted small">持仓成本(元)</span>
+                  <input
+                    v-model="manualCostMap[f.id]"
+                    type="number"
+                    step="0.01"
+                    class="reconcile-input"
+                    placeholder="留空按净值估算"
+                  />
+                </label>
+              </div>
+            </div>
           </div>
         </div>
+
+        <div class="reconcile-footer">
+          <van-button type="danger" block round :disabled="reconciling" @click="handleCommitReconcile">
+            确认写入持仓
+          </van-button>
+        </div>
       </div>
-    </van-dialog>
+    </van-popup>
 
     <!-- 新增现金池弹窗 -->
     <van-dialog
@@ -2280,20 +2356,173 @@ onMounted(async () => {
   padding: 12px;
 }
 
-.reconcile-list {
-  max-height: 260px;
+.reconcile-shell {
+  display: flex;
+  flex-direction: column;
+  height: 84vh;
+  max-height: 84vh;
+  background: #f5f6f8;
+}
+
+.reconcile-header {
+  background: #ffffff;
+  padding: 16px 40px 12px 16px;
+  border-bottom: 1px solid #f2f3f5;
+  flex-shrink: 0;
+}
+
+.reconcile-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: #1d2129;
+  margin-bottom: 4px;
+}
+
+.reconcile-body {
+  flex: 1;
   overflow-y: auto;
-  margin-top: 8px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
-.reconcile-item {
-  padding: 6px 0;
-  border-top: 1px solid #f2f3f5;
+.upload-dropzone {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 16px 12px;
+  border-radius: 12px;
+  border: 1.5px dashed #f3b5b5;
+  background: linear-gradient(180deg, #fff7f6 0%, #ffffff 100%);
+  text-align: center;
+  cursor: pointer;
 }
 
-.diff-tag {
-  color: #ed6a0c;
+.sr-only-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.upload-main-text {
+  font-size: 13px;
+  font-weight: 600;
+  color: #1d2129;
+}
+
+.upload-sub-text {
+  font-size: 11px;
+  color: #86909c;
+}
+
+.mode-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  background: #ebedf0;
+  padding: 3px;
+  border-radius: 10px;
+}
+
+.mode-pill {
+  border: none;
+  background: transparent;
+  padding: 7px 8px;
+  border-radius: 8px;
+  font-size: 12px;
   font-weight: 500;
+  color: #4e5969;
+}
+
+.mode-pill.active {
+  background: #ffffff;
+  color: #df4244;
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+}
+
+.reconcile-ok-banner {
+  background: #edf9f3;
+  color: #008a5b;
+  padding: 9px 12px;
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.reconcile-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.reconcile-fund-card {
+  background: #ffffff;
+  border-radius: 12px;
+  padding: 12px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.03);
+}
+
+.reconcile-fund-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.reconcile-fund-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: #1d2129;
+}
+
+.pill-ok {
+  font-size: 10px;
+  padding: 2px 7px;
+  border-radius: 99px;
+  background: #edf9f3;
+  color: #00a870;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.reconcile-input-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.reconcile-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.reconcile-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border: 1px solid #e5e6eb;
+  border-radius: 8px;
+  font-size: 13px;
+  color: #1d2129;
+  background: #fafbfc;
+  font-variant-numeric: tabular-nums;
+}
+
+.reconcile-footer {
+  background: #ffffff;
+  padding: 10px 14px 16px;
+  border-top: 1px solid #f2f3f5;
+  flex-shrink: 0;
 }
 
 .native-select {
