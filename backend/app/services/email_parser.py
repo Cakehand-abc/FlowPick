@@ -8,6 +8,7 @@ import httpx
 
 from app.core.config import settings
 from app.core.constants import MAX_AMOUNT_CENTS, SHANGHAI_TZ
+from app.core.logging_config import log_event
 
 logger = logging.getLogger(__name__)
 
@@ -368,6 +369,17 @@ async def parse_accessibility_receipt_by_llm(
             resp.raise_for_status()
             content = resp.json()["choices"][0]["message"]["content"]
             data = json.loads(content)
+            log_event(
+                "parser",
+                "llm_a11y_response",
+                raw_subject=raw_subject[:120],
+                raw_text=raw_text[:500],
+                is_payment_receipt=data.get("is_payment_receipt"),
+                type=data.get("type"),
+                amount_cents=data.get("amount_cents"),
+                merchant=data.get("merchant"),
+                card_last4=data.get("card_last4"),
+            )
             if data.get("is_payment_receipt") is False:
                 return None, True
             if data.get("is_payment_receipt") is not True:
@@ -400,6 +412,7 @@ async def parse_accessibility_receipt_by_llm(
             )
     except Exception as exc:
         logger.warning("LLM accessibility receipt parse failed: %s", exc)
+        log_event("parser", "llm_a11y_error", raw_subject=raw_subject[:120], error=str(exc)[:200])
         return None, False
 
 
@@ -414,16 +427,66 @@ async def parse_candidate(
     if any(kw in combined for kw in _RECAP_EXCLUDE_KEYWORDS) or any(
         kw in combined for kw in _INVEST_EXCLUDE_KEYWORDS
     ):
+        log_event(
+            "parser",
+            "candidate",
+            path="excluded",
+            prefer_llm=prefer_llm,
+            raw_subject=raw_subject[:120],
+            raw_text=raw_text[:300],
+        )
         return None
     if prefer_llm:
         llm_parsed, explicitly_rejected = await parse_accessibility_receipt_by_llm(
             raw_subject, raw_text, fallback_occurred_at
         )
         if explicitly_rejected:
+            log_event(
+                "parser",
+                "candidate",
+                path="llm_a11y_rejected",
+                prefer_llm=True,
+                raw_subject=raw_subject[:120],
+            )
             return None
         if llm_parsed is not None:
+            log_event(
+                "parser",
+                "candidate",
+                path="llm_a11y",
+                prefer_llm=True,
+                type=llm_parsed.type,
+                amount_cents=llm_parsed.amount_cents,
+                merchant=llm_parsed.merchant,
+                card_last4=llm_parsed.card_last4,
+                suggested_category=llm_parsed.suggested_category_name,
+            )
             return llm_parsed
     parsed = parse_by_regex(raw_subject, raw_text, fallback_occurred_at)
     if parsed is not None:
+        log_event(
+            "parser",
+            "candidate",
+            path="regex",
+            prefer_llm=prefer_llm,
+            type=parsed.type,
+            amount_cents=parsed.amount_cents,
+            merchant=parsed.merchant,
+            card_last4=parsed.card_last4,
+            suggested_category=parsed.suggested_category_name,
+            raw_subject=raw_subject[:120],
+            raw_text=raw_text[:400],
+        )
         return parsed
-    return await parse_by_llm_fallback(raw_subject, raw_text, fallback_occurred_at)
+    fallback_parsed = await parse_by_llm_fallback(raw_subject, raw_text, fallback_occurred_at)
+    log_event(
+        "parser",
+        "candidate",
+        path="llm_fallback" if fallback_parsed is not None else "unparsed",
+        prefer_llm=prefer_llm,
+        raw_subject=raw_subject[:120],
+        raw_text=raw_text[:400],
+        amount_cents=fallback_parsed.amount_cents if fallback_parsed else None,
+        merchant=fallback_parsed.merchant if fallback_parsed else None,
+    )
+    return fallback_parsed

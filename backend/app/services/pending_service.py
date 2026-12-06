@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.logging_config import log_event
 from app.models.account import Account
 from app.models.category import Category
 from app.models.merchant_rule import MerchantCategoryRule
@@ -133,6 +134,13 @@ async def ingest_candidate(
             )
         )
         if existing_ext is not None:
+            log_event(
+                "pending",
+                "ingest",
+                outcome="skipped",
+                source=payload.source,
+                external_id=payload.external_id,
+            )
             return await _to_pending_out(db, existing_ext), "skipped"
 
     prefer_llm = bool(payload.external_id and payload.external_id.startswith("a11y:"))
@@ -208,6 +216,16 @@ async def ingest_candidate(
         if raced is not None:
             return await _to_pending_out(db, raced), "skipped"
         await db.refresh(merged_row)
+        log_event(
+            "pending",
+            "ingest",
+            outcome="merged_confirmed_tx",
+            source=payload.source,
+            external_id=payload.external_id,
+            amount_cents=parsed.amount_cents,
+            merchant=parsed.merchant,
+            confirmed_tx_id=existing_tx_id,
+        )
         return await _to_pending_out(db, merged_row), "merged"
 
     # 2. Check if an active pending_transaction exists in ±5 min
@@ -279,6 +297,16 @@ async def ingest_candidate(
         if raced is not None:
             return await _to_pending_out(db, raced), "skipped"
         await db.refresh(existing_pending)
+        log_event(
+            "pending",
+            "ingest",
+            outcome="merged_pending",
+            source=payload.source,
+            external_id=payload.external_id,
+            amount_cents=parsed.amount_cents,
+            merchant=existing_pending.merchant,
+            merged_into_id=existing_pending.id,
+        )
         return await _to_pending_out(db, existing_pending), "merged"
 
     # 3. Classify and create new pending transaction
@@ -372,6 +400,22 @@ async def ingest_candidate(
 
     out = await _to_pending_out(db, pending)
     out.budget_alerts = budget_alerts
+    log_event(
+        "pending",
+        "ingest",
+        outcome="auto_confirmed" if pending.status == "confirmed" else "created",
+        source=payload.source,
+        external_id=payload.external_id,
+        amount_cents=parsed.amount_cents,
+        merchant=parsed.merchant,
+        card_last4=parsed.card_last4,
+        matched_account_id=matched_account_id,
+        suggested_category_id=suggested_category_id,
+        classification_source=cls_res.source,
+        classification_confidence=cls_res.confidence,
+        classification_reason=cls_res.reason,
+        alert_count=len(budget_alerts),
+    )
     return out, "created"
 
 

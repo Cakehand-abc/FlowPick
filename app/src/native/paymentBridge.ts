@@ -47,6 +47,7 @@ export interface PaymentNotificationPlugin {
   checkAccessibilityPermission(): Promise<{ granted: boolean }>
   openAccessibilitySettings(): Promise<void>
   consumeSharedImage(): Promise<SharedImageEvent>
+  getRecentLogs(options?: { maxLines?: number }): Promise<{ lines: string[] }>
   addListener(
     eventName: 'paymentCaptured',
     listenerFunc: (event: CapturedPaymentEvent) => void,
@@ -197,6 +198,12 @@ export const paymentBridge = {
     const res = await NativePaymentBridge.consumeSharedImage()
     if (!res.hasImage || !res.base64) return null
     return res
+  },
+
+  async getRecentLogs(maxLines = 200): Promise<string[]> {
+    if (!this.isNativeAndroid()) return []
+    const res = await NativePaymentBridge.getRecentLogs({ maxLines })
+    return res.lines ?? []
   },
 
   async onSharedImageReceived(

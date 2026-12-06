@@ -53,12 +53,17 @@ public class PaymentAccessibilityService extends AccessibilityService {
         }
 
         String joined = String.join("\n", texts);
-        if (!containsAny(joined, RECEIPT_MARKERS) || containsAny(joined, IGNORE_MARKERS)) {
+        if (!containsAny(joined, RECEIPT_MARKERS)) {
+            return;
+        }
+        if (containsAny(joined, IGNORE_MARKERS)) {
+            AppFileLogger.log(this, "A11Y", "skip=ignore_marker pkg=" + pkg);
             return;
         }
 
         String amount = extractAmount(joined);
         if (amount == null) {
+            AppFileLogger.log(this, "A11Y", "skip=no_amount pkg=" + pkg + " snippet=" + joined.replace('\n', ' ').substring(0, Math.min(120, joined.length())));
             return;
         }
 
@@ -66,6 +71,7 @@ public class PaymentAccessibilityService extends AccessibilityService {
         String dedupKey = pkg + ":" + amount;
         Long prevMs = recentDedup.get(dedupKey);
         if (prevMs != null && (nowMs - prevMs) < 30_000L) {
+            AppFileLogger.log(this, "A11Y", "skip=dedup_30s key=" + dedupKey);
             return;
         }
         recentDedup.put(dedupKey, nowMs);
@@ -74,6 +80,8 @@ public class PaymentAccessibilityService extends AccessibilityService {
         String rawTitle = "wechat".equals(sourceApp) ? "微信支付成功页" : "支付宝付款成功页";
         String summary = joined.length() > 1200 ? joined.substring(0, 1200) : joined;
         String externalId = "a11y:" + sourceApp + ":" + (nowMs / 30_000L) + ":" + amount;
+
+        AppFileLogger.log(this, "A11Y", "capture source=" + sourceApp + " amount=" + amount + " ext=" + externalId + " len=" + joined.length());
 
         try {
             JSONObject obj = new JSONObject();
@@ -89,7 +97,8 @@ public class PaymentAccessibilityService extends AccessibilityService {
                 && PaymentCaptureStore.isBackgroundUploadEnabled(this)) {
                 BackendSyncHelper.uploadPaymentEventAsync(this, obj);
             }
-        } catch (Exception ignored) {
+        } catch (Exception exc) {
+            AppFileLogger.log(this, "A11Y", "error=" + exc.getMessage());
         }
     }
 

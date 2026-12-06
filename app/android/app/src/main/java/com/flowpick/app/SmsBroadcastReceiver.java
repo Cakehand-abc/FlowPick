@@ -73,6 +73,7 @@ public class SmsBroadcastReceiver extends BroadcastReceiver {
                     dcaType = "DCA_SUCCESS";
                 }
                 if (dcaType != null) {
+                    AppFileLogger.log(context, "SMS", "route=dca type=" + dcaType + " sender=" + sender);
                     if ("DCA_FAILED".equals(dcaType)) {
                         BackendSyncHelper.showSystemNotification(
                             context,
@@ -95,13 +96,18 @@ public class SmsBroadcastReceiver extends BroadcastReceiver {
                 }
             }
 
-            if (containsAny(body, EXCLUDE_KEYWORDS)) continue;
+            if (containsAny(body, EXCLUDE_KEYWORDS)) {
+                AppFileLogger.log(context, "SMS", "skip=exclude sender=" + sender);
+                continue;
+            }
             boolean isBankSms = sender.startsWith("955") || containsAny(body, BANK_KEYWORDS);
             if (!isBankSms || !containsAny(body, PAYMENT_KEYWORDS) || !AMOUNT_PATTERN.matcher(body).find()) {
+                AppFileLogger.log(context, "SMS", "skip=non_payment sender=" + sender);
                 continue;
             }
 
             String externalId = "sms:" + ts + ":" + body.hashCode();
+            AppFileLogger.log(context, "SMS", "route=bank sender=" + sender + " ext=" + externalId);
             try {
                 JSONObject event = new JSONObject();
                 event.put("externalId", externalId);

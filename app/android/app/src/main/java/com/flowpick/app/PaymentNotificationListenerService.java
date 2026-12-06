@@ -156,6 +156,7 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         if ("cmb.pb".equals(pkg) || isSmsPkg) {
             String dcaEventType = detectCmbDcaEventType(pkg, combined);
             if (dcaEventType != null) {
+                AppFileLogger.log(this, "NOTIFY", "dca=" + dcaEventType + " pkg=" + pkg + " text=" + combined.substring(0, Math.min(100, combined.length())));
                 if ("DCA_FAILED".equals(dcaEventType)) {
                     showDcaFailedNotification(combined.trim());
                 }
@@ -174,6 +175,7 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         if (containsExcludedKeyword(combined)
             || !containsPaymentKeyword(combined)
             || !AMOUNT_PATTERN.matcher(combined).find()) {
+            AppFileLogger.log(this, "NOTIFY", "skip pkg=" + pkg + " title=" + rawTitle);
             return;
         }
 
@@ -187,6 +189,7 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         long postTime = sbn.getPostTime();
         String externalId = "android:" + pkg + ":" + postTime + ":" + combined.hashCode();
         String capturedAt = BackendSyncHelper.toIsoUtc(postTime);
+        AppFileLogger.log(this, "NOTIFY", "capture source=" + sourceApp + " pkg=" + pkg + " title=" + rawTitle + " ext=" + externalId);
 
         try {
             JSONObject event = new JSONObject();
@@ -203,7 +206,8 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
                 && PaymentCaptureStore.isBackgroundUploadEnabled(this)) {
                 BackendSyncHelper.uploadPaymentEventAsync(this, event);
             }
-        } catch (Exception ignored) {
+        } catch (Exception exc) {
+            AppFileLogger.log(this, "NOTIFY", "error=" + exc.getMessage());
         }
     }
 

@@ -1,11 +1,12 @@
 import asyncio
 import contextlib
 import logging
+import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -14,6 +15,7 @@ from app.api.v1 import api_router
 from app.core.config import settings
 from app.core.constants import SHANGHAI_TZ
 from app.core.database import AsyncSessionLocal, engine
+from app.core.logging_config import log_event, setup_logging
 from app.services.email_ingestor import sync_owner_mailbox
 from app.services.invest.dca_sync import run_dca_prebooking
 from app.services.invest.nav_sync import settle_pending_lots, sync_active_fund_navs
@@ -97,12 +99,47 @@ async def lifespan(_: FastAPI):
 
 
 def create_app() -> FastAPI:
+    setup_logging()
     application = FastAPI(
         title=settings.APP_NAME,
         version="0.1.0",
         debug=settings.DEBUG,
         lifespan=lifespan,
     )
+
+    @application.middleware("http")
+    async def log_api_requests(request: Request, call_next):
+        if not request.url.path.startswith(settings.API_V1_PREFIX):
+            return await call_next(request)
+        t0 = time.perf_counter()
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            duration_ms = round((time.perf_counter() - t0) * 1000, 1)
+            logger.exception(
+                "Unhandled exception on %s %s", request.method, request.url.path
+            )
+            log_event(
+                "http",
+                "unhandled_exception",
+                method=request.method,
+                path=request.url.path,
+                query=str(request.url.query),
+                duration_ms=duration_ms,
+                error=str(exc)[:300],
+            )
+            raise
+        duration_ms = round((time.perf_counter() - t0) * 1000, 1)
+        log_event(
+            "http",
+            "request",
+            method=request.method,
+            path=request.url.path,
+            query=str(request.url.query),
+            status_code=response.status_code,
+            duration_ms=duration_ms,
+        )
+        return response
 
     application.add_middleware(
         CORSMiddleware,

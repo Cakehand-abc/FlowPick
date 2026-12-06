@@ -61,6 +61,11 @@ class Settings(BaseSettings):
     INVEST_DCA_BOOK_MINUTE: int = 0
     INVEST_NAV_TIMEOUT_SECONDS: float = 10.0
 
+    # Diagnostics & persistent logs
+    LOG_DIR: str = "logs"
+    LOG_RETENTION_DAYS: int = 30
+    LOG_LEVEL: str = "INFO"
+
     @property
     def cors_origin_list(self) -> list[str]:
         if self.CORS_ORIGINS.strip() == "*":

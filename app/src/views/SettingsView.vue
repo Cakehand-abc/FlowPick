@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { showToast } from 'vant'
 
 import { changePasswordApi } from '@/api/auth'
+import { uploadClientLogsApi } from '@/api/diagnostics'
 import { ingestPendingApi } from '@/api/pending'
 import { paymentBridge } from '@/native/paymentBridge'
 import { useAppStore } from '@/stores/app'
@@ -28,6 +29,7 @@ const smsGranted = ref(false)
 const batteryIgnored = ref(false)
 const accessibilityGranted = ref(false)
 const bgUploadEnabled = ref(paymentBridge.getBgUploadEnabled())
+const uploadingLogs = ref(false)
 
 async function refreshNotifyPermission(): Promise<void> {
   const [nGranted, pGranted, sGranted, bIgnored, aGranted] = await Promise.all([
@@ -166,6 +168,28 @@ async function handleLogout(): Promise<void> {
   showToast('已退出登录')
   await router.replace({ name: 'login' })
 }
+
+async function handleUploadClientLogs(): Promise<void> {
+  if (uploadingLogs.value) return
+  uploadingLogs.value = true
+  try {
+    const lines = await paymentBridge.getRecentLogs(200)
+    if (lines.length === 0) {
+      showToast('本机暂无可上传日志')
+      return
+    }
+    const res = await uploadClientLogsApi({
+      device_model: navigator.userAgent.slice(0, 60),
+      app_version: '0.1.0',
+      lines,
+    })
+    showToast(`已上传 ${res.saved_lines} 条手机日志至服务器`)
+  } catch {
+    showToast('上传失败，请检查网络连接')
+  } finally {
+    uploadingLogs.value = false
+  }
+}
 </script>
 
 <template>
@@ -238,6 +262,15 @@ async function handleLogout(): Promise<void> {
         title="测试系统通知栏预警（演示数据）"
         is-link
         @click="handleTestBudgetAlert"
+      />
+    </van-cell-group>
+
+    <van-cell-group inset title="诊断与测试日志（保留 30 天）" style="margin-top: 14px">
+      <van-cell
+        title="一键上传手机日志到服务器"
+        :value="uploadingLogs ? '上传中...' : '最近 200 条'"
+        is-link
+        @click="handleUploadClientLogs"
       />
     </van-cell-group>
 

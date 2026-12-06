@@ -123,10 +123,13 @@ public final class BackendSyncHelper {
                 String newToken = resp.optString("access_token", "");
                 if (!newToken.isEmpty()) {
                     PaymentCaptureStore.saveAccessToken(context, newToken);
+                    AppFileLogger.log(context, "SYNC", "device-login refresh=ok");
                     return true;
                 }
             }
-        } catch (Exception ignored) {
+            AppFileLogger.log(context, "SYNC", "device-login refresh=fail code=" + conn.getResponseCode());
+        } catch (Exception exc) {
+            AppFileLogger.log(context, "SYNC", "device-login refresh=error msg=" + exc.getMessage());
         } finally {
             if (conn != null) {
                 conn.disconnect();
@@ -156,8 +159,10 @@ public final class BackendSyncHelper {
 
             String respText = requestWithAutoRefresh(context, "POST", "/api/v1/pending/ingest", body);
             if (respText == null) {
+                AppFileLogger.log(context, "SYNC", "upload_payment fail ext=" + externalId);
                 return false;
             }
+            AppFileLogger.log(context, "SYNC", "upload_payment ok ext=" + externalId);
             if (!externalId.isEmpty()) {
                 PaymentCaptureStore.removeByExternalId(context, externalId);
             }
@@ -234,11 +239,13 @@ public final class BackendSyncHelper {
         Context appCtx = context.getApplicationContext();
 
         List<JSONObject> pendingPayments = PaymentCaptureStore.getEvents(appCtx);
+        List<JSONObject> pendingDca = PaymentCaptureStore.getDcaEvents(appCtx);
+        AppFileLogger.log(appCtx, "WORKER", "flush start payments=" + pendingPayments.size() + " dca=" + pendingDca.size());
+
         for (JSONObject evt : pendingPayments) {
             uploadPaymentEventSync(appCtx, evt);
         }
 
-        List<JSONObject> pendingDca = PaymentCaptureStore.getDcaEvents(appCtx);
         for (JSONObject dca : pendingDca) {
             uploadDcaEventSync(appCtx, dca);
         }
@@ -328,9 +335,11 @@ public final class BackendSyncHelper {
         }
 
         HttpResult res = executeHttp(baseUrl + path, method, token, jsonBody);
+        AppFileLogger.log(context, "HTTP", method + " " + path + " -> " + res.code);
         if (res.code == 401 && refreshTokenWithDeviceId(context)) {
             token = PaymentCaptureStore.getAccessToken(context);
             res = executeHttp(baseUrl + path, method, token, jsonBody);
+            AppFileLogger.log(context, "HTTP", method + " " + path + " retry -> " + res.code);
         }
         if (res.code >= 200 && res.code < 300) {
             return res.body;

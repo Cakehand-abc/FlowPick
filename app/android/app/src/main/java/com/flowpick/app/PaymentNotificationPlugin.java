@@ -387,4 +387,17 @@ public class PaymentNotificationPlugin extends Plugin {
         }
         call.resolve(ret);
     }
+
+    @PluginMethod
+    public void getRecentLogs(PluginCall call) {
+        int maxLines = call.getInt("maxLines", 200);
+        List<String> lines = AppFileLogger.readRecentLines(getContext(), maxLines);
+        JSArray arr = new JSArray();
+        for (String line : lines) {
+            arr.put(line);
+        }
+        JSObject ret = new JSObject();
+        ret.put("lines", arr);
+        call.resolve(ret);
+    }
 }

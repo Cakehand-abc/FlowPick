@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.constants import SHANGHAI_TZ
+from app.core.logging_config import log_event
 from app.models.invest import InvestFund, InvestLot, InvestNavHistory
 from app.schemas.invest import ReconcileCommitItem, ReconcileDiffItem
 
@@ -73,11 +74,26 @@ async def parse_holdings_screenshot(
             data = resp.json()
     except httpx.HTTPStatusError as exc:
         snippet = exc.response.text[:160]
+        log_event(
+            "invest_vlm",
+            "error",
+            model=vlm_model,
+            image_bytes=len(image_bytes),
+            status_code=exc.response.status_code,
+            error=snippet,
+        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"VLM 视觉模型请求失败（HTTP {exc.response.status_code}）：{snippet}",
         ) from exc
     except httpx.HTTPError as exc:
+        log_event(
+            "invest_vlm",
+            "error",
+            model=vlm_model,
+            image_bytes=len(image_bytes),
+            error=str(exc)[:200],
+        )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"VLM 视觉模型请求失败：{exc}",
@@ -92,6 +108,13 @@ async def parse_holdings_screenshot(
         parsed = json.loads(content)
         if not isinstance(parsed, list):
             raise ValueError("VLM response is not a JSON list")
+        log_event(
+            "invest_vlm",
+            "parsed",
+            model=vlm_model,
+            image_bytes=len(image_bytes),
+            extracted_count=len(parsed),
+        )
         return parsed
     except (json.JSONDecodeError, ValueError, KeyError, IndexError, TypeError) as exc:
         raise HTTPException(
@@ -313,4 +336,5 @@ async def commit_reconcile(
 
     if adjusted > 0:
         await db.commit()
+    log_event("invest_reconcile", "commit", user_id=user_id, adjusted_count=adjusted)
     return adjusted

@@ -12,6 +12,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.constants import SHANGHAI_TZ
+from app.core.logging_config import log_event
 from app.models.invest import InvestDcaSchedule, InvestFund, InvestLot
 from app.services.invest.calendar import is_cn_trading_day, next_trading_day
 
@@ -195,6 +196,13 @@ async def handle_dca_webhook(
     )
     candidates = (await db.execute(stmt)).all()
     if not candidates:
+        log_event(
+            "invest_dca",
+            "webhook",
+            event_type=event_type,
+            matched=False,
+            reason="no_candidates",
+        )
         return DcaWebhookResult(matched=False, lot_id=None, fund_code=None, new_status=None)
 
     scheds = (
@@ -230,17 +238,33 @@ async def handle_dca_webhook(
 
     if matched_lot is None or matched_fund is None:
         if event_type == "DCA_FAILED" and len(candidates) > 1:
+            alert_title = "招行定投扣款失败（多笔待核对）"
+            log_event(
+                "invest_dca",
+                "webhook",
+                event_type=event_type,
+                matched=False,
+                candidate_count=len(candidates),
+                alert_title=alert_title,
+            )
             return DcaWebhookResult(
                 matched=False,
                 lot_id=None,
                 fund_code=None,
                 new_status=None,
-                alert_title="招行定投扣款失败（多笔待核对）",
+                alert_title=alert_title,
                 alert_body=(
                     f"当日有 {len(candidates)} 笔在途定投，收到扣款失败通知，"
                     "请打开 FlowPick 核对银行卡余额。"
                 ),
             )
+        log_event(
+            "invest_dca",
+            "webhook",
+            event_type=event_type,
+            matched=False,
+            candidate_count=len(candidates),
+        )
         return DcaWebhookResult(matched=False, lot_id=None, fund_code=None, new_status=None)
 
     if matched_lot.status != target_status:
@@ -257,6 +281,17 @@ async def handle_dca_webhook(
             "已自动从有效市值中剔除，请检查银行卡余额。"
         )
 
+    log_event(
+        "invest_dca",
+        "webhook",
+        event_type=event_type,
+        matched=True,
+        lot_id=matched_lot.id,
+        fund_id=matched_fund.id,
+        fund_code=matched_fund.fund_code,
+        new_status=target_status,
+        alert_title=alert_title,
+    )
     return DcaWebhookResult(
         matched=True,
         lot_id=matched_lot.id,

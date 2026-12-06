@@ -4,6 +4,7 @@ from app.api.v1.accounts import router as accounts_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.budgets import router as budgets_router
 from app.api.v1.categories import router as categories_router
+from app.api.v1.diagnostics import router as diagnostics_router
 from app.api.v1.email_sync import router as email_sync_router
 from app.api.v1.health import router as health_router
 from app.api.v1.invest import router as invest_router
@@ -24,3 +25,4 @@ api_router.include_router(pending_router, prefix="/pending", tags=["pending"])
 api_router.include_router(rules_router, prefix="/rules", tags=["rules"])
 api_router.include_router(email_sync_router, prefix="/email-sync", tags=["email-sync"])
 api_router.include_router(invest_router)
+api_router.include_router(diagnostics_router, prefix="/diagnostics", tags=["diagnostics"])
