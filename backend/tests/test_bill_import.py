@@ -610,8 +610,12 @@ async def test_bill_import_auto_creates_concrete_category_via_llm(
                 ]
             }
 
-    async def _fake_post(self, url: str, **kwargs):  # noqa: ARG001
-        return _FakeLlmResp()
+    orig_post = bill_import_service.httpx.AsyncClient.post
+
+    async def _fake_post(self, url: str, **kwargs):
+        if "example.com" in str(url):
+            return _FakeLlmResp()
+        return await orig_post(self, url, **kwargs)
 
     monkeypatch.setattr(bill_import_service.settings, "LLM_API_KEY", "test-key")
     monkeypatch.setattr(
@@ -701,8 +705,12 @@ async def test_ai_actions_transcribe_endpoint(
         def json(self) -> dict:
             return {"choices": [{"message": {"content": "微信在瑞幸咖啡花了十八块五"}}]}
 
-    async def _fake_asr_post(self, url: str, **kwargs):  # noqa: ARG001
-        return _FakeAsrResp()
+    orig_post = ai_action_service.httpx.AsyncClient.post
+
+    async def _fake_asr_post(self, url: str, **kwargs):
+        if "example.com" in str(url):
+            return _FakeAsrResp()
+        return await orig_post(self, url, **kwargs)
 
     monkeypatch.setattr(ai_action_service.settings, "LLM_API_KEY", "test-key")
     monkeypatch.setattr(
