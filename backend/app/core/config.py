@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     VLM_API_BASE_URL: str = ""
     VLM_API_KEY: str = ""
     VLM_MODEL: str = ""
+    ASR_MODEL: str = "qwen3.5-omni-flash"
     CLASSIFIER_MODE: Literal["rules_first", "llm_first"] = "rules_first"
     LLM_CLASSIFY_TIMEOUT_SECONDS: float = 10.0
     LLM_ENABLE_THINKING: bool = False

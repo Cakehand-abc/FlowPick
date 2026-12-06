@@ -48,6 +48,10 @@ export interface PaymentNotificationPlugin {
   openAccessibilitySettings(): Promise<void>
   consumeSharedImage(): Promise<SharedImageEvent>
   getRecentLogs(options?: { maxLines?: number }): Promise<{ lines: string[] }>
+  checkMicrophonePermission(): Promise<{ granted: boolean }>
+  requestMicrophonePermission(): Promise<{ granted: boolean }>
+  startVoiceRecording(): Promise<void>
+  stopVoiceRecording(): Promise<{ base64: string; mimeType: string; durationMs: number }>
   addListener(
     eventName: 'paymentCaptured',
     listenerFunc: (event: CapturedPaymentEvent) => void,
@@ -204,6 +208,26 @@ export const paymentBridge = {
     if (!this.isNativeAndroid()) return []
     const res = await NativePaymentBridge.getRecentLogs({ maxLines })
     return res.lines ?? []
+  },
+
+  async requestMicrophonePermission(): Promise<boolean> {
+    if (!this.isNativeAndroid()) return true
+    const res = await NativePaymentBridge.requestMicrophonePermission()
+    return res.granted
+  },
+
+  async startVoiceRecording(): Promise<void> {
+    if (!this.isNativeAndroid()) {
+      throw new Error('仅支持在 Android App 内使用原生录音')
+    }
+    await NativePaymentBridge.startVoiceRecording()
+  },
+
+  async stopVoiceRecording(): Promise<{ base64: string; mimeType: string; durationMs: number }> {
+    if (!this.isNativeAndroid()) {
+      throw new Error('仅支持在 Android App 内使用原生录音')
+    }
+    return NativePaymentBridge.stopVoiceRecording()
   },
 
   async onSharedImageReceived(

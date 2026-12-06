@@ -7,11 +7,15 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.MediaRecorder;
 import android.net.Uri;
 import android.os.Build;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.TextUtils;
+import android.util.Base64;
 
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
@@ -30,6 +34,7 @@ import com.getcapacitor.annotation.PermissionCallback;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.util.List;
 
 @CapacitorPlugin(
@@ -45,12 +50,25 @@ import java.util.List;
                 Manifest.permission.RECEIVE_SMS,
                 Manifest.permission.READ_SMS
             }
+        ),
+        @Permission(
+            alias = "microphone",
+            strings = { Manifest.permission.RECORD_AUDIO }
         )
     }
 )
 public class PaymentNotificationPlugin extends Plugin {
     private static final String BUDGET_CHANNEL_ID = "flowpick_budget_alerts";
+    private static final int VOICE_SAMPLE_RATE = 16000;
+    private static final int MAX_VOICE_PCM_BYTES = VOICE_SAMPLE_RATE * 2 * 60;
     private static volatile PaymentNotificationPlugin activeInstance;
+
+    private final Object voiceLock = new Object();
+    private AudioRecord audioRecord;
+    private ByteArrayOutputStream pcmBuffer;
+    private Thread recordingThread;
+    private volatile boolean isRecording = false;
+    private long recordingStartMs = 0L;
 
     @Override
     public void load() {
@@ -76,6 +94,7 @@ public class PaymentNotificationPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
+        stopVoiceCaptureInternal();
         if (activeInstance == this) {
             activeInstance = null;
         }
@@ -398,6 +417,174 @@ public class PaymentNotificationPlugin extends Plugin {
         }
         JSObject ret = new JSObject();
         ret.put("lines", arr);
+        call.resolve(ret);
+    }
+
+    private boolean hasMicrophonePermission() {
+        return ContextCompat.checkSelfPermission(getContext(), Manifest.permission.RECORD_AUDIO)
+            == PackageManager.PERMISSION_GRANTED;
+    }
+
+    @PluginMethod
+    public void checkMicrophonePermission(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("granted", hasMicrophonePermission());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void requestMicrophonePermission(PluginCall call) {
+        if (hasMicrophonePermission()) {
+            JSObject ret = new JSObject();
+            ret.put("granted", true);
+            call.resolve(ret);
+            return;
+        }
+        requestPermissionForAlias("microphone", call, "microphonePermCallback");
+    }
+
+    @PermissionCallback
+    private void microphonePermCallback(PluginCall call) {
+        boolean granted = getPermissionState("microphone") == PermissionState.GRANTED
+            || hasMicrophonePermission();
+        JSObject ret = new JSObject();
+        ret.put("granted", granted);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void startVoiceRecording(PluginCall call) {
+        if (!hasMicrophonePermission()) {
+            call.reject("缺少麦克风录音权限");
+            return;
+        }
+        synchronized (voiceLock) {
+            if (isRecording) {
+                call.resolve();
+                return;
+            }
+            int minBuf = AudioRecord.getMinBufferSize(
+                VOICE_SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            );
+            int bufSize = Math.max(minBuf, 4096);
+            try {
+                AudioRecord rec = new AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    VOICE_SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufSize
+                );
+                if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
+                    rec.release();
+                    call.reject("无法初始化麦克风录音");
+                    return;
+                }
+                pcmBuffer = new ByteArrayOutputStream(32768);
+                audioRecord = rec;
+                isRecording = true;
+                recordingStartMs = System.currentTimeMillis();
+                rec.startRecording();
+                recordingThread = new Thread(() -> {
+                    byte[] chunk = new byte[bufSize];
+                    while (isRecording) {
+                        int read = rec.read(chunk, 0, chunk.length);
+                        if (read > 0) {
+                            synchronized (voiceLock) {
+                                if (pcmBuffer != null && pcmBuffer.size() < MAX_VOICE_PCM_BYTES) {
+                                    pcmBuffer.write(chunk, 0, read);
+                                }
+                            }
+                        }
+                    }
+                }, "FlowPickVoiceRec");
+                recordingThread.start();
+                call.resolve();
+            } catch (SecurityException | IllegalArgumentException ex) {
+                call.reject("启动录音失败: " + ex.getMessage());
+            }
+        }
+    }
+
+    private byte[] stopVoiceCaptureInternal() {
+        AudioRecord rec;
+        Thread th;
+        ByteArrayOutputStream buf;
+        synchronized (voiceLock) {
+            isRecording = false;
+            rec = audioRecord;
+            th = recordingThread;
+            buf = pcmBuffer;
+            audioRecord = null;
+            recordingThread = null;
+            pcmBuffer = null;
+        }
+        if (rec != null) {
+            try {
+                rec.stop();
+            } catch (IllegalStateException ignored) {
+            }
+            rec.release();
+        }
+        if (th != null) {
+            try {
+                th.join(600);
+            } catch (InterruptedException ignored) {
+            }
+        }
+        return buf == null ? new byte[0] : buf.toByteArray();
+    }
+
+    private static byte[] wrapPcmAsWav(byte[] pcm, int sampleRate) {
+        int totalDataLen = pcm.length + 36;
+        int byteRate = sampleRate * 2;
+        byte[] header = new byte[44];
+        header[0] = 'R'; header[1] = 'I'; header[2] = 'F'; header[3] = 'F';
+        header[4] = (byte) (totalDataLen & 0xff);
+        header[5] = (byte) ((totalDataLen >> 8) & 0xff);
+        header[6] = (byte) ((totalDataLen >> 16) & 0xff);
+        header[7] = (byte) ((totalDataLen >> 24) & 0xff);
+        header[8] = 'W'; header[9] = 'A'; header[10] = 'V'; header[11] = 'E';
+        header[12] = 'f'; header[13] = 'm'; header[14] = 't'; header[15] = ' ';
+        header[16] = 16; header[17] = 0; header[18] = 0; header[19] = 0;
+        header[20] = 1; header[21] = 0;
+        header[22] = 1; header[23] = 0;
+        header[24] = (byte) (sampleRate & 0xff);
+        header[25] = (byte) ((sampleRate >> 8) & 0xff);
+        header[26] = (byte) ((sampleRate >> 16) & 0xff);
+        header[27] = (byte) ((sampleRate >> 24) & 0xff);
+        header[28] = (byte) (byteRate & 0xff);
+        header[29] = (byte) ((byteRate >> 8) & 0xff);
+        header[30] = (byte) ((byteRate >> 16) & 0xff);
+        header[31] = (byte) ((byteRate >> 24) & 0xff);
+        header[32] = 2; header[33] = 0;
+        header[34] = 16; header[35] = 0;
+        header[36] = 'd'; header[37] = 'a'; header[38] = 't'; header[39] = 'a';
+        header[40] = (byte) (pcm.length & 0xff);
+        header[41] = (byte) ((pcm.length >> 8) & 0xff);
+        header[42] = (byte) ((pcm.length >> 16) & 0xff);
+        header[43] = (byte) ((pcm.length >> 24) & 0xff);
+        byte[] wav = new byte[44 + pcm.length];
+        System.arraycopy(header, 0, wav, 0, 44);
+        System.arraycopy(pcm, 0, wav, 44, pcm.length);
+        return wav;
+    }
+
+    @PluginMethod
+    public void stopVoiceRecording(PluginCall call) {
+        long durationMs = Math.max(0L, System.currentTimeMillis() - recordingStartMs);
+        byte[] pcm = stopVoiceCaptureInternal();
+        if (pcm.length == 0) {
+            call.reject("未录到有效声音");
+            return;
+        }
+        byte[] wav = wrapPcmAsWav(pcm, VOICE_SAMPLE_RATE);
+        JSObject ret = new JSObject();
+        ret.put("base64", Base64.encodeToString(wav, Base64.NO_WRAP));
+        ret.put("mimeType", "audio/wav");
+        ret.put("durationMs", durationMs);
         call.resolve(ret);
     }
 }

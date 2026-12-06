@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import uuid
 from datetime import date, datetime
@@ -23,6 +24,7 @@ from app.schemas.ai_actions import (
     AiExecuteItemResult,
     AiExecuteResponse,
     AiParseResponse,
+    AiTranscribeResponse,
     ParsedAiAction,
 )
 from app.schemas.budget import BudgetAlertOut
@@ -635,3 +637,101 @@ async def execute_ai_actions(
         results=results,
         budget_alerts=budget_alerts,
     )
+
+
+_AUDIO_MIME_MAP: dict[str, tuple[str, str]] = {
+    "wav": ("wav", "audio/wav"),
+    "mp3": ("mp3", "audio/mpeg"),
+    "m4a": ("mp4", "audio/mp4"),
+    "mp4": ("mp4", "audio/mp4"),
+    "ogg": ("ogg", "audio/ogg"),
+    "webm": ("webm", "audio/webm"),
+}
+MAX_AUDIO_BYTES = 10 * 1024 * 1024
+
+
+async def transcribe_voice_audio(
+    audio_bytes: bytes,
+    filename: str,
+    user_id: int,
+) -> AiTranscribeResponse:
+    """Transcribe uploaded Chinese voice audio to text using DashScope omni/ASR model."""
+    if not audio_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="录音文件为空，请重新录制",
+        )
+    if len(audio_bytes) > MAX_AUDIO_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="录音文件超过 10 MB 上限",
+        )
+    if not (settings.LLM_API_KEY and settings.LLM_API_BASE_URL):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="未配置语音转写大模型（LLM_API_KEY / LLM_API_BASE_URL）",
+        )
+
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "wav"
+    fmt, mime = _AUDIO_MIME_MAP.get(ext, ("wav", "audio/wav"))
+    b64 = base64.b64encode(audio_bytes).decode("ascii")
+    model_name = settings.ASR_MODEL.strip() or "qwen3.5-omni-flash"
+
+    try:
+        timeout_sec = max(settings.LLM_CLASSIFY_TIMEOUT_SECONDS, 25.0)
+        async with httpx.AsyncClient(timeout=timeout_sec) as client:
+            resp = await client.post(
+                f"{settings.LLM_API_BASE_URL.rstrip('/')}/chat/completions",
+                headers={"Authorization": f"Bearer {settings.LLM_API_KEY}"},
+                json={
+                    "model": model_name,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "input_audio",
+                                    "input_audio": {
+                                        "data": f"data:{mime};base64,{b64}",
+                                        "format": fmt,
+                                    },
+                                },
+                                {
+                                    "type": "text",
+                                    "text": (
+                                        "请把这段中文语音准确转写为纯文本，"
+                                        "只输出用户说的话，不要添加任何解释或前缀。"
+                                    ),
+                                },
+                            ],
+                        }
+                    ],
+                    "temperature": 0,
+                },
+            )
+            resp.raise_for_status()
+            text = str(resp.json()["choices"][0]["message"].get("content") or "").strip()
+            text = text.strip('"“”')
+    except Exception as exc:
+        log_event("ai_actions", "transcribe_error", user_id=user_id, error=str(exc)[:200])
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="语音转文字服务暂时不可用，请稍后重试",
+        ) from exc
+
+    if not text:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="未识别到有效语音，请靠近麦克风重试",
+        )
+
+    log_event(
+        "ai_actions",
+        "transcribe",
+        user_id=user_id,
+        audio_bytes=len(audio_bytes),
+        format=fmt,
+        model=model_name,
+        text_len=len(text),
+    )
+    return AiTranscribeResponse(text=text)

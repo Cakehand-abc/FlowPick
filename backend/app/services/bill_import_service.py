@@ -33,6 +33,7 @@ from app.schemas.bill_import import (
 from app.schemas.transaction import TransactionCreate
 from app.services import transaction_service
 from app.services.category_classifier import (
+    VALID_ICON_KEYS,
     ClassificationResult,
     _load_active_categories,
     _match_builtin_keyword,
@@ -764,8 +765,11 @@ async def _batch_classify_merchants_llm(
             for idx, (_, m, g, h) in enumerate(chunk)
         ]
         prompt = (
-            f"请为以下个人历史消费商户批量分配支出分类。可选分类: {candidate_names}。"
-            f"若无法判断请选「其他支出」。\n\n" + "\n".join(lines)
+            f"请为以下个人历史消费商户批量分配精准支出分类。候选已有分类: {candidate_names}。\n"
+            "严格要求：尽量不要归入「其他支出」！"
+            "如果没有合适的已有分类（例如云服务、软件、宠物、运动、数码、美妆、鲜花、服饰、人情等），"
+            "请把 create_new 设为 true，给出 2~4 个汉字的新分类名，"
+            "并选择最贴切的 icon_key。\n\n" + "\n".join(lines)
         )
         try:
             timeout_sec = max(settings.LLM_CLASSIFY_TIMEOUT_SECONDS, 15)
@@ -791,7 +795,12 @@ async def _batch_classify_merchants_llm(
                                                     "type": "object",
                                                     "properties": {
                                                         "index": {"type": "integer"},
+                                                        "create_new": {"type": "boolean"},
                                                         "category_name": {"type": "string"},
+                                                        "icon_key": {
+                                                            "type": "string",
+                                                            "enum": sorted(VALID_ICON_KEYS),
+                                                        },
                                                         "confidence": {
                                                             "type": "number",
                                                             "minimum": 0,
@@ -800,7 +809,9 @@ async def _batch_classify_merchants_llm(
                                                     },
                                                     "required": [
                                                         "index",
+                                                        "create_new",
                                                         "category_name",
+                                                        "icon_key",
                                                         "confidence",
                                                     ],
                                                 },
@@ -829,21 +840,34 @@ async def _batch_classify_merchants_llm(
                     idx = entry.get("index")
                     if not isinstance(idx, int) or idx < 0 or idx >= len(chunk):
                         continue
-                    cat_name = str(entry.get("category_name", "")).strip()
-                    cat = cats_by_name.get(cat_name)
-                    if cat is None:
+                    cat_name = str(entry.get("category_name", "")).strip()[:32]
+                    if not cat_name or cat_name in {"其他支出", "OTHER_OR_NEW"}:
                         continue
                     try:
-                        conf_num = max(0.0, min(1.0, float(entry.get("confidence", 0.7))))
+                        conf_num = max(0.0, min(1.0, float(entry.get("confidence", 0.75))))
                     except (TypeError, ValueError):
-                        conf_num = 0.7
+                        conf_num = 0.75
                     merchant_key = chunk[idx][0]
-                    out[merchant_key] = ClassificationResult(
-                        category_id=cat.id,
-                        source="llm_tool",
-                        confidence=round(conf_num * 10000),
-                        reason="历史账单 AI 批量归类",
-                    )
+                    cat = cats_by_name.get(cat_name)
+                    if cat is not None:
+                        out[merchant_key] = ClassificationResult(
+                            category_id=cat.id,
+                            source="llm_tool",
+                            confidence=round(conf_num * 10000),
+                            reason="历史账单 AI 批量归类",
+                        )
+                    else:
+                        icon_key = str(entry.get("icon_key", "category")).strip()
+                        if icon_key not in VALID_ICON_KEYS:
+                            icon_key = "category"
+                        out[merchant_key] = ClassificationResult(
+                            category_id=None,
+                            source="llm_escalated",
+                            confidence=round(conf_num * 10000),
+                            reason=f"AI 自动创建具体分类：{cat_name}",
+                            suggested_new_category_name=cat_name,
+                            suggested_new_category_icon=icon_key,
+                        )
         except Exception as exc:
             logger.warning("Bill import LLM batch classification failed: %s", exc)
     return out
@@ -963,6 +987,35 @@ async def commit_bill_import(
                 reason="默认兜底分类",
             )
         )
+
+        # Auto-create concrete category proposed by LLM so items avoid "其他支出"
+        if item.type == "expense" and cls_res.suggested_new_category_name:
+            new_cat_name = cls_res.suggested_new_category_name.strip()[:32]
+            existing_or_created = exp_cats_by_name.get(new_cat_name)
+            if existing_or_created is None and new_cat_name:
+                new_icon = (
+                    cls_res.suggested_new_category_icon
+                    if cls_res.suggested_new_category_icon in VALID_ICON_KEYS
+                    else "category"
+                )
+                existing_or_created = Category(
+                    user_id=user_id,
+                    type="expense",
+                    name=new_cat_name,
+                    icon=new_icon,
+                    sort_order=99,
+                )
+                db.add(existing_or_created)
+                await db.flush()
+                exp_cats_by_name[existing_or_created.name] = existing_or_created
+                exp_cats_by_id[existing_or_created.id] = existing_or_created
+            if existing_or_created is not None:
+                cls_res = ClassificationResult(
+                    category_id=existing_or_created.id,
+                    source=cls_res.source,
+                    confidence=cls_res.confidence,
+                    reason=cls_res.reason,
+                )
 
         acc_id = (
             accounts_by_last4.get(item.card_last4)

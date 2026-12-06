@@ -553,3 +553,175 @@ async def test_reimbursement_suggestions_offset_and_ai_copilot(
     )
     assert sugg_after.status_code == 200
     assert sugg_after.json()["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_bill_import_auto_creates_concrete_category_via_llm(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    user = User(
+        username=f"bill_autocat_{uuid.uuid4().hex[:8]}",
+        password_hash="hashed",
+        display_name="AutoCat User",
+    )
+    db_session.add(user)
+    await db_session.flush()
+    ledger = Ledger(owner_id=user.id, name="日常账本", is_default=True)
+    acc = Account(user_id=user.id, name="支付宝", type="alipay", balance_cents=10000)
+    cat_other = Category(user_id=user.id, type="expense", name="其他支出", icon="other-expense")
+    db_session.add_all([ledger, acc, cat_other])
+    await db_session.commit()
+
+    class _FakeLlmResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "arguments": json.dumps(
+                                            {
+                                                "results": [
+                                                    {
+                                                        "index": 0,
+                                                        "create_new": True,
+                                                        "category_name": "云服务",
+                                                        "icon_key": "telecom",
+                                                        "confidence": 0.92,
+                                                    }
+                                                ]
+                                            },
+                                            ensure_ascii=False,
+                                        )
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+
+    async def _fake_post(self, url: str, **kwargs):  # noqa: ARG001
+        return _FakeLlmResp()
+
+    monkeypatch.setattr(bill_import_service.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(
+        bill_import_service.settings, "LLM_API_BASE_URL", "https://example.com/v1"
+    )
+    monkeypatch.setattr(bill_import_service.settings, "LLM_MODEL", "deepseek-v4.1-flash")
+    monkeypatch.setattr(bill_import_service.httpx.AsyncClient, "post", _fake_post)
+
+    csv_body = "\n".join(
+        [
+            "支付宝交易流水明细",
+            (
+                "交易时间,交易分类,交易对方,对方账号,商品说明,收/支,"
+                "金额,收/付款方式,交易状态,交易订单号,商家订单号,备注"
+            ),
+            (
+                "2026-12-06 10:00:00,生活服务,阿里云计算有限公司,"
+                "aliyun@alipay.com,ECS主机,支出,35.00,支付宝,交易成功,ALI_C1,/,"
+            ),
+            (
+                "2026-12-06 11:00:00,生活服务,阿里云计算有限公司,"
+                "aliyun@alipay.com,OSS存储,支出,12.00,支付宝,交易成功,ALI_C2,/,"
+            ),
+        ]
+    )
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+    p_resp = await async_client.post(
+        "/api/v1/bill-import/preview",
+        headers=headers,
+        files={"file": ("ali.csv", csv_body.encode("utf-8"), "text/csv")},
+    )
+    assert p_resp.status_code == 200
+    preview = p_resp.json()
+    assert preview["expense_count"] == 2
+
+    c_resp = await async_client.post(
+        "/api/v1/bill-import/commit",
+        headers=headers,
+        json={
+            "platform": "alipay",
+            "items": preview["items"],
+            "auto_confirm": True,
+            "use_llm": True,
+            "include_income": True,
+        },
+    )
+    assert c_resp.status_code == 200
+    assert c_resp.json()["imported_confirmed_count"] == 2
+
+    new_cats = (
+        await db_session.scalars(
+            select(Category).where(Category.user_id == user.id, Category.name == "云服务")
+        )
+    ).all()
+    assert len(new_cats) == 1
+    assert new_cats[0].icon == "telecom"
+
+    tx_rows = (
+        await db_session.scalars(select(Transaction).where(Transaction.user_id == user.id))
+    ).all()
+    assert len(tx_rows) == 2
+    assert all(tx.category_id == new_cats[0].id for tx in tx_rows)
+
+
+@pytest.mark.asyncio
+async def test_ai_actions_transcribe_endpoint(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wave
+
+    from app.services import ai_action_service
+
+    user = User(
+        username=f"asr_user_{uuid.uuid4().hex[:8]}",
+        password_hash="hashed",
+        display_name="ASR User",
+    )
+    db_session.add(user)
+    await db_session.commit()
+
+    class _FakeAsrResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"choices": [{"message": {"content": "微信在瑞幸咖啡花了十八块五"}}]}
+
+    async def _fake_asr_post(self, url: str, **kwargs):  # noqa: ARG001
+        return _FakeAsrResp()
+
+    monkeypatch.setattr(ai_action_service.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(
+        ai_action_service.settings, "LLM_API_BASE_URL", "https://example.com/v1"
+    )
+    monkeypatch.setattr(ai_action_service.httpx.AsyncClient, "post", _fake_asr_post)
+
+    wav_buf = io.BytesIO()
+    with wave.open(wav_buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 1600)
+
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+    resp = await async_client.post(
+        "/api/v1/ai-actions/transcribe",
+        headers=headers,
+        files={"file": ("voice.wav", wav_buf.getvalue(), "audio/wav")},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["text"] == "微信在瑞幸咖啡花了十八块五"

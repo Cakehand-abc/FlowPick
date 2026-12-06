@@ -52,3 +52,7 @@ class AiExecuteResponse(BaseModel):
     executed_count: int
     results: list[AiExecuteItemResult]
     budget_alerts: list[BudgetAlertOut] = Field(default_factory=list)
+
+
+class AiTranscribeResponse(BaseModel):
+    text: str
