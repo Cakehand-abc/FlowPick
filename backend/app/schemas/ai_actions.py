@@ -10,6 +10,8 @@ from app.schemas.budget import BudgetAlertOut
 
 AiActionType = Literal[
     "create_transaction",
+    "delete_transaction",
+    "clear_transactions",
     "delete_fund",
     "update_fund",
     "adjust_fund_holding",

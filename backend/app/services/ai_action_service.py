@@ -10,7 +10,7 @@ from typing import Any
 
 import httpx
 from fastapi import HTTPException, status
-from sqlalchemy import or_, select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -19,6 +19,7 @@ from app.core.logging_config import log_event
 from app.models.account import Account
 from app.models.category import Category
 from app.models.invest import InvestDcaSchedule, InvestFund, InvestStrategyRule
+from app.models.pending_transaction import PendingTransaction
 from app.models.transaction import Transaction
 from app.schemas.ai_actions import (
     AiExecuteItemResult,
@@ -34,9 +35,17 @@ from app.services import transaction_service
 from app.services.invest.reconcile import commit_reconcile
 from app.services.invest.seed import seed_default_invest_portfolio
 
-_DANGER_ACTIONS = {"delete_fund", "delete_dca_schedule", "delete_strategy_rule"}
+_DANGER_ACTIONS = {
+    "delete_fund",
+    "delete_dca_schedule",
+    "delete_strategy_rule",
+    "delete_transaction",
+    "clear_transactions",
+}
 _VALID_ACTIONS = {
     "create_transaction",
+    "delete_transaction",
+    "clear_transactions",
     "delete_fund",
     "update_fund",
     "adjust_fund_holding",
@@ -196,7 +205,13 @@ async def parse_natural_language_actions(
         '8. "delete_strategy_rule": {"rule_id":整数} (risk_level=danger)\n'
         '9. "offset_reimbursement": {"expense_tx_id":支出流水id,"income_tx_id":收入流水id,'
         '"amount_cents":抵消分或null(省略表示按两笔较小值抵消)} '
-        "(用于跨平台报销/AA收款抵消支出，从 recent_transactions 找对应记录)\n\n"
+        "(用于跨平台报销/AA收款抵消支出，从 recent_transactions 找对应记录)\n"
+        '10. "delete_transaction": {"tx_id":整数} '
+        "(删除单笔收支流水，从 recent_transactions 找 id，risk_level 必须为 danger)\n"
+        '11. "clear_transactions": {"year_month":"YYYY-MM"或null,'
+        '"include_pending":布尔值} '
+        "(批量清空指定月份或全部收支记录并同步恢复/归零余额；year_month=null "
+        "表示清空全部，risk_level 必须为 danger)\n\n"
         "注意：\n"
         "- 金额一律换算成整数分（例如 18.5 元 -> 1850，100 元 -> 10000）。\n"
         "- 份额一律乘 100 取整（例如 100 份 -> 10000）。\n"
@@ -606,6 +621,98 @@ async def execute_ai_actions(
                 )
                 ok = True
                 detail = f"已核销报销/AA 抵消 ¥{res_off.offset_amount_cents / 100:.2f}"
+
+            elif action.action_type == "delete_transaction":
+                tx_id = int(p.get("tx_id") or 0)
+                await transaction_service.delete_transaction(db, user_id, tx_id)
+                ok, detail = True, f"已删除收支流水 #{tx_id}"
+
+            elif action.action_type == "clear_transactions":
+                ym = p.get("year_month")
+                include_pending = bool(p.get("include_pending", True))
+                if ym:
+                    resolved_ym, start_utc, end_utc = transaction_service.resolve_month_range(
+                        str(ym)
+                    )
+                    txs = (
+                        await db.scalars(
+                            select(Transaction)
+                            .where(
+                                Transaction.user_id == user_id,
+                                Transaction.is_deleted.is_(False),
+                                Transaction.occurred_at >= start_utc,
+                                Transaction.occurred_at < end_utc,
+                            )
+                            .with_for_update()
+                        )
+                    ).all()
+                    acc_ids = {t.account_id for t in txs} | {
+                        t.target_account_id for t in txs if t.target_account_id is not None
+                    }
+                    acc_map = await transaction_service._lock_accounts(db, user_id, acc_ids)
+                    for t in txs:
+                        transaction_service._apply_delta(
+                            acc_map,
+                            t.type,
+                            t.amount_cents,
+                            t.account_id,
+                            t.target_account_id,
+                            reverse=True,
+                        )
+                        t.is_deleted = True
+                    if include_pending:
+                        await db.execute(
+                            update(PendingTransaction)
+                            .where(
+                                PendingTransaction.user_id == user_id,
+                                PendingTransaction.occurred_at >= start_utc,
+                                PendingTransaction.occurred_at < end_utc,
+                            )
+                            .values(merged_into_id=None)
+                        )
+                        await db.execute(
+                            delete(PendingTransaction).where(
+                                PendingTransaction.user_id == user_id,
+                                PendingTransaction.occurred_at >= start_utc,
+                                PendingTransaction.occurred_at < end_utc,
+                            )
+                        )
+                    await db.commit()
+                    ok = True
+                    detail = f"已清空 {resolved_ym} 共 {len(txs)} 笔收支记录"
+                else:
+                    txs = (
+                        await db.scalars(
+                            select(Transaction)
+                            .where(
+                                Transaction.user_id == user_id,
+                                Transaction.is_deleted.is_(False),
+                            )
+                            .with_for_update()
+                        )
+                    ).all()
+                    await db.execute(
+                        update(Transaction)
+                        .where(Transaction.user_id == user_id, Transaction.is_deleted.is_(False))
+                        .values(is_deleted=True)
+                    )
+                    await db.execute(
+                        update(Account)
+                        .where(Account.user_id == user_id)
+                        .values(balance_cents=0)
+                    )
+                    if include_pending:
+                        await db.execute(
+                            update(PendingTransaction)
+                            .where(PendingTransaction.user_id == user_id)
+                            .values(merged_into_id=None)
+                        )
+                        await db.execute(
+                            delete(PendingTransaction).where(PendingTransaction.user_id == user_id)
+                        )
+                    await db.commit()
+                    ok = True
+                    detail = f"已清空全部 {len(txs)} 笔收支记录并归零账户余额"
         except HTTPException as exc:
             await db.rollback()
             detail = str(exc.detail)

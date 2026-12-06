@@ -4,6 +4,8 @@ import type { BudgetAlertItem } from './bookkeeping'
 export interface ParsedAiAction {
   action_type:
     | 'create_transaction'
+    | 'delete_transaction'
+    | 'clear_transactions'
     | 'delete_fund'
     | 'update_fund'
     | 'adjust_fund_holding'

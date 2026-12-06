@@ -153,3 +153,97 @@ async def test_ai_actions_parse_and_execute_full_flow(
     assert codes_after["017641"]["confirmed_shares_1e2"] == 10000
     assert len(ov_after["strategy_rules"]) == 1
     assert ov_after["strategy_rules"][0]["trigger_return_bp"] == 1500
+
+
+@pytest.mark.asyncio
+async def test_ai_actions_delete_and_clear_transactions(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    from datetime import datetime
+
+    from app.core.constants import SHANGHAI_TZ
+    from app.models.transaction import Transaction
+
+    user = User(
+        username=f"ai_clear_{uuid.uuid4().hex[:8]}",
+        password_hash="hashed",
+        display_name="AI Clear User",
+    )
+    db_session.add(user)
+    await db_session.flush()
+
+    ledger = Ledger(owner_id=user.id, name="日常账本", is_default=True)
+    acc = Account(user_id=user.id, name="支付宝", type="alipay", balance_cents=-5000)
+    cat = Category(user_id=user.id, type="expense", name="餐饮", icon="food")
+    db_session.add_all([ledger, acc, cat])
+    await db_session.flush()
+
+    t1 = Transaction(
+        client_tx_id=uuid.uuid4(),
+        ledger_id=ledger.id,
+        user_id=user.id,
+        account_id=acc.id,
+        category_id=cat.id,
+        type="expense",
+        amount_cents=2000,
+        occurred_at=datetime(2026, 12, 5, 12, 0, 0, tzinfo=SHANGHAI_TZ),
+        note="午饭",
+    )
+    t2 = Transaction(
+        client_tx_id=uuid.uuid4(),
+        ledger_id=ledger.id,
+        user_id=user.id,
+        account_id=acc.id,
+        category_id=cat.id,
+        type="expense",
+        amount_cents=3000,
+        occurred_at=datetime(2026, 12, 6, 12, 0, 0, tzinfo=SHANGHAI_TZ),
+        note="晚饭",
+    )
+    db_session.add_all([t1, t2])
+    await db_session.commit()
+
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+
+    # 1. Single delete
+    del_resp = await async_client.post(
+        "/api/v1/ai-actions/execute",
+        headers=headers,
+        json={
+            "actions": [
+                {
+                    "action_type": "delete_transaction",
+                    "summary": "删除午饭 20 元",
+                    "risk_level": "danger",
+                    "params": {"tx_id": t1.id},
+                }
+            ]
+        },
+    )
+    assert del_resp.status_code == 200
+    assert del_resp.json()["executed_count"] == 1
+    await db_session.refresh(acc)
+    assert acc.balance_cents == -3000
+
+    # 2. Clear all transactions
+    clr_resp = await async_client.post(
+        "/api/v1/ai-actions/execute",
+        headers=headers,
+        json={
+            "actions": [
+                {
+                    "action_type": "clear_transactions",
+                    "summary": "清空全部收支记录",
+                    "risk_level": "danger",
+                    "params": {"year_month": None, "include_pending": True},
+                }
+            ]
+        },
+    )
+    assert clr_resp.status_code == 200
+    assert clr_resp.json()["executed_count"] == 1
+    await db_session.refresh(acc)
+    await db_session.refresh(t2)
+    assert acc.balance_cents == 0
+    assert t2.is_deleted is True
