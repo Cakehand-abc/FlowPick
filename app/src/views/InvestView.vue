@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { showConfirmDialog, showFailToast, showSuccessToast } from 'vant'
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import {
@@ -793,9 +793,18 @@ watch(
   },
 )
 
+function handleDataChanged(): void {
+  void loadAll()
+}
+
 onMounted(async () => {
+  window.addEventListener('flowpick:data-changed', handleDataChanged)
   await loadAll()
   await tryAutoReconcileShared()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('flowpick:data-changed', handleDataChanged)
 })
 </script>
 

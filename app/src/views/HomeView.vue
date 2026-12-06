@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { showConfirmDialog, showToast } from 'vant'
 
@@ -262,7 +262,12 @@ async function handleDelete(tx: TransactionItem): Promise<void> {
   }
 }
 
+function handleDataChanged(): void {
+  void Promise.all([loadInvestSummary(), loadBudgetBar(), loadPendingCount()])
+}
+
 onMounted(async () => {
+  window.addEventListener('flowpick:data-changed', handleDataChanged)
   try {
     await Promise.all([
       store.loadAll(),
@@ -273,6 +278,10 @@ onMounted(async () => {
   } catch {
     showToast('拉取账务数据失败，请检查后端连接')
   }
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('flowpick:data-changed', handleDataChanged)
 })
 </script>
 

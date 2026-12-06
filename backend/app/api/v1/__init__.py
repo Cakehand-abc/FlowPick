@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from app.api.v1.accounts import router as accounts_router
+from app.api.v1.ai_actions import router as ai_actions_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.budgets import router as budgets_router
 from app.api.v1.categories import router as categories_router
@@ -26,3 +27,4 @@ api_router.include_router(rules_router, prefix="/rules", tags=["rules"])
 api_router.include_router(email_sync_router, prefix="/email-sync", tags=["email-sync"])
 api_router.include_router(invest_router)
 api_router.include_router(diagnostics_router, prefix="/diagnostics", tags=["diagnostics"])
+api_router.include_router(ai_actions_router, prefix="/ai-actions", tags=["ai-actions"])

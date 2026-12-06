@@ -1,0 +1,153 @@
+"""Tests for two-step AI natural-language-to-action parsing and execution."""
+
+from __future__ import annotations
+
+import json
+import uuid
+
+import pytest
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import settings
+from app.core.security import create_access_token
+from app.models.account import Account
+from app.models.category import Category
+from app.models.user import User
+from app.services import ai_action_service
+
+
+@pytest.mark.asyncio
+async def test_ai_actions_parse_and_execute_full_flow(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = User(
+        username=f"ai_user_{uuid.uuid4().hex[:8]}",
+        password_hash="hashed",
+        display_name="AI User",
+    )
+    db_session.add(user)
+    await db_session.flush()
+
+    acc = Account(user_id=user.id, name="微信零钱", type="wechat", balance_cents=10000)
+    cat = Category(user_id=user.id, type="expense", name="餐饮", icon="food")
+    db_session.add_all([acc, cat])
+    await db_session.commit()
+    await db_session.refresh(acc)
+    await db_session.refresh(cat)
+
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+    ov = await async_client.get("/api/v1/invest/overview", headers=headers)
+    assert ov.status_code == 200
+    funds_by_code = {f["fund_code"]: f["id"] for f in ov.json()["funds"]}
+    sp500_id = funds_by_code["017641"]
+    csi300_id = funds_by_code["000311"]
+
+    mocked_llm = {
+        "reply": "已识别 4 项操作（包含 1 项删除操作），请确认后执行。",
+        "actions": [
+            {
+                "action_type": "create_transaction",
+                "summary": "微信在瑞幸咖啡支出 ¥18.50",
+                "risk_level": "normal",
+                "params": {
+                    "type": "expense",
+                    "amount_cents": 1850,
+                    "account_id": acc.id,
+                    "category_id": cat.id,
+                    "note": "瑞幸咖啡",
+                },
+            },
+            {
+                "action_type": "adjust_fund_holding",
+                "summary": "调整标普500份额为 100.00 份",
+                "risk_level": "normal",
+                "params": {
+                    "fund_id": sp500_id,
+                    "actual_shares_1e2": 10000,
+                    "actual_cost_cents": 12000,
+                },
+            },
+            {
+                "action_type": "upsert_strategy_rule",
+                "summary": "设置标普500涨超 15% 止盈卖出 50%",
+                "risk_level": "normal",
+                "params": {
+                    "fund_id": sp500_id,
+                    "rule_type": "TAKE_PROFIT",
+                    "trigger_return_bp": 1500,
+                    "action_mode": "PERCENT",
+                    "action_value": 50,
+                    "note": "AI配置止盈",
+                },
+            },
+            {
+                "action_type": "delete_fund",
+                "summary": "删除景顺长城沪深300指数增强A",
+                "risk_level": "normal",
+                "params": {"fund_id": csi300_id},
+            },
+        ],
+    }
+
+    class _FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"choices": [{"message": {"content": json.dumps(mocked_llm)}}]}
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args) -> None:
+            return None
+
+        async def post(self, _url: str, **_kwargs):
+            return _FakeResp()
+
+    monkeypatch.setattr(settings, "LLM_API_BASE_URL", "https://example.com/v1")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(settings, "LLM_MODEL", "deepseek-v4.1-flash")
+    monkeypatch.setattr(ai_action_service.httpx, "AsyncClient", _FakeClient)
+
+    parse_resp = await async_client.post(
+        "/api/v1/ai-actions/parse",
+        headers=headers,
+        json={
+            "text": (
+                "在瑞幸咖啡花了18.5元，把标普500调成100份并设置涨15%止盈50%，"
+                "顺便删掉景顺沪深300"
+            )
+        },
+    )
+    assert parse_resp.status_code == 200
+    parsed = parse_resp.json()
+    assert len(parsed["actions"]) == 4
+    assert parsed["actions"][3]["risk_level"] == "danger"
+
+    exec_resp = await async_client.post(
+        "/api/v1/ai-actions/execute",
+        headers=headers,
+        json={"actions": parsed["actions"]},
+    )
+    assert exec_resp.status_code == 200
+    exec_data = exec_resp.json()
+    assert exec_data["executed_count"] == 4
+    assert all(r["ok"] for r in exec_data["results"])
+
+    acc_after = (await async_client.get("/api/v1/accounts", headers=headers)).json()["items"]
+    assert acc_after[0]["balance_cents"] == 8150
+
+    ov_after = (await async_client.get("/api/v1/invest/overview", headers=headers)).json()
+    codes_after = {f["fund_code"]: f for f in ov_after["funds"]}
+    assert "000311" not in codes_after
+    assert codes_after["017641"]["confirmed_shares_1e2"] == 10000
+    assert len(ov_after["strategy_rules"]) == 1
+    assert ov_after["strategy_rules"][0]["trigger_return_bp"] == 1500

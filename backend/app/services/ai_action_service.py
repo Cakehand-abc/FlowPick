@@ -1,0 +1,591 @@
+"""Two-step AI natural language command parser and safe executor."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import date, datetime
+from typing import Any
+
+import httpx
+from fastapi import HTTPException, status
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import settings
+from app.core.constants import MAX_AMOUNT_CENTS, SHANGHAI_TZ
+from app.core.logging_config import log_event
+from app.models.account import Account
+from app.models.category import Category
+from app.models.invest import InvestDcaSchedule, InvestFund, InvestStrategyRule
+from app.schemas.ai_actions import (
+    AiExecuteItemResult,
+    AiExecuteResponse,
+    AiParseResponse,
+    ParsedAiAction,
+)
+from app.schemas.budget import BudgetAlertOut
+from app.schemas.invest import ReconcileCommitItem
+from app.schemas.transaction import TransactionCreate
+from app.services import transaction_service
+from app.services.invest.reconcile import commit_reconcile
+from app.services.invest.seed import seed_default_invest_portfolio
+
+_DANGER_ACTIONS = {"delete_fund", "delete_dca_schedule", "delete_strategy_rule"}
+_VALID_ACTIONS = {
+    "create_transaction",
+    "delete_fund",
+    "update_fund",
+    "adjust_fund_holding",
+    "upsert_dca_schedule",
+    "delete_dca_schedule",
+    "upsert_strategy_rule",
+    "delete_strategy_rule",
+}
+
+
+async def parse_natural_language_actions(
+    db: AsyncSession,
+    user_id: int,
+    text: str,
+) -> AiParseResponse:
+    """Use configured text LLM to convert Chinese natural language into previewable actions."""
+    if not (settings.LLM_API_KEY and settings.LLM_API_BASE_URL and settings.LLM_MODEL):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="未配置文本大模型（LLM_API_KEY / LLM_API_BASE_URL / LLM_MODEL）",
+        )
+
+    await seed_default_invest_portfolio(db, user_id)
+    await db.commit()
+
+    accounts = (
+        await db.scalars(
+            select(Account)
+            .where(Account.user_id == user_id, Account.is_archived.is_(False))
+            .order_by(Account.sort_order.asc(), Account.id.asc())
+        )
+    ).all()
+    categories = (
+        await db.scalars(
+            select(Category)
+            .where(
+                or_(Category.user_id.is_(None), Category.user_id == user_id),
+                Category.is_archived.is_(False),
+            )
+            .order_by(Category.sort_order.asc(), Category.id.asc())
+        )
+    ).all()
+    funds = (
+        await db.scalars(
+            select(InvestFund)
+            .where(InvestFund.user_id == user_id)
+            .order_by(InvestFund.id.asc())
+        )
+    ).all()
+    schedules = (
+        await db.scalars(
+            select(InvestDcaSchedule)
+            .where(InvestDcaSchedule.user_id == user_id)
+            .order_by(InvestDcaSchedule.id.asc())
+        )
+    ).all()
+    rules = (
+        await db.scalars(
+            select(InvestStrategyRule)
+            .where(InvestStrategyRule.user_id == user_id)
+            .order_by(InvestStrategyRule.id.asc())
+        )
+    ).all()
+
+    now_sh = datetime.now(SHANGHAI_TZ)
+    ctx_snapshot = {
+        "now_shanghai": now_sh.isoformat(timespec="seconds"),
+        "accounts": [
+            {"id": a.id, "name": a.name, "type": a.type, "card_last4": a.card_last4}
+            for a in accounts
+        ],
+        "categories": [{"id": c.id, "type": c.type, "name": c.name} for c in categories],
+        "funds": [
+            {
+                "id": f.id,
+                "code": f.fund_code,
+                "name": f.fund_name,
+                "status": f.status,
+                "daily_limit_cents": f.daily_purchase_limit_cents,
+            }
+            for f in funds
+        ],
+        "dca_schedules": [
+            {
+                "id": s.id,
+                "fund_id": s.fund_id,
+                "amount_cents": s.amount_cents,
+                "frequency": s.frequency,
+                "schedule_days": s.schedule_days,
+                "is_active": s.is_active,
+            }
+            for s in schedules
+        ],
+        "strategy_rules": [
+            {
+                "id": r.id,
+                "fund_id": r.fund_id,
+                "rule_type": r.rule_type,
+                "trigger_return_bp": r.trigger_return_bp,
+                "action_mode": r.action_mode,
+                "action_value": r.action_value,
+            }
+            for r in rules
+        ],
+    }
+
+    prompt = (
+        "你是个人记账与资产配置助手 FlowPick 的操作解析器。\n"
+        "请结合用户的真实账户/分类/基金/定投/策略规则上下文，"
+        "把用户自然语言指令解析成可执行 JSON。\n"
+        "严格返回 JSON 对象，格式：\n"
+        '{"reply":"给用户的简短中文确认说明","actions":[{"action_type":"...",'
+        '"summary":"单条操作中文摘要","risk_level":"normal"|"danger","params":{...}}]}\n\n'
+        "支持的 action_type 及 params 字段说明：\n"
+        '1. "create_transaction": {"type":"expense"|"income"|"transfer",'
+        '"amount_cents":正整数分,"account_id":整数,"target_account_id":整数或null,'
+        '"category_id":整数或null,"occurred_at":"ISO8601时间或null","note":"商户或备注"}\n'
+        '2. "delete_fund": {"fund_id":整数} (risk_level 必须为 danger)\n'
+        '3. "update_fund": {"fund_id":整数,"status":"ACTIVE"|"LEGACY_HOLD"|null,'
+        '"daily_purchase_limit_cents":正整数分或null,"clear_limit":布尔值}\n'
+        '4. "adjust_fund_holding": {"fund_id":整数,"actual_shares_1e2":份额乘100整数或null,'
+        '"actual_value_cents":金额乘100整数或null,"actual_cost_cents":成本乘100整数或null}\n'
+        '5. "upsert_dca_schedule": {"fund_id":整数,"amount_cents":每期正整数分,'
+        '"frequency":"TRADING_DAILY"|"BIWEEKLY"|"MONTHLY_DAYS","schedule_days":[整数列表],'
+        '"anchor_date":"YYYY-MM-DD或null","match_keyword":"匹配词"}\n'
+        '6. "delete_dca_schedule": {"schedule_id":整数} '
+        "(或 {\"fund_id\":整数}, risk_level=danger)\n"
+        '7. "upsert_strategy_rule": {"fund_id":整数,"rule_type":"TAKE_PROFIT"|"BUY_DIP",'
+        '"trigger_return_bp":百分比乘100整数(如15%为1500),'
+        '"action_mode":"PERCENT"|"FIXED_CENTS",'
+        '"action_value":整数(PERCENT填50代表50%, FIXED_CENTS填分),"note":"备注"}\n'
+        '8. "delete_strategy_rule": {"rule_id":整数} (risk_level=danger)\n\n'
+        "注意：\n"
+        "- 金额一律换算成整数分（例如 18.5 元 -> 1850，100 元 -> 10000）。\n"
+        "- 份额一律乘 100 取整（例如 100 份 -> 10000）。\n"
+        "- 若无法确定或信息不足，actions 返回空数组 []，在 reply 里友好追问缺少的信息。\n"
+        f"当前上下文：{json.dumps(ctx_snapshot, ensure_ascii=False)}\n"
+        f"用户指令：{text.strip()}"
+    )
+
+    try:
+        async with httpx.AsyncClient(timeout=settings.LLM_CLASSIFY_TIMEOUT_SECONDS) as client:
+            resp = await client.post(
+                f"{settings.LLM_API_BASE_URL.rstrip('/')}/chat/completions",
+                headers={"Authorization": f"Bearer {settings.LLM_API_KEY}"},
+                json={
+                    "model": settings.LLM_MODEL,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "response_format": {"type": "json_object"},
+                    "temperature": 0,
+                },
+            )
+            resp.raise_for_status()
+            raw = resp.json()["choices"][0]["message"]["content"].strip()
+            if raw.startswith("```"):
+                raw = raw.strip("`")
+                if raw.startswith("json"):
+                    raw = raw[4:].strip()
+            data = json.loads(raw)
+    except Exception as exc:
+        log_event("ai_actions", "parse_error", user_id=user_id, error=str(exc)[:200])
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI 指令解析服务暂时不可用，请稍后重试",
+        ) from exc
+
+    reply = str(data.get("reply") or "").strip() or "已解析如下操作，请确认后执行："
+    parsed_actions: list[ParsedAiAction] = []
+    for item in data.get("actions") or []:
+        if not isinstance(item, dict):
+            continue
+        atype = item.get("action_type")
+        if atype not in _VALID_ACTIONS:
+            continue
+        risk = "danger" if atype in _DANGER_ACTIONS else "normal"
+        summary = str(item.get("summary") or atype).strip()[:255]
+        params = item.get("params")
+        parsed_actions.append(
+            ParsedAiAction(
+                action_type=atype,
+                summary=summary,
+                risk_level=risk,
+                params=params if isinstance(params, dict) else {},
+            )
+        )
+
+    log_event(
+        "ai_actions",
+        "parse",
+        user_id=user_id,
+        text=text[:200],
+        action_count=len(parsed_actions),
+        action_types=[a.action_type for a in parsed_actions],
+    )
+    return AiParseResponse(reply=reply, actions=parsed_actions)
+
+
+async def _exec_create_transaction(
+    db: AsyncSession,
+    user_id: int,
+    params: dict[str, Any],
+    alerts_out: list[BudgetAlertOut],
+) -> tuple[bool, str]:
+    tx_type = str(params.get("type") or "expense")
+    if tx_type not in {"expense", "income", "transfer"}:
+        return False, "交易类型无效"
+    try:
+        amount_cents = int(params.get("amount_cents") or 0)
+    except (TypeError, ValueError):
+        return False, "金额无效"
+    if amount_cents <= 0 or amount_cents > MAX_AMOUNT_CENTS:
+        return False, "金额超出允许范围"
+
+    account_id = params.get("account_id")
+    if account_id is not None:
+        owned_acc = await db.scalar(
+            select(Account.id).where(
+                Account.id == int(account_id),
+                Account.user_id == user_id,
+                Account.is_archived.is_(False),
+            )
+        )
+        account_id = owned_acc
+    if account_id is None:
+        account_id = await db.scalar(
+            select(Account.id)
+            .where(Account.user_id == user_id, Account.is_archived.is_(False))
+            .order_by(Account.sort_order.asc(), Account.id.asc())
+            .limit(1)
+        )
+    if account_id is None:
+        return False, "未找到可用账户"
+
+    target_account_id = params.get("target_account_id")
+    category_id = params.get("category_id")
+    if tx_type != "transfer":
+        target_account_id = None
+        if category_id is not None:
+            valid_cat = await db.scalar(
+                select(Category.id).where(
+                    Category.id == int(category_id),
+                    Category.type == tx_type,
+                    Category.is_archived.is_(False),
+                    or_(Category.user_id.is_(None), Category.user_id == user_id),
+                )
+            )
+            category_id = valid_cat
+        if category_id is None:
+            category_id = await db.scalar(
+                select(Category.id)
+                .where(
+                    Category.type == tx_type,
+                    Category.is_archived.is_(False),
+                    or_(Category.user_id.is_(None), Category.user_id == user_id),
+                )
+                .order_by(Category.sort_order.asc(), Category.id.asc())
+                .limit(1)
+            )
+        if category_id is None:
+            return False, "未找到可用分类"
+    else:
+        category_id = None
+        if target_account_id is None or int(target_account_id) == int(account_id):
+            return False, "转账缺少有效的转入账户"
+        target_account_id = int(target_account_id)
+
+    occurred_at = None
+    if params.get("occurred_at"):
+        try:
+            occurred_at = datetime.fromisoformat(str(params["occurred_at"]))
+        except ValueError:
+            occurred_at = None
+
+    tx_out, _ = await transaction_service.create_transaction(
+        db,
+        user_id,
+        TransactionCreate(
+            client_tx_id=uuid.uuid4(),
+            type=tx_type,  # type: ignore[arg-type]
+            amount_cents=amount_cents,
+            account_id=int(account_id),
+            target_account_id=target_account_id,
+            category_id=int(category_id) if category_id is not None else None,
+            occurred_at=occurred_at,
+            note=str(params.get("note") or "")[:255],
+        ),
+    )
+    alerts_out.extend(tx_out.budget_alerts)
+    return True, f"已记入 {tx_out.type} ¥{amount_cents / 100:.2f}"
+
+
+async def execute_ai_actions(
+    db: AsyncSession,
+    user_id: int,
+    actions: list[ParsedAiAction],
+) -> AiExecuteResponse:
+    """Execute confirmed AI-parsed actions safely under strict user ownership checks."""
+    results: list[AiExecuteItemResult] = []
+    budget_alerts: list[BudgetAlertOut] = []
+    executed = 0
+
+    for action in actions:
+        ok = False
+        detail = ""
+        p = action.params
+        try:
+            if action.action_type == "create_transaction":
+                ok, detail = await _exec_create_transaction(db, user_id, p, budget_alerts)
+
+            elif action.action_type == "delete_fund":
+                fund_id = int(p.get("fund_id") or 0)
+                fund = await db.scalar(
+                    select(InvestFund).where(
+                        InvestFund.id == fund_id,
+                        InvestFund.user_id == user_id,
+                    )
+                )
+                if fund is None:
+                    detail = "未找到该基金"
+                else:
+                    name = fund.fund_name
+                    await db.delete(fund)
+                    await db.commit()
+                    ok, detail = True, f"已删除基金「{name}」"
+
+            elif action.action_type == "update_fund":
+                fund_id = int(p.get("fund_id") or 0)
+                fund = await db.scalar(
+                    select(InvestFund).where(
+                        InvestFund.id == fund_id,
+                        InvestFund.user_id == user_id,
+                    )
+                )
+                if fund is None:
+                    detail = "未找到该基金"
+                else:
+                    if p.get("status") in {"ACTIVE", "LEGACY_HOLD"}:
+                        fund.status = p["status"]
+                    if p.get("clear_limit") is True:
+                        fund.daily_purchase_limit_cents = None
+                    elif p.get("daily_purchase_limit_cents") is not None:
+                        fund.daily_purchase_limit_cents = max(
+                            100, int(p["daily_purchase_limit_cents"])
+                        )
+                    await db.commit()
+                    ok, detail = True, f"已更新「{fund.fund_name}」参数"
+
+            elif action.action_type == "adjust_fund_holding":
+                fund_id = int(p.get("fund_id") or 0)
+                shares_1e2 = (
+                    max(0, int(p["actual_shares_1e2"]))
+                    if p.get("actual_shares_1e2") is not None
+                    else None
+                )
+                val_cents = (
+                    max(0, int(p["actual_value_cents"]))
+                    if p.get("actual_value_cents") is not None
+                    else None
+                )
+                cost_cents = (
+                    max(0, int(p["actual_cost_cents"]))
+                    if p.get("actual_cost_cents") is not None
+                    else None
+                )
+                adj = await commit_reconcile(
+                    db,
+                    user_id,
+                    [
+                        ReconcileCommitItem(
+                            fund_id=fund_id,
+                            actual_shares_1e2=shares_1e2,
+                            actual_value_cents=val_cents,
+                            actual_cost_cents=cost_cents,
+                        )
+                    ],
+                )
+                ok, detail = True, f"持仓校准已写入（变更 {adj} 项）"
+
+            elif action.action_type == "upsert_dca_schedule":
+                fund_id = int(p.get("fund_id") or 0)
+                fund = await db.scalar(
+                    select(InvestFund).where(
+                        InvestFund.id == fund_id,
+                        InvestFund.user_id == user_id,
+                    )
+                )
+                if fund is None:
+                    detail = "未找到对应定投基金"
+                else:
+                    freq = str(p.get("frequency") or "TRADING_DAILY")
+                    if freq not in {"TRADING_DAILY", "BIWEEKLY", "MONTHLY_DAYS"}:
+                        freq = "TRADING_DAILY"
+                    amt_cents = max(100, int(p.get("amount_cents") or 1000))
+                    days = [
+                        int(d) for d in (p.get("schedule_days") or []) if 1 <= int(d) <= 31
+                    ]
+                    if freq == "MONTHLY_DAYS" and not days:
+                        days = [1]
+                    anchor = None
+                    if freq == "BIWEEKLY":
+                        try:
+                            anchor = (
+                                date.fromisoformat(str(p["anchor_date"]))
+                                if p.get("anchor_date")
+                                else datetime.now(SHANGHAI_TZ).date()
+                            )
+                        except ValueError:
+                            anchor = datetime.now(SHANGHAI_TZ).date()
+                    kw = str(p.get("match_keyword") or fund.fund_name[:6])[:128]
+                    existing_sched = await db.scalar(
+                        select(InvestDcaSchedule).where(
+                            InvestDcaSchedule.user_id == user_id,
+                            InvestDcaSchedule.fund_id == fund.id,
+                            InvestDcaSchedule.is_active.is_(True),
+                        )
+                    )
+                    if existing_sched is not None:
+                        existing_sched.amount_cents = amt_cents
+                        existing_sched.frequency = freq
+                        existing_sched.schedule_days = days
+                        existing_sched.anchor_date = anchor
+                        existing_sched.match_keyword = kw
+                    else:
+                        db.add(
+                            InvestDcaSchedule(
+                                user_id=user_id,
+                                fund_id=fund.id,
+                                amount_cents=amt_cents,
+                                frequency=freq,
+                                schedule_days=days,
+                                anchor_date=anchor,
+                                match_keyword=kw,
+                            )
+                        )
+                    await db.commit()
+                    ok, detail = True, f"已保存「{fund.fund_name}」定投计划 ¥{amt_cents / 100:.2f}"
+
+            elif action.action_type == "delete_dca_schedule":
+                sched_id = p.get("schedule_id")
+                fund_id = p.get("fund_id")
+                sched = None
+                if sched_id is not None:
+                    sched = await db.scalar(
+                        select(InvestDcaSchedule).where(
+                            InvestDcaSchedule.id == int(sched_id),
+                            InvestDcaSchedule.user_id == user_id,
+                        )
+                    )
+                elif fund_id is not None:
+                    sched = await db.scalar(
+                        select(InvestDcaSchedule).where(
+                            InvestDcaSchedule.fund_id == int(fund_id),
+                            InvestDcaSchedule.user_id == user_id,
+                        )
+                    )
+                if sched is None:
+                    detail = "未找到该定投计划"
+                else:
+                    await db.delete(sched)
+                    await db.commit()
+                    ok, detail = True, "已删除定投计划"
+
+            elif action.action_type == "upsert_strategy_rule":
+                fund_id = int(p.get("fund_id") or 0)
+                fund = await db.scalar(
+                    select(InvestFund).where(
+                        InvestFund.id == fund_id,
+                        InvestFund.user_id == user_id,
+                    )
+                )
+                if fund is None:
+                    detail = "未找到对应策略基金"
+                else:
+                    rtype = str(p.get("rule_type") or "TAKE_PROFIT")
+                    if rtype not in {"TAKE_PROFIT", "BUY_DIP"}:
+                        rtype = "TAKE_PROFIT"
+                    amode = str(p.get("action_mode") or "PERCENT")
+                    if amode not in {"PERCENT", "FIXED_CENTS"}:
+                        amode = "PERCENT"
+                    trig_bp = max(100, int(p.get("trigger_return_bp") or 1500))
+                    aval = max(1, int(p.get("action_value") or 50))
+                    note = str(p.get("note") or "")[:200]
+                    existing_rule = await db.scalar(
+                        select(InvestStrategyRule).where(
+                            InvestStrategyRule.user_id == user_id,
+                            InvestStrategyRule.fund_id == fund.id,
+                            InvestStrategyRule.rule_type == rtype,
+                        )
+                    )
+                    if existing_rule is not None:
+                        existing_rule.trigger_return_bp = trig_bp
+                        existing_rule.action_mode = amode
+                        existing_rule.action_value = aval
+                        existing_rule.note = note
+                        existing_rule.is_active = True
+                    else:
+                        db.add(
+                            InvestStrategyRule(
+                                user_id=user_id,
+                                fund_id=fund.id,
+                                rule_type=rtype,
+                                trigger_return_bp=trig_bp,
+                                action_mode=amode,
+                                action_value=aval,
+                                note=note,
+                            )
+                        )
+                    await db.commit()
+                    ok, detail = True, f"已保存「{fund.fund_name}」策略规则"
+
+            elif action.action_type == "delete_strategy_rule":
+                rule_id = int(p.get("rule_id") or 0)
+                rule = await db.scalar(
+                    select(InvestStrategyRule).where(
+                        InvestStrategyRule.id == rule_id,
+                        InvestStrategyRule.user_id == user_id,
+                    )
+                )
+                if rule is None:
+                    detail = "未找到该策略规则"
+                else:
+                    await db.delete(rule)
+                    await db.commit()
+                    ok, detail = True, "已删除策略规则"
+        except HTTPException as exc:
+            await db.rollback()
+            detail = str(exc.detail)
+        except Exception as exc:
+            await db.rollback()
+            detail = str(exc)[:200]
+
+        if ok:
+            executed += 1
+        results.append(
+            AiExecuteItemResult(
+                action_type=action.action_type,
+                summary=action.summary,
+                ok=ok,
+                detail=detail,
+            )
+        )
+
+    log_event(
+        "ai_actions",
+        "execute",
+        user_id=user_id,
+        requested=len(actions),
+        executed_count=executed,
+        results=[{"type": r.action_type, "ok": r.ok, "detail": r.detail} for r in results],
+    )
+    return AiExecuteResponse(
+        executed_count=executed,
+        results=results,
+        budget_alerts=budget_alerts,
+    )
