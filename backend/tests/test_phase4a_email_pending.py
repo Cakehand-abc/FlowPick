@@ -450,3 +450,122 @@ async def test_android_alipay_refund_auto_confirms_to_alipay(
     assert tx_resp.status_code == 200
     assert tx_resp.json()["account_name"] == "支付宝"
     assert tx_resp.json()["category_name"] == "其他收入"
+
+
+@pytest.mark.asyncio
+async def test_self_transfer_bonus_income_and_reimbursed_cross_channel_dedup(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Owner self-transfers & 小荷包 return None; CMB bonuses parse as income; offset merges."""
+    from datetime import datetime
+
+    from sqlalchemy import select
+
+    from app.core.constants import SHANGHAI_TZ
+    from app.models.account import Account
+    from app.models.pending_transaction import PendingTransaction
+    from app.services import email_parser
+
+    monkeypatch.setattr(settings, "OWNER_REAL_NAME", "胡吉涵")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "")
+
+    # 1. Self-transfers & internal pockets are ignored
+    assert (
+        await email_parser.parse_candidate(
+            "一卡通账户变动通知",
+            "您账户0453于12月04日15:53实时转至他行人民币100.00，余额0.00，收款人胡吉涵",
+        )
+        is None
+    )
+    assert (
+        await email_parser.parse_candidate(
+            "一卡通账户变动通知",
+            "您账户0453于12月03日他行实时转入人民币134.85，余额134.85，付方胡吉涵",
+        )
+        is None
+    )
+    assert (
+        await email_parser.parse_candidate(
+            "小荷包「胡吉涵的小荷...」资金变动",
+            "**涵转出了0.80元，点击查看详情>",
+        )
+        is None
+    )
+
+    # 2. CMB encouragement bonus & red-packet cashout parse as income -> 奖金
+    p_bonus = await email_parser.parse_candidate(
+        "一卡通账户变动通知",
+        "招商银行支付鼓励金已于12月03日11:37成功入账至您的招商银行储蓄卡1802，人民币0.28元",
+    )
+    assert p_bonus is not None
+    assert p_bonus.type == "income"
+    assert p_bonus.amount_cents == 28
+    assert p_bonus.suggested_category_name == "奖金"
+
+    p_rp = await email_parser.parse_candidate(
+        "一卡通账户变动通知",
+        "您的账户0453已于12月01日08:51完成活动现金红包提现，人民币0.24元，余额0.24元。",
+    )
+    assert p_rp is not None
+    assert p_rp.type == "income"
+    assert p_rp.amount_cents == 24
+    assert p_rp.suggested_category_name == "奖金"
+
+    p_qp = await email_parser.parse_candidate(
+        "一卡通账户变动通知",
+        "您账户0453于12月02日19:51在支付宝-阿里云计算有限公司快捷支付10.00元，余额0.00",
+    )
+    assert p_qp is not None
+    assert p_qp.merchant == "阿里云计算有限公司"
+
+    # 3. Cross-channel dedup against confirmed PendingTransaction even if TX was deleted/offset
+    headers = await _auth_headers(async_client, db_session)
+    owner = await db_session.scalar(
+        select(User).where(User.username == settings.OWNER_USERNAME)
+    )
+    acc = await db_session.scalar(
+        select(Account).where(Account.user_id == owner.id, Account.type == "alipay")
+    )
+    ledger = await db_session.scalar(select(Ledger).where(Ledger.owner_id == owner.id))
+    assert owner is not None and acc is not None and ledger is not None
+
+    db_session.add(
+        PendingTransaction(
+            user_id=owner.id,
+            ledger_id=ledger.id,
+            source="manual_import",
+            external_id="import-ali-10",
+            fingerprint="fp-import-ali-10",
+            status="confirmed",
+            type="expense",
+            amount_cents=1000,
+            occurred_at=datetime(2026, 12, 2, 19, 50, 41, tzinfo=SHANGHAI_TZ),
+            matched_account_id=acc.id,
+            merchant="阿里云",
+            raw_subject="alipay历史账单导入",
+            raw_excerpt="阿里云",
+            confirmed_tx_id=None,
+            classification_source="user_rule",
+            classification_confidence=10000,
+            classification_reason="已导入并报销核销",
+        )
+    )
+    await db_session.commit()
+
+    email_dup = await async_client.post(
+        "/api/v1/pending/ingest",
+        headers=headers,
+        json={
+            "source": "email_imap",
+            "external_id": "<cmb-ali-dup-10@cmb>",
+            "raw_subject": "一卡通账户变动通知",
+            "raw_text": "您账户0453于12月02日19:51在支付宝-阿里云计算有限公司快捷支付10.00元",
+            "occurred_at": "2026-12-02T19:51:00+08:00",
+        },
+    )
+    assert email_dup.status_code == 200
+    # Should stay auto-merged against the confirmed import rather than adding a new pending row
+    pend_list = (await async_client.get("/api/v1/pending?status=pending", headers=headers)).json()
+    assert pend_list["pending_count"] == 0

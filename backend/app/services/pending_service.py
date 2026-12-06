@@ -267,6 +267,60 @@ async def ingest_candidate(
         )
         return await _to_pending_out(db, merged_row), "merged"
 
+    # 1b. Check if already recorded as a confirmed PendingTransaction (e.g. imported & later offset)
+    existing_confirmed_pending = await db.scalar(
+        select(PendingTransaction)
+        .where(
+            PendingTransaction.user_id == user_id,
+            PendingTransaction.status == "confirmed",
+            PendingTransaction.type == parsed.type,
+            PendingTransaction.amount_cents == parsed.amount_cents,
+            PendingTransaction.occurred_at >= window_start,
+            PendingTransaction.occurred_at <= window_end,
+        )
+        .order_by(PendingTransaction.id.asc())
+        .limit(1)
+    )
+    if existing_confirmed_pending is not None:
+        merged_row = PendingTransaction(
+            user_id=user_id,
+            ledger_id=ledger_id,
+            source=payload.source,
+            external_id=payload.external_id,
+            fingerprint=fingerprint,
+            status="merged",
+            type=parsed.type,
+            amount_cents=parsed.amount_cents,
+            occurred_at=parsed.occurred_at,
+            card_last4=parsed.card_last4,
+            matched_account_id=matched_account_id,
+            suggested_category_id=existing_confirmed_pending.suggested_category_id,
+            merchant=parsed.merchant,
+            raw_subject=payload.raw_subject[:255],
+            raw_excerpt=payload.raw_text[:500],
+            merged_into_id=existing_confirmed_pending.id,
+            confirmed_tx_id=existing_confirmed_pending.confirmed_tx_id,
+            classification_source=existing_confirmed_pending.classification_source,
+            classification_confidence=existing_confirmed_pending.classification_confidence,
+            classification_reason=existing_confirmed_pending.classification_reason,
+        )
+        db.add(merged_row)
+        raced = await _commit_or_return_existing(db, user_id, payload.source, payload.external_id)
+        if raced is not None:
+            return await _to_pending_out(db, raced), "skipped"
+        await db.refresh(merged_row)
+        log_event(
+            "pending",
+            "ingest",
+            outcome="merged_confirmed_pending",
+            source=payload.source,
+            external_id=payload.external_id,
+            amount_cents=parsed.amount_cents,
+            merchant=parsed.merchant,
+            merged_into_id=existing_confirmed_pending.id,
+        )
+        return await _to_pending_out(db, existing_confirmed_pending), "merged"
+
     # 2. Check if an active pending_transaction exists in ±5 min
     existing_pending = await db.scalar(
         select(PendingTransaction)

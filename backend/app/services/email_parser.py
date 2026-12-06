@@ -32,12 +32,14 @@ _YEARLESS_DATETIME_RE = re.compile(
 _MERCHANT_RE = re.compile(
     r"(?:商户|交易地点|对方户名|消费商户|摘要)[：:\s]+([^\s，,。；;\n]{2,40})"
 )
+_QUICK_PAY_MERCHANT_RE = re.compile(r"在([^\s，,。；;\n]{2,60}?)快捷支付")
 _BRACKET_MERCHANT_RE = re.compile(r"[（(]([^()（）]{2,80})[）)]")
 _CHANNEL_PREFIXES = (
     "银联在线支付，",
     "银联在线支付,",
     "银联在线支付-",
     "财付通-",
+    "微信支付-",
     "支付宝-",
     "网联-",
 )
@@ -61,8 +63,33 @@ GENERIC_MERCHANT_TITLES = frozenset(
 )
 
 _REFUND_KEYWORDS = ("退款", "返现", "退货")
+_STRONG_INCOME_KEYWORDS = (
+    "退款",
+    "返现",
+    "退货",
+    "鼓励金",
+    "红包提现",
+    "现金红包",
+    "成功入账",
+    "代发工资",
+    "工资存入",
+)
 _INCOME_KEYWORDS = ("存入", "入账", "收入", "转入", "工资", "奖金", "代发")
 _EXPENSE_KEYWORDS = ("消费", "支出", "扣款", "付款", "支付", "转出", "取现", "快捷支付")
+_INTERNAL_TRANSFER_EXCLUDE_KEYWORDS = (
+    "小荷包",
+    "余额宝转入",
+    "余额宝转出",
+    "零钱通转入",
+    "零钱通转出",
+)
+_SELF_TRANSFER_MARKERS = (
+    "实时转至他行",
+    "他行实时转入",
+    "转账汇款",
+    "跨行转出",
+    "跨行转入",
+)
 _INVEST_EXCLUDE_KEYWORDS = (
     "基金申购",
     "基金定投",
@@ -182,7 +209,20 @@ def suggest_category_name(tx_type: str, text: str) -> str:
     if tx_type == "income":
         if any(kw in text for kw in ("工资", "代发", "薪资", "发薪")):
             return "工资"
-        if any(kw in text for kw in ("奖金", "年终奖", "绩效", "分红")):
+        if any(
+            kw in text
+            for kw in (
+                "奖金",
+                "年终奖",
+                "绩效",
+                "分红",
+                "鼓励金",
+                "红包提现",
+                "现金红包",
+                "返现",
+                "活动红包",
+            )
+        ):
             return "奖金"
         if any(kw in text for kw in ("理财", "收益", "利息", "余额宝", "零钱通", "基金")):
             return "理财"
@@ -197,11 +237,24 @@ def suggest_category_name(tx_type: str, text: str) -> str:
 
 def normalize_merchant(raw: str) -> str:
     cleaned = raw.strip()
-    for prefix in _CHANNEL_PREFIXES:
-        if cleaned.startswith(prefix):
-            cleaned = cleaned[len(prefix) :].strip()
-            break
+    changed = True
+    while changed:
+        changed = False
+        for prefix in _CHANNEL_PREFIXES:
+            if cleaned.startswith(prefix):
+                cleaned = cleaned[len(prefix) :].strip()
+                changed = True
+                break
     return cleaned[:128]
+
+
+def _is_self_transfer(combined: str) -> bool:
+    owner_name = settings.OWNER_REAL_NAME.strip()
+    if not owner_name:
+        return False
+    if not any(marker in combined for marker in _SELF_TRANSFER_MARKERS):
+        return False
+    return bool(re.search(rf"(?:收款人|付方|付款人)[：:\s]*{re.escape(owner_name)}", combined))
 
 
 def is_generic_merchant(name: str) -> bool:
@@ -225,7 +278,7 @@ def parse_by_regex(
         return None
 
     tx_type = "expense"
-    if any(k in combined for k in _REFUND_KEYWORDS) or (
+    if any(k in combined for k in _STRONG_INCOME_KEYWORDS) or (
         any(k in combined for k in _INCOME_KEYWORDS)
         and not any(k in combined for k in _EXPENSE_KEYWORDS)
     ):
@@ -259,8 +312,11 @@ def parse_by_regex(
 
     merchant = ""
     m_match = _MERCHANT_RE.search(combined)
+    qp_match = _QUICK_PAY_MERCHANT_RE.search(combined) if not m_match else None
     if m_match:
         merchant = normalize_merchant(m_match.group(1))
+    elif qp_match:
+        merchant = normalize_merchant(qp_match.group(1))
     else:
         brackets = _BRACKET_MERCHANT_RE.findall(combined)
         if brackets:
@@ -428,8 +484,11 @@ async def parse_candidate(
     prefer_llm: bool = False,
 ) -> ParsedCandidate | None:
     combined = f"{raw_subject} {raw_text}"
-    if any(kw in combined for kw in _RECAP_EXCLUDE_KEYWORDS) or any(
-        kw in combined for kw in _INVEST_EXCLUDE_KEYWORDS
+    if (
+        any(kw in combined for kw in _RECAP_EXCLUDE_KEYWORDS)
+        or any(kw in combined for kw in _INVEST_EXCLUDE_KEYWORDS)
+        or any(kw in combined for kw in _INTERNAL_TRANSFER_EXCLUDE_KEYWORDS)
+        or _is_self_transfer(combined)
     ):
         log_event(
             "parser",

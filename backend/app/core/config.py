@@ -28,6 +28,7 @@ class Settings(BaseSettings):
 
     OWNER_USERNAME: str = "owner"
     OWNER_PASSWORD: str = "change-me-123456"
+    OWNER_REAL_NAME: str = ""
 
     CORS_ORIGINS: str = "*"
 

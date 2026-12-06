@@ -39,15 +39,15 @@ const processingIds = ref<Record<number, boolean>>({})
 function sourceBadgeText(item: PendingTransactionItem): string {
   const pct = Math.round(item.classification_confidence / 100)
   if (item.classification_source === 'user_rule') {
-    return `个人规则 ${pct}%`
+    return '个人规则'
   }
   if (item.classification_source === 'llm_tool' || item.classification_source === 'llm_escalated') {
-    return `AI ${pct}%`
+    return pct >= 75 ? '智能归类' : '待核对'
   }
   if (item.classification_source === 'builtin_keyword') {
-    return `内置规则 ${pct}%`
+    return '规则匹配'
   }
-  return '默认兜底'
+  return '待核对'
 }
 
 function formatLocalTime(iso: string): string {
