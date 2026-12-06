@@ -26,6 +26,45 @@ from app.services import transaction_service
 from app.services.category_classifier import VALID_ICON_KEYS, classify_transaction
 from app.services.email_parser import is_generic_merchant, normalize_merchant, parse_candidate
 
+_BANK_EXT_PREFIXES = (
+    "cmb.pb",
+    "com.icbc",
+    "com.chinamworld",
+    "com.android.bankabc",
+    "com.pingan",
+    "com.bankcomm",
+    "com.ecitic",
+    "com.cebbank",
+    "com.spdb",
+    "com.cib",
+    "com.cgbchina",
+)
+
+
+def _infer_account_type_from_source(
+    source: str,
+    external_id: str | None,
+    combined_text: str,
+) -> str | None:
+    ext = (external_id or "").lower()
+    if "com.eg.android.alipaygphone" in ext or ext.startswith("a11y:alipay:"):
+        return "alipay"
+    if "com.tencent.mm" in ext or ext.startswith("a11y:wechat:"):
+        return "wechat"
+    if (
+        source == "email_imap"
+        or ext.startswith("sms:")
+        or any(pkg in ext for pkg in _BANK_EXT_PREFIXES)
+    ):
+        return "bank"
+    if "微信" in combined_text:
+        return "wechat"
+    if "支付宝" in combined_text:
+        return "alipay"
+    if any(k in combined_text for k in ("银行", "卡", "银联")):
+        return "bank"
+    return None
+
 
 def _build_fingerprint(
     user_id: int,
@@ -360,13 +399,9 @@ async def ingest_candidate(
         acc_id = pending.matched_account_id
         if acc_id is None:
             combined_text = f"{payload.raw_subject} {payload.raw_text}"
-            inferred_type: str | None = None
-            if "微信" in combined_text:
-                inferred_type = "wechat"
-            elif "支付宝" in combined_text:
-                inferred_type = "alipay"
-            elif any(k in combined_text for k in ("银行", "卡", "银联")):
-                inferred_type = "bank"
+            inferred_type = _infer_account_type_from_source(
+                payload.source, payload.external_id, combined_text
+            )
             if inferred_type is not None:
                 acc_id = await db.scalar(
                     select(Account.id)

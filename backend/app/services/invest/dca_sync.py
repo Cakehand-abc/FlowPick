@@ -13,8 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.constants import SHANGHAI_TZ
 from app.core.logging_config import log_event
-from app.models.invest import InvestDcaSchedule, InvestFund, InvestLot
-from app.services.invest.calendar import is_cn_trading_day, next_trading_day
+from app.models.invest import InvestDcaSchedule, InvestFund, InvestGroup, InvestLot
+from app.services.invest.calendar import (
+    is_cn_trading_day,
+    is_qdii_us_trading_day,
+    next_qdii_us_trading_day,
+    next_trading_day,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,7 +40,22 @@ class DcaWebhookResult:
     alert_body: str | None = None
 
 
-def _monthly_nominal_date(schedule_days: list[int], target_date: date) -> date | None:
+def _is_us_qdii_fund(fund: InvestFund, group_code: str | None) -> bool:
+    if group_code in {"US_SP500", "US_NDX100"}:
+        return True
+    upper_name = fund.fund_name.upper()
+    return any(
+        kw in upper_name
+        for kw in ("QDII", "标普", "纳斯达克", "纳指", "美股", "NASDAQ", "S&P")
+    )
+
+
+def _monthly_nominal_date(
+    schedule_days: list[int],
+    target_date: date,
+    *,
+    next_td_fn=next_trading_day,
+) -> date | None:
     """Return nominal date in target_date's month (or prev month) rolling onto target_date."""
     candidates: list[tuple[int, int]] = [(target_date.year, target_date.month)]
     if target_date.month == 1:
@@ -50,12 +70,17 @@ def _monthly_nominal_date(schedule_days: list[int], target_date: date) -> date |
                 continue
             clamped = min(day_num, last_dom)
             base_d = date(year, month, clamped)
-            if next_trading_day(base_d) == target_date:
+            if next_td_fn(base_d) == target_date:
                 return base_d
     return None
 
 
-def _biweekly_nominal_date(anchor_date: date | None, target_date: date) -> date | None:
+def _biweekly_nominal_date(
+    anchor_date: date | None,
+    target_date: date,
+    *,
+    next_td_fn=next_trading_day,
+) -> date | None:
     """Return biweekly nominal date d_k = anchor_date + 14k rolling onto target_date."""
     if anchor_date is None or target_date < anchor_date:
         return None
@@ -65,7 +90,7 @@ def _biweekly_nominal_date(anchor_date: date | None, target_date: date) -> date 
         if k < 0:
             continue
         nominal = anchor_date + timedelta(days=14 * k)
-        if next_trading_day(nominal) == target_date:
+        if next_td_fn(nominal) == target_date:
             return nominal
     return None
 
@@ -85,8 +110,9 @@ async def run_dca_prebooking(
         )
 
     stmt = (
-        select(InvestDcaSchedule, InvestFund)
+        select(InvestDcaSchedule, InvestFund, InvestGroup.code)
         .join(InvestFund, InvestDcaSchedule.fund_id == InvestFund.id)
+        .outerjoin(InvestGroup, InvestFund.group_id == InvestGroup.id)
         .where(
             InvestDcaSchedule.is_active.is_(True),
             InvestFund.status == "ACTIVE",
@@ -99,14 +125,23 @@ async def run_dca_prebooking(
     created = 0
     skipped_existing = 0
 
-    for sched, fund in rows:
+    for sched, fund, group_code in rows:
+        is_us = _is_us_qdii_fund(fund, group_code)
+        if is_us and not is_qdii_us_trading_day(target_date):
+            continue
+        next_td_fn = next_qdii_us_trading_day if is_us else next_trading_day
+
         nominal_d: date | None = None
         if sched.frequency == "TRADING_DAILY":
             nominal_d = target_date
         elif sched.frequency == "BIWEEKLY":
-            nominal_d = _biweekly_nominal_date(sched.anchor_date, target_date)
+            nominal_d = _biweekly_nominal_date(
+                sched.anchor_date, target_date, next_td_fn=next_td_fn
+            )
         elif sched.frequency == "MONTHLY_DAYS":
-            nominal_d = _monthly_nominal_date(sched.schedule_days or [], target_date)
+            nominal_d = _monthly_nominal_date(
+                sched.schedule_days or [], target_date, next_td_fn=next_td_fn
+            )
 
         if nominal_d is None:
             continue

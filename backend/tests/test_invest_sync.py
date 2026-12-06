@@ -412,3 +412,69 @@ async def test_biweekly_dca_schedule_holiday_rollover_and_idempotency(db_session
     assert r1.created_count == 1
     assert r2.created_count == 0
     assert r2.skipped_existing_count == 1
+
+
+@pytest.mark.asyncio
+async def test_qdii_us_holiday_skip_and_rollover(db_session) -> None:
+    """US Thanksgiving (2026-11-26) skips US QDII prebooking & rolls schedule to 2026-11-27."""
+    user = User(username="us_hol_u", password_hash="hashed", display_name="US")
+    db_session.add(user)
+    await db_session.flush()
+    await seed_default_invest_portfolio(db_session, user.id)
+
+    sp500 = await db_session.scalar(
+        select(InvestFund).where(InvestFund.user_id == user.id, InvestFund.fund_code == "017641")
+    )
+    csi = await db_session.scalar(
+        select(InvestFund).where(InvestFund.user_id == user.id, InvestFund.fund_code == "000311")
+    )
+    assert sp500 is not None and csi is not None
+
+    db_session.add_all(
+        [
+            InvestDcaSchedule(
+                user_id=user.id,
+                fund_id=sp500.id,
+                amount_cents=1_000,
+                frequency="BIWEEKLY",
+                anchor_date=date(2026, 11, 26),
+                schedule_days=[],
+                match_keyword="标普500",
+                is_active=True,
+            ),
+            InvestDcaSchedule(
+                user_id=user.id,
+                fund_id=csi.id,
+                amount_cents=10_000,
+                frequency="BIWEEKLY",
+                anchor_date=date(2026, 11, 26),
+                schedule_days=[],
+                match_keyword="沪深300",
+                is_active=True,
+            ),
+        ]
+    )
+    await db_session.commit()
+
+    # Thanksgiving 2026-11-26: A-share CSI300 prebooks, US SP500 skips
+    r_thx = await run_dca_prebooking(db_session, date(2026, 11, 26), user_id=user.id)
+    assert r_thx.created_count == 1
+    lots_thx = (
+        await db_session.scalars(select(InvestLot).where(InvestLot.user_id == user.id))
+    ).all()
+    assert len(lots_thx) == 1
+    assert lots_thx[0].fund_id == csi.id
+
+    # Next joint day 2026-11-27: SP500 rolls over and prebooks
+    r_fri = await run_dca_prebooking(db_session, date(2026, 11, 27), user_id=user.id)
+    assert r_fri.created_count == 1
+    lots_all = (
+        await db_session.scalars(
+            select(InvestLot)
+            .where(InvestLot.user_id == user.id)
+            .order_by(InvestLot.id.asc())
+        )
+    ).all()
+    assert len(lots_all) == 2
+    assert lots_all[1].fund_id == sp500.id
+    assert lots_all[1].trade_date == date(2026, 11, 27)

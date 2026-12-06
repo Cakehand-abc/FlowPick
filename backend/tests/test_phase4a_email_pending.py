@@ -413,3 +413,40 @@ async def test_accessibility_receipt_llm_first_and_fallback(
     )
     assert fallback is not None
     assert fallback.amount_cents == 1590
+
+
+@pytest.mark.asyncio
+async def test_android_alipay_refund_auto_confirms_to_alipay(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Alipay notification without '支付宝' in body still routes to 支付宝 via externalId."""
+    monkeypatch.setattr(settings, "AUTO_CONFIRM_PENDING_ENABLED", True)
+    monkeypatch.setattr(settings, "AUTO_CONFIRM_MIN_CONFIDENCE", 0)
+    monkeypatch.setattr(settings, "LLM_API_KEY", "")
+    headers = await _auth_headers(async_client, db_session)
+
+    resp = await async_client.post(
+        "/api/v1/pending/ingest",
+        headers=headers,
+        json={
+            "source": "android_notify",
+            "external_id": "android:com.eg.android.AlipayGphone:1796567600:1234",
+            "raw_subject": "退款提醒",
+            "raw_text": "你收到一笔32.74元退款，点此查看账单详情!",
+            "occurred_at": "2026-12-06T22:34:00+08:00",
+        },
+    )
+    assert resp.status_code == 201
+    p = resp.json()
+    assert p["status"] == "confirmed"
+    assert p["type"] == "income"
+    assert p["amount_cents"] == 3274
+    tx_resp = await async_client.get(
+        f"/api/v1/transactions/{p['confirmed_tx_id']}",
+        headers=headers,
+    )
+    assert tx_resp.status_code == 200
+    assert tx_resp.json()["account_name"] == "支付宝"
+    assert tx_resp.json()["category_name"] == "其他收入"
