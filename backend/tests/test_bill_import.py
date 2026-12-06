@@ -251,7 +251,8 @@ async def test_wechat_csv_xlsx_and_alipay_gb18030_parsing_and_refund_netting(
     assert da["expense_count"] == 3
     assert da["total_expense_cents"] == 11900
     assert da["skipped_income_count"] == 1
-    assert da["skipped_refund_count"] == 5
+    # Skipped refunds: ALI2002, ALI2003_1, ALI2006_RET, ALI2006 = 4
+    assert da["skipped_refund_count"] == 4
     ali_ext = {i["external_id"]: i for i in da["items"]}
     assert ali_ext["alipay:ALI2003"]["amount_cents"] == 9000
     assert ali_ext["alipay:ALI2003"]["partial_refund_cents"] == 3000
