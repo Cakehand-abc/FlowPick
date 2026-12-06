@@ -7,6 +7,7 @@ import uuid
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -244,6 +245,8 @@ async def test_ai_actions_delete_and_clear_transactions(
     assert clr_resp.status_code == 200
     assert clr_resp.json()["executed_count"] == 1
     await db_session.refresh(acc)
-    await db_session.refresh(t2)
     assert acc.balance_cents == 0
-    assert t2.is_deleted is True
+    remaining = (
+        await db_session.scalars(select(Transaction).where(Transaction.user_id == user.id))
+    ).all()
+    assert remaining == []
