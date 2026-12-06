@@ -13,6 +13,7 @@ from app.core.config import settings
 from app.core.security import create_access_token
 from app.models.account import Account
 from app.models.category import Category
+from app.models.ledger import Ledger
 from app.models.user import User
 from app.services import ai_action_service
 
@@ -31,9 +32,10 @@ async def test_ai_actions_parse_and_execute_full_flow(
     db_session.add(user)
     await db_session.flush()
 
+    ledger = Ledger(owner_id=user.id, name="日常账本", is_default=True)
     acc = Account(user_id=user.id, name="微信零钱", type="wechat", balance_cents=10000)
     cat = Category(user_id=user.id, type="expense", name="餐饮", icon="food")
-    db_session.add_all([acc, cat])
+    db_session.add_all([ledger, acc, cat])
     await db_session.commit()
     await db_session.refresh(acc)
     await db_session.refresh(cat)
