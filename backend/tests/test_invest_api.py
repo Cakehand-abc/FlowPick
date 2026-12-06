@@ -613,24 +613,25 @@ async def test_vlm_model_separation_and_invest_exclusion(
 
 @pytest.mark.asyncio
 async def test_reconcile_amount_and_profit_mode(
-    client,
-    auth_headers: dict[str, str],
+    async_client: AsyncClient,
     db_session,
 ) -> None:
     """Reconcile computes shares from NAV and cost from value-profit without manual share input."""
-    from datetime import date
-
     from sqlalchemy import select
 
-    from app.models.invest import InvestFund, InvestNavHistory
+    from app.models.invest import InvestNavHistory
     from app.services.invest.reconcile import build_reconcile_diffs
 
-    ov = await client.get("/api/v1/invest/overview", headers=auth_headers)
+    user = User(username="rec_amt_user", password_hash="hashed", display_name="RA")
+    db_session.add(user)
+    await db_session.commit()
+    tok = create_access_token(str(user.id))
+    headers = {"Authorization": f"Bearer {tok}"}
+
+    ov = await async_client.get("/api/v1/invest/overview", headers=headers)
     assert ov.status_code == 200
     sp500 = next(f for f in ov.json()["funds"] if f["fund_code"] == "017641")
     fund_id = sp500["id"]
-    user_id = (await db_session.scalar(select(InvestFund.user_id).where(InvestFund.id == fund_id)))
-    assert user_id is not None
 
     existing_nav = await db_session.scalar(
         select(InvestNavHistory).where(
@@ -650,7 +651,7 @@ async def test_reconcile_amount_and_profit_mode(
 
     diffs = await build_reconcile_diffs(
         db_session,
-        user_id,
+        user.id,
         [
             {
                 "fund_code": "017641",
@@ -667,9 +668,9 @@ async def test_reconcile_amount_and_profit_mode(
     assert diffs[0].actual_value_cents == 25000
     assert diffs[0].actual_cost_cents == 23500
 
-    res = await client.post(
+    res = await async_client.post(
         "/api/v1/invest/reconcile/commit",
-        headers=auth_headers,
+        headers=headers,
         json={
             "items": [
                 {
@@ -683,7 +684,7 @@ async def test_reconcile_amount_and_profit_mode(
     assert res.status_code == 200
     assert res.json()["adjusted_count"] == 1
 
-    ov2 = await client.get("/api/v1/invest/overview", headers=auth_headers)
+    ov2 = await async_client.get("/api/v1/invest/overview", headers=headers)
     assert ov2.status_code == 200
     f2 = next(f for f in ov2.json()["funds"] if f["id"] == fund_id)
     assert f2["confirmed_shares_1e2"] == 20000
