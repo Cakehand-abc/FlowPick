@@ -38,6 +38,7 @@ DEFAULT_INCOME_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("工资", "salary"),
     ("奖金", "bonus"),
     ("理财", "investment"),
+    ("转账收款", "transfer"),
     ("其他收入", "other-income"),
 )
 

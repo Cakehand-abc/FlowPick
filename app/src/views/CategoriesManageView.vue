@@ -22,7 +22,9 @@ const saving = ref(false)
 const iconOptions = [
   'food',
   'coffee',
+  'snack',
   'transport',
+  'express',
   'shopping',
   'daily',
   'housing',
@@ -30,10 +32,19 @@ const iconOptions = [
   'medical',
   'telecom',
   'education',
+  'cloud',
+  'digital',
+  'pet',
+  'social',
+  'beauty',
+  'sport',
+  'travel',
+  'subscription',
   'other-expense',
   'salary',
   'bonus',
   'investment',
+  'transfer',
   'other-income',
 ]
 
@@ -140,8 +151,8 @@ onMounted(() => {
       >
         <template #icon>
           <van-icon
-            :name="resolveCategoryIcon(cat.icon).icon"
-            :color="resolveCategoryIcon(cat.icon).color"
+            :name="resolveCategoryIcon(cat.icon, cat.name).icon"
+            :color="resolveCategoryIcon(cat.icon, cat.name).color"
             size="20"
             style="margin-right: 10px"
           />

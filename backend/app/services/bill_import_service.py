@@ -38,6 +38,7 @@ from app.services.category_classifier import (
     _load_active_categories,
     _match_builtin_keyword,
     _match_user_rule,
+    infer_icon_key_for_category,
     upsert_learned_merchant_rule,
 )
 from app.services.email_parser import normalize_merchant
@@ -780,7 +781,8 @@ async def _batch_classify_merchants_llm(
             "严格要求：尽量不要归入「其他支出」！"
             "如果没有合适的已有分类（例如云服务、软件、宠物、运动、数码、美妆、鲜花、服饰、人情等），"
             "请把 create_new 设为 true，给出 2~4 个汉字的新分类名，"
-            "并选择最贴切的 icon_key。\n\n" + "\n".join(lines)
+            "并选择最贴切的 icon_key（严禁选 other-expense 或 category，例如快递物流选 express，"
+            "云服务软件选 cloud，零食奶茶选 snack）。\n\n" + "\n".join(lines)
         )
         try:
             timeout_sec = max(settings.LLM_CLASSIFY_TIMEOUT_SECONDS, 15)
@@ -868,9 +870,9 @@ async def _batch_classify_merchants_llm(
                             reason="历史账单 AI 批量归类",
                         )
                     else:
-                        icon_key = str(entry.get("icon_key", "category")).strip()
-                        if icon_key not in VALID_ICON_KEYS:
-                            icon_key = "category"
+                        icon_key = infer_icon_key_for_category(
+                            cat_name, str(entry.get("icon_key", "category"))
+                        )
                         out[merchant_key] = ClassificationResult(
                             category_id=None,
                             source="llm_escalated",
@@ -1033,10 +1035,8 @@ async def commit_bill_import(
             new_cat_name = cls_res.suggested_new_category_name.strip()[:32]
             existing_or_created = exp_cats_by_name.get(new_cat_name)
             if existing_or_created is None and new_cat_name:
-                new_icon = (
-                    cls_res.suggested_new_category_icon
-                    if cls_res.suggested_new_category_icon in VALID_ICON_KEYS
-                    else "category"
+                new_icon = infer_icon_key_for_category(
+                    new_cat_name, cls_res.suggested_new_category_icon
                 )
                 existing_or_created = Category(
                     user_id=user_id,

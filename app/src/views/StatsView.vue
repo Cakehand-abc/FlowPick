@@ -57,7 +57,7 @@ function renderPieChart(): void {
   const data = activeCategoryList.value.map((item) => ({
     name: item.category_name,
     value: item.amount_cents / 100,
-    itemStyle: { color: resolveCategoryIcon(item.category_icon).color },
+    itemStyle: { color: resolveCategoryIcon(item.category_icon, item.category_name).color },
   }))
   pieChart.setOption({
     tooltip: { trigger: 'item', formatter: '{b}: ¥{c} ({d}%)' },
@@ -339,8 +339,8 @@ onBeforeUnmount(() => {
         >
           <template #icon>
             <van-icon
-              :name="resolveCategoryIcon(item.category_icon).icon"
-              :color="resolveCategoryIcon(item.category_icon).color"
+              :name="resolveCategoryIcon(item.category_icon, item.category_name).icon"
+              :color="resolveCategoryIcon(item.category_icon, item.category_name).color"
               size="18"
               style="margin-right: 8px"
             />

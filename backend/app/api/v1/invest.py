@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import logging
 import time
+import uuid
 from datetime import date, datetime, timedelta
 from typing import Annotated, Literal
 
@@ -32,6 +33,9 @@ from app.schemas.invest import (
     CashBucketOut,
     CashBucketUpdate,
     ComparisonRowOut,
+    DcaImportCommitRequest,
+    DcaImportCommitResponse,
+    DcaScreenshotResponse,
     DcaSuggestItemOut,
     DcaSuggestRequest,
     DcaSuggestResponse,
@@ -42,6 +46,8 @@ from app.schemas.invest import (
     InvestFundCreate,
     InvestFundOut,
     InvestFundUpdate,
+    InvestGroupCreate,
+    InvestGroupOut,
     InvestLotOut,
     InvestOverviewOut,
     L1MetricOut,
@@ -75,8 +81,11 @@ from app.services.invest.nav_sync import (
     sync_single_fund_nav,
 )
 from app.services.invest.reconcile import (
+    build_dca_import_preview,
     build_reconcile_diffs,
+    commit_dca_import,
     commit_reconcile,
+    parse_dca_screenshot,
     parse_holdings_screenshot,
 )
 
@@ -604,6 +613,45 @@ async def update_invest_config(
         monthly_trading_days=cfg.monthly_trading_days,
         annual_check_mmdd=cfg.annual_check_mmdd,
     )
+
+
+@router.post("/groups", response_model=InvestGroupOut, status_code=status.HTTP_201_CREATED)
+async def create_invest_group(
+    payload: InvestGroupCreate,
+    db: DbDep,
+    current_user: UserDep,
+) -> InvestGroup:
+    await seed_default_invest_portfolio(db, current_user.id)
+    existing_codes = set(
+        (
+            await db.scalars(
+                select(InvestGroup.code).where(InvestGroup.user_id == current_user.id)
+            )
+        ).all()
+    )
+    max_sort = (
+        await db.scalar(
+            select(func.max(InvestGroup.sort_order)).where(
+                InvestGroup.user_id == current_user.id
+            )
+        )
+    ) or 0
+    while True:
+        code = f"CUSTOM_{uuid.uuid4().hex[:6].upper()}"
+        if code not in existing_codes:
+            break
+    grp = InvestGroup(
+        user_id=current_user.id,
+        asset_class=payload.asset_class,
+        code=code,
+        name=payload.name.strip(),
+        target_weight_bp=payload.target_weight_bp,
+        sort_order=int(max_sort) + 1,
+    )
+    db.add(grp)
+    await db.commit()
+    await db.refresh(grp)
+    return grp
 
 
 @router.put("/groups/weights", status_code=status.HTTP_200_OK)
@@ -1280,6 +1328,53 @@ async def create_dca_schedule(
     await db.commit()
     await db.refresh(sched)
     return sched
+
+
+@router.post("/dca-schedules/import-screenshot", response_model=DcaScreenshotResponse)
+async def import_dca_screenshot(
+    file: UploadDep,
+    db: DbDep,
+    current_user: UserDep,
+) -> DcaScreenshotResponse:
+    if file.content_type not in ALLOWED_IMAGE_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="仅支持 JPEG / PNG / WebP 格式图片",
+        )
+    data = await file.read()
+    if len(data) > MAX_SCREENSHOT_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="图片大小不能超过 8MB",
+        )
+    await seed_default_invest_portfolio(db, current_user.id)
+    await db.commit()
+    existing_funds = list(
+        (await db.scalars(select(InvestFund).where(InvestFund.user_id == current_user.id))).all()
+    )
+    existing_groups = list(
+        (await db.scalars(select(InvestGroup).where(InvestGroup.user_id == current_user.id))).all()
+    )
+    extracted = await parse_dca_screenshot(
+        data,
+        file.content_type,
+        existing_funds=existing_funds,
+        existing_groups=existing_groups,
+    )
+    items, unmatched = await build_dca_import_preview(
+        db, current_user.id, extracted, auto_create=True
+    )
+    return DcaScreenshotResponse(items=items, unmatched_names=unmatched)
+
+
+@router.post("/dca-schedules/import-commit", response_model=DcaImportCommitResponse)
+async def import_dca_commit(
+    payload: DcaImportCommitRequest,
+    db: DbDep,
+    current_user: UserDep,
+) -> DcaImportCommitResponse:
+    created, updated = await commit_dca_import(db, current_user.id, payload.items)
+    return DcaImportCommitResponse(created_count=created, updated_count=updated)
 
 
 @router.patch("/dca-schedules/{schedule_id}", response_model=DcaScheduleOut)

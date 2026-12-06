@@ -292,15 +292,15 @@ async function handleDeleteCurrent(): Promise<void> {
             :style="{
               backgroundColor:
                 selectedCategoryId === cat.id
-                  ? resolveCategoryIcon(cat.icon).color
+                  ? resolveCategoryIcon(cat.icon, cat.name).color
                   : '#f2f3f5',
               color:
                 selectedCategoryId === cat.id
                   ? '#ffffff'
-                  : resolveCategoryIcon(cat.icon).color,
+                  : resolveCategoryIcon(cat.icon, cat.name).color,
             }"
           >
-            <van-icon :name="resolveCategoryIcon(cat.icon).icon" size="22" />
+            <van-icon :name="resolveCategoryIcon(cat.icon, cat.name).icon" size="22" />
           </div>
           <span class="category-label">{{ cat.name }}</span>
         </button>

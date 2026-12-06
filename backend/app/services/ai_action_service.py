@@ -32,7 +32,7 @@ from app.schemas.budget import BudgetAlertOut
 from app.schemas.invest import ReconcileCommitItem
 from app.schemas.transaction import OffsetReimbursementRequest, TransactionCreate
 from app.services import transaction_service
-from app.services.invest.reconcile import commit_reconcile
+from app.services.invest.reconcile import commit_reconcile, resolve_or_create_fund
 from app.services.invest.seed import seed_default_invest_portfolio
 
 _DANGER_ACTIONS = {
@@ -193,9 +193,12 @@ async def parse_natural_language_actions(
         '"daily_purchase_limit_cents":正整数分或null,"clear_limit":布尔值}\n'
         '4. "adjust_fund_holding": {"fund_id":整数,"actual_shares_1e2":份额乘100整数或null,'
         '"actual_value_cents":金额乘100整数或null,"actual_cost_cents":成本乘100整数或null}\n'
-        '5. "upsert_dca_schedule": {"fund_id":整数,"amount_cents":每期正整数分,'
+        '5. "upsert_dca_schedule": {"fund_id":整数或null,'
+        '"fund_name":"基金名称(若funds里没有也可填，将自动建档)",'
+        '"fund_code":"6位代码或null","amount_cents":每期正整数分,'
         '"frequency":"TRADING_DAILY"|"BIWEEKLY"|"MONTHLY_DAYS","schedule_days":[整数列表],'
-        '"anchor_date":"YYYY-MM-DD或null","match_keyword":"匹配词"}\n'
+        '"anchor_date":"YYYY-MM-DD或null","match_keyword":"匹配词"} '
+        "(支持一次批量输出多条 upsert_dca_schedule)\n"
         '6. "delete_dca_schedule": {"schedule_id":整数} '
         "(或 {\"fund_id\":整数}, risk_level=danger)\n"
         '7. "upsert_strategy_rule": {"fund_id":整数,"rule_type":"TAKE_PROFIT"|"BUY_DIP",'
@@ -459,13 +462,26 @@ async def execute_ai_actions(
                 ok, detail = True, f"持仓校准已写入（变更 {adj} 项）"
 
             elif action.action_type == "upsert_dca_schedule":
-                fund_id = int(p.get("fund_id") or 0)
-                fund = await db.scalar(
-                    select(InvestFund).where(
-                        InvestFund.id == fund_id,
-                        InvestFund.user_id == user_id,
+                fund_id_raw = p.get("fund_id")
+                fund = None
+                if fund_id_raw is not None:
+                    fund = await db.scalar(
+                        select(InvestFund).where(
+                            InvestFund.id == int(fund_id_raw),
+                            InvestFund.user_id == user_id,
+                        )
                     )
-                )
+                if fund is None:
+                    fname_hint = str(p.get("fund_name") or p.get("match_keyword") or "").strip()
+                    fcode_hint = str(p.get("fund_code") or "").strip() or None
+                    if fname_hint or fcode_hint:
+                        fund, _ = await resolve_or_create_fund(
+                            db,
+                            user_id,
+                            fund_code=fcode_hint,
+                            fund_name=fname_hint or fcode_hint,
+                            auto_create=True,
+                        )
                 if fund is None:
                     detail = "未找到对应定投基金"
                 else:

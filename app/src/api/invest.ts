@@ -192,6 +192,29 @@ export interface ReconcileDiffItem {
   auto_created?: boolean
 }
 
+export interface DcaScreenshotItemOut {
+  fund_id: number | null
+  fund_code: string | null
+  fund_name: string
+  auto_created: boolean
+  amount_cents: number
+  frequency: 'TRADING_DAILY' | 'BIWEEKLY' | 'MONTHLY_DAYS'
+  anchor_date: string | null
+  schedule_days: number[]
+  match_keyword: string
+  existing_schedule_id: number | null
+  raw_freq_text: string
+}
+
+export interface DcaImportCommitItem {
+  fund_id: number
+  amount_cents: number
+  frequency: 'TRADING_DAILY' | 'BIWEEKLY' | 'MONTHLY_DAYS'
+  anchor_date?: string | null
+  schedule_days: number[]
+  match_keyword?: string
+}
+
 export function formatCents(cents: number): string {
   return (cents / 100).toLocaleString('zh-CN', {
     minimumFractionDigits: 2,
@@ -333,6 +356,43 @@ export async function deleteDcaSchedule(id: number): Promise<void> {
   await http.delete(`/api/v1/invest/dca-schedules/${id}`)
 }
 
+export async function importDcaScreenshot(
+  file: File,
+): Promise<{ items: DcaScreenshotItemOut[]; unmatched_names: string[] }> {
+  const form = new FormData()
+  form.append('file', file)
+  const { data } = await http.postForm<{
+    items: DcaScreenshotItemOut[]
+    unmatched_names: string[]
+  }>('/api/v1/invest/dca-schedules/import-screenshot', form, { timeout: 45000 })
+  return data
+}
+
+export async function commitDcaImport(
+  items: DcaImportCommitItem[],
+): Promise<{ created_count: number; updated_count: number }> {
+  const { data } = await http.post<{ created_count: number; updated_count: number }>(
+    '/api/v1/invest/dca-schedules/import-commit',
+    { items },
+  )
+  return data
+}
+
+export async function createInvestGroup(payload: {
+  asset_class: 'EQUITY' | 'GOLD' | 'BOND'
+  name: string
+  target_weight_bp?: number
+}): Promise<{ id: number; asset_class: string; code: string; name: string; target_weight_bp: number }> {
+  const { data } = await http.post<{
+    id: number
+    asset_class: string
+    code: string
+    name: string
+    target_weight_bp: number
+  }>('/api/v1/invest/groups', payload)
+  return data
+}
+
 export async function createCashBucket(payload: {
   name: string
   bucket_type: 'SHORT_TERM_BUDGET' | 'EMERGENCY_RESERVE'
@@ -361,6 +421,7 @@ export async function createFund(payload: {
   fund_code: string
   fund_name: string
   daily_purchase_limit_cents?: number | null
+  status?: 'ACTIVE' | 'LEGACY_HOLD'
 }): Promise<void> {
   await http.post('/api/v1/invest/funds', payload, { timeout: 25000 })
 }

@@ -19,7 +19,9 @@ VALID_ICON_KEYS = frozenset(
     {
         "food",
         "coffee",
+        "snack",
         "transport",
+        "express",
         "shopping",
         "daily",
         "housing",
@@ -27,14 +29,60 @@ VALID_ICON_KEYS = frozenset(
         "medical",
         "telecom",
         "education",
+        "cloud",
+        "digital",
+        "pet",
+        "social",
+        "beauty",
+        "sport",
+        "travel",
+        "subscription",
         "other-expense",
         "salary",
         "bonus",
         "investment",
+        "transfer",
         "other-income",
         "category",
     }
 )
+
+_ICON_KEYWORD_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("快递", "物流", "邮寄", "驿站", "寄件"), "express"),
+    (("零食", "水果", "奶茶", "甜品", "雪糕", "茶饮"), "snack"),
+    (("云", "服务器", "软件", "工具", "域名"), "cloud"),
+    (("数码", "电子", "电脑", "手机", "配件"), "digital"),
+    (("宠物", "猫", "狗", "宠"), "pet"),
+    (("人情", "礼金", "红包", "聚会", "随礼"), "social"),
+    (("美妆", "护肤", "理发", "美容", "造型"), "beauty"),
+    (("运动", "健身", "球", "跑步", "瑜伽"), "sport"),
+    (("旅游", "酒店", "机票", "门票", "景区"), "travel"),
+    (("会员", "订阅", "影音", "视频", "音乐"), "subscription"),
+    (("转账", "收款"), "transfer"),
+    (("咖啡", "拿铁", "美式"), "coffee"),
+    (("餐饮", "外卖", "美食", "火锅", "饭"), "food"),
+    (("交通", "打车", "地铁", "公交", "停车", "高速"), "transport"),
+    (("购物", "服饰", "鞋", "衣", "百货"), "shopping"),
+    (("日用", "超市", "生活"), "daily"),
+    (("住房", "房租", "水电", "物业"), "housing"),
+    (("医疗", "药", "医院", "体检"), "medical"),
+    (("通讯", "话费", "宽带", "流量"), "telecom"),
+    (("学习", "教育", "书", "课程"), "education"),
+)
+
+
+def infer_icon_key_for_category(name: str, suggested_icon: str | None = None) -> str:
+    """Resolve a concrete semantic icon key from LLM suggestion or category name."""
+    cleaned = (suggested_icon or "").strip()
+    if cleaned in VALID_ICON_KEYS and cleaned not in {"other-expense", "other-income", "category"}:
+        return cleaned
+    lowered = (name or "").strip().lower()
+    for kws, icon_key in _ICON_KEYWORD_RULES:
+        if any(kw in lowered for kw in kws):
+            return icon_key
+    if cleaned in VALID_ICON_KEYS:
+        return cleaned
+    return "category"
 
 
 @dataclass
@@ -293,9 +341,7 @@ async def _classify_with_llm_inner(
 
     action = tier4_args.get("action")
     t4_name = str(tier4_args.get("category_name", "")).strip()[:32]
-    t4_icon = str(tier4_args.get("icon_key", "category"))
-    if t4_icon not in VALID_ICON_KEYS:
-        t4_icon = "category"
+    t4_icon = infer_icon_key_for_category(t4_name, str(tier4_args.get("icon_key", "category")))
     t4_conf = max(
         0, min(10000, round(_safe_confidence(tier4_args.get("confidence"), 0.5) * 10000))
     )

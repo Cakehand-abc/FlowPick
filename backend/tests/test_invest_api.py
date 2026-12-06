@@ -745,3 +745,111 @@ async def test_fuzzy_match_and_auto_create_missing_fund(
     codes = {f["fund_code"]: f for f in ov_after.json()["funds"]}
     assert "000051" in codes
     assert codes["000051"]["group_code"] == "CN_CSI300"
+
+
+@pytest.mark.asyncio
+async def test_dca_screenshot_import_and_custom_group(
+    async_client: AsyncClient,
+    db_session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DCA screenshot preview auto-creates fund, commits plans, and creates custom groups."""
+    user = User(username="dca_img_u", password_hash="hashed", display_name="DI")
+    db_session.add(user)
+    await db_session.commit()
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+
+    # 1. Custom invest group
+    grp_resp = await async_client.post(
+        "/api/v1/invest/groups",
+        headers=headers,
+        json={"asset_class": "EQUITY", "name": "消费医疗", "target_weight_bp": 0},
+    )
+    assert grp_resp.status_code == 201
+    assert grp_resp.json()["name"] == "消费医疗"
+
+    # 2. Mock parse_dca_screenshot
+    async def _fake_parse_dca(*_args, **_kwargs):
+        return [
+            {
+                "fund_code": None,
+                "fund_name": "华夏沪深300ETF联接A",
+                "group_code": "CN_CSI300",
+                "amount_cents": 10000,
+                "frequency": "BIWEEKLY",
+                "anchor_date": "2026-12-17",
+                "schedule_days": [],
+                "weekday": 4,
+                "raw_freq_text": "每2周周四定投",
+                "is_paused": False,
+            },
+            {
+                "fund_code": "017641",
+                "fund_name": "摩根标普500指数(QDII)人民币A",
+                "group_code": "US_SP500",
+                "amount_cents": 1000,
+                "frequency": "TRADING_DAILY",
+                "anchor_date": None,
+                "schedule_days": [],
+                "weekday": None,
+                "raw_freq_text": "每天定投",
+                "is_paused": False,
+            },
+            {
+                "fund_code": None,
+                "fund_name": "广发中债1-3年农发债指数A",
+                "group_code": "BOND",
+                "amount_cents": 10000,
+                "frequency": "MONTHLY_DAYS",
+                "anchor_date": None,
+                "schedule_days": [7],
+                "weekday": None,
+                "raw_freq_text": "每月7日定投",
+                "is_paused": False,
+            },
+            {
+                "fund_code": None,
+                "fund_name": "已暂停计划",
+                "amount_cents": 5000,
+                "frequency": "TRADING_DAILY",
+                "is_paused": True,
+            },
+        ]
+
+    monkeypatch.setattr("app.api.v1.invest.parse_dca_screenshot", _fake_parse_dca)
+    prev_resp = await async_client.post(
+        "/api/v1/invest/dca-schedules/import-screenshot",
+        headers=headers,
+        files={"file": ("dca.jpg", b"fake-jpeg-bytes", "image/jpeg")},
+    )
+    assert prev_resp.status_code == 200
+    preview_items = prev_resp.json()["items"]
+    assert len(preview_items) == 3
+    assert preview_items[0]["auto_created"] is True
+    assert preview_items[0]["fund_code"] == "000051"
+    assert preview_items[0]["anchor_date"] == "2026-12-17"
+    assert preview_items[2]["schedule_days"] == [7]
+
+    commit_resp = await async_client.post(
+        "/api/v1/invest/dca-schedules/import-commit",
+        headers=headers,
+        json={
+            "items": [
+                {
+                    "fund_id": it["fund_id"],
+                    "amount_cents": it["amount_cents"],
+                    "frequency": it["frequency"],
+                    "anchor_date": it["anchor_date"],
+                    "schedule_days": it["schedule_days"],
+                    "match_keyword": it["match_keyword"],
+                }
+                for it in preview_items
+            ]
+        },
+    )
+    assert commit_resp.status_code == 200
+    assert commit_resp.json()["created_count"] == 3
+    assert commit_resp.json()["updated_count"] == 0
+
+    scheds_resp = await async_client.get("/api/v1/invest/dca-schedules", headers=headers)
+    assert len(scheds_resp.json()) == 3

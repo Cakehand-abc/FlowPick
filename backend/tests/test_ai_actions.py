@@ -250,3 +250,56 @@ async def test_ai_actions_delete_and_clear_transactions(
         await db_session.scalars(select(Transaction).where(Transaction.user_id == user.id))
     ).all()
     assert remaining == []
+
+
+@pytest.mark.asyncio
+async def test_ai_actions_dca_auto_create_missing_fund(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    """AI execute upsert_dca_schedule auto-creates an unseen fund from fund_name."""
+    from app.models.invest import InvestDcaSchedule, InvestFund
+
+    user = User(username="ai_dca_u", password_hash="hashed", display_name="AD")
+    db_session.add(user)
+    await db_session.commit()
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+
+    exec_resp = await async_client.post(
+        "/api/v1/ai-actions/execute",
+        headers=headers,
+        json={
+            "actions": [
+                {
+                    "action_type": "upsert_dca_schedule",
+                    "summary": "每两周周四定投华夏沪深300ETF联接A 100元",
+                    "risk_level": "normal",
+                    "params": {
+                        "fund_id": None,
+                        "fund_name": "华夏沪深300ETF联接A",
+                        "amount_cents": 10000,
+                        "frequency": "BIWEEKLY",
+                        "anchor_date": "2026-12-17",
+                        "match_keyword": "华夏沪深300",
+                    },
+                }
+            ]
+        },
+    )
+    assert exec_resp.status_code == 200
+    assert exec_resp.json()["executed_count"] == 1
+
+    created_fund = await db_session.scalar(
+        select(InvestFund).where(
+            InvestFund.user_id == user.id, InvestFund.fund_code == "000051"
+        )
+    )
+    assert created_fund is not None
+    sched = await db_session.scalar(
+        select(InvestDcaSchedule).where(
+            InvestDcaSchedule.user_id == user.id, InvestDcaSchedule.fund_id == created_fund.id
+        )
+    )
+    assert sched is not None
+    assert sched.amount_cents == 10000
+    assert sched.frequency == "BIWEEKLY"

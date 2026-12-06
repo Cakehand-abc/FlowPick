@@ -4,10 +4,12 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import {
+  commitDcaImport,
   commitReconcile,
   createCashBucket,
   createDcaSchedule,
   createFund,
+  createInvestGroup,
   createManualTrade,
   createStrategyRule,
   deleteCashBucket,
@@ -18,16 +20,16 @@ import {
   fetchInvestOverview,
   formatBp,
   formatCents,
+  importDcaScreenshot,
   listDcaSchedules,
   reconcileScreenshot,
   simulateMilestones,
-  suggestDcaSchedules,
   syncInvestNav,
   updateCashBucket,
   updateFund,
   type CashBucketItem,
+  type DcaImportCommitItem,
   type DcaScheduleItem,
-  type DcaSuggestResponse,
   type InvestFundItem,
   type InvestOverview,
   type MilestoneSimulateResponse,
@@ -87,13 +89,34 @@ const dcaAnchorDate = ref('2026-12-03')
 const dcaDaysText = ref('19')
 const dcaKeyword = ref('')
 
-// Milestones & DCA Tier Suggester
+// Holdings filter toggle
+const showHiddenEmptyFunds = ref(false)
+
+// DCA screenshot import state
+interface EditableDcaImportRow {
+  selected: boolean
+  fund_id: number
+  fund_code: string | null
+  fund_name: string
+  auto_created: boolean
+  amountYuan: string
+  frequency: 'TRADING_DAILY' | 'BIWEEKLY' | 'MONTHLY_DAYS'
+  anchorDate: string
+  daysText: string
+  matchKeyword: string
+  existing_schedule_id: number | null
+  raw_freq_text: string
+}
+const showDcaImportSheet = ref(false)
+const dcaImporting = ref(false)
+const dcaCommitting = ref(false)
+const dcaImportRows = ref<EditableDcaImportRow[]>([])
+const dcaImportUnmatched = ref<string[]>([])
+
+// Milestones
 const milestoneReturnPctInput = ref('7.2')
 const milestoneMonthlyYuan = ref('2000')
 const milestoneData = ref<MilestoneSimulateResponse | null>(null)
-const showSuggestSheet = ref(false)
-const suggestMonthlyYuan = ref('2000')
-const suggestData = ref<DcaSuggestResponse | null>(null)
 
 // Edit fund daily limit modal
 const showFundLimitSheet = ref(false)
@@ -106,6 +129,10 @@ const newFundGroupId = ref<number | null>(null)
 const newFundCode = ref('')
 const newFundName = ref('')
 const newFundLimitYuan = ref('')
+const showCustomGroupCreator = ref(false)
+const customGroupName = ref('')
+const customGroupAssetClass = ref<'EQUITY' | 'GOLD' | 'BOND'>('EQUITY')
+const creatingGroup = ref(false)
 
 // Custom buy/sell strategy rule modal
 const showRuleSheet = ref(false)
@@ -136,6 +163,24 @@ const totalPendingCents = computed(() =>
 )
 
 const dcaFundIdSet = computed(() => new Set(dcaSchedules.value.map((d) => d.fund_id)))
+
+function isActiveHoldingOrDca(f: InvestFundItem): boolean {
+  return (
+    f.effective_value_cents > 0 ||
+    f.confirmed_shares_1e2 > 0 ||
+    f.pending_buy_cents > 0 ||
+    f.pending_sell_cents > 0 ||
+    dcaFundIdSet.value.has(f.id)
+  )
+}
+
+const visibleHoldingFunds = computed(() =>
+  (overview.value?.funds ?? []).filter(isActiveHoldingOrDca),
+)
+
+const hiddenEmptyFunds = computed(() =>
+  (overview.value?.funds ?? []).filter((f) => !isActiveHoldingOrDca(f)),
+)
 
 const estimatedMonthlyDcaCents = computed(() =>
   dcaSchedules.value.reduce((acc, d) => {
@@ -338,19 +383,116 @@ function applyMilestonePreset(pctText: string): void {
   void loadMilestones()
 }
 
-async function handleRunSuggest(presetYuan?: string): Promise<void> {
-  if (presetYuan !== undefined) {
-    suggestMonthlyYuan.value = presetYuan
+function openNewDcaSheet(fund?: InvestFundItem): void {
+  const target = fund ?? overview.value?.funds[0] ?? null
+  if (target) {
+    dcaFundId.value = target.id
+    dcaKeyword.value = target.fund_name.slice(0, 6)
   }
-  const yuan = Number(suggestMonthlyYuan.value)
-  if (!Number.isFinite(yuan) || yuan < 100) {
-    showFailToast('月定投总额至少 100 元')
+  showDcaSheet.value = true
+}
+
+function defaultTodayIso(): string {
+  const d = new Date()
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+async function handleDcaScreenshotChange(e: Event): Promise<void> {
+  const input = e.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  dcaImporting.value = true
+  dcaImportUnmatched.value = []
+  try {
+    const res = await importDcaScreenshot(file)
+    if (res.items.some((x) => x.auto_created)) {
+      await loadAll()
+    }
+    const todayIso = defaultTodayIso()
+    dcaImportRows.value = res.items
+      .filter((x): x is typeof x & { fund_id: number } => x.fund_id !== null)
+      .map((x) => ({
+        selected: true,
+        fund_id: x.fund_id,
+        fund_code: x.fund_code,
+        fund_name: x.fund_name,
+        auto_created: x.auto_created,
+        amountYuan: (x.amount_cents / 100).toFixed(2).replace(/\.00$/, ''),
+        frequency: x.frequency,
+        anchorDate: x.anchor_date ?? todayIso,
+        daysText: x.schedule_days.length > 0 ? x.schedule_days.join(',') : '7',
+        matchKeyword: x.match_keyword,
+        existing_schedule_id: x.existing_schedule_id,
+        raw_freq_text: x.raw_freq_text,
+      }))
+    dcaImportUnmatched.value = res.unmatched_names
+    if (dcaImportRows.value.length === 0) {
+      showFailToast('未在截图中识别到有效的定投计划')
+    } else {
+      showSuccessToast(`已识别 ${dcaImportRows.value.length} 个定投计划，请核对后写入`)
+    }
+  } catch (err: unknown) {
+    const msg =
+      (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ??
+      '定投截图识别失败，请重试'
+    showFailToast(msg)
+  } finally {
+    dcaImporting.value = false
+  }
+}
+
+async function handleCommitDcaImport(): Promise<void> {
+  const chosen = dcaImportRows.value.filter((r) => r.selected)
+  if (chosen.length === 0) {
+    showFailToast('请至少勾选一条定投计划')
     return
   }
+  const payload: DcaImportCommitItem[] = []
+  for (const row of chosen) {
+    const amtYuan = Number(row.amountYuan)
+    if (!Number.isFinite(amtYuan) || amtYuan <= 0) {
+      showFailToast(`请填写「${row.fund_name}」的有效定投金额`)
+      return
+    }
+    const days =
+      row.frequency === 'MONTHLY_DAYS'
+        ? row.daysText
+            .split(',')
+            .map((s) => Number(s.trim()))
+            .filter((n) => Number.isInteger(n) && n >= 1 && n <= 31)
+        : []
+    if (row.frequency === 'MONTHLY_DAYS' && days.length === 0) {
+      showFailToast(`请填写「${row.fund_name}」的有效每月扣款日（1-31）`)
+      return
+    }
+    if (row.frequency === 'BIWEEKLY' && !/^\d{4}-\d{2}-\d{2}$/.test(row.anchorDate.trim())) {
+      showFailToast(`请填写「${row.fund_name}」的双周起始日期 YYYY-MM-DD`)
+      return
+    }
+    payload.push({
+      fund_id: row.fund_id,
+      amount_cents: Math.round(amtYuan * 100),
+      frequency: row.frequency,
+      anchor_date: row.frequency === 'BIWEEKLY' ? row.anchorDate.trim() : null,
+      schedule_days: days,
+      match_keyword: row.matchKeyword.trim(),
+    })
+  }
+  dcaCommitting.value = true
   try {
-    suggestData.value = await suggestDcaSchedules(Math.round(yuan * 100))
+    const res = await commitDcaImport(payload)
+    showDcaImportSheet.value = false
+    dcaImportRows.value = []
+    showSuccessToast(`导入完成：新增 ${res.created_count} 条，更新 ${res.updated_count} 条`)
+    await loadAll()
   } catch {
-    showFailToast('测算档位失败')
+    showFailToast('写入定投计划失败')
+  } finally {
+    dcaCommitting.value = false
   }
 }
 
@@ -720,8 +862,37 @@ async function handleSaveFundLimit(): Promise<void> {
   }
 }
 
+async function handleCreateCustomGroup(): Promise<void> {
+  const gname = customGroupName.value.trim()
+  if (!gname) {
+    showFailToast('请输入自定义分组名称')
+    return
+  }
+  creatingGroup.value = true
+  try {
+    const grp = await createInvestGroup({
+      asset_class: customGroupAssetClass.value,
+      name: gname,
+      target_weight_bp: 0,
+    })
+    customGroupName.value = ''
+    showCustomGroupCreator.value = false
+    await loadAll()
+    newFundGroupId.value = grp.id
+    showSuccessToast(`已创建分组「${grp.name}」`)
+  } catch {
+    showFailToast('创建分组失败')
+  } finally {
+    creatingGroup.value = false
+  }
+}
+
 async function handleCreateFund(): Promise<void> {
-  if (newFundGroupId.value === null) return
+  const isSatellite = newFundGroupId.value === -1
+  if (!isSatellite && newFundGroupId.value === null) {
+    showFailToast('请选择所属分组')
+    return
+  }
   const code = newFundCode.value.trim()
   const name = newFundName.value.trim()
   if (code.length < 4 || !name) {
@@ -732,10 +903,11 @@ async function handleCreateFund(): Promise<void> {
   const limitCents = rawLimit ? Math.round(Number(rawLimit) * 100) : null
   try {
     await createFund({
-      group_id: newFundGroupId.value,
+      group_id: isSatellite ? null : newFundGroupId.value,
       fund_code: code,
       fund_name: name,
       daily_purchase_limit_cents: limitCents,
+      status: isSatellite ? 'LEGACY_HOLD' : 'ACTIVE',
     })
     newFundCode.value = ''
     newFundName.value = ''
@@ -984,11 +1156,17 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-if="overview.funds.length === 0" class="muted small rule-empty">
-            暂无基金，点击右上角「+ 新增基金」或通过系统分享招行持仓截图校准建账。
+            暂无基金，点击右上角「+ 新增基金」或通过「持仓校准」截图建账。
+          </div>
+          <div
+            v-else-if="visibleHoldingFunds.length === 0 && !showHiddenEmptyFunds"
+            class="muted small rule-empty"
+          >
+            当前暂无持仓或定投中的基金，可点击「持仓校准」或去「定投专区」导入计划。
           </div>
 
           <div
-            v-for="f in overview.funds"
+            v-for="f in showHiddenEmptyFunds ? overview.funds : visibleHoldingFunds"
             :key="f.id"
             class="cmb-fund-row"
             @click="openFundActions(f)"
@@ -1026,6 +1204,19 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </div>
+
+          <button
+            v-if="hiddenEmptyFunds.length > 0"
+            type="button"
+            class="hidden-funds-toggle"
+            @click="showHiddenEmptyFunds = !showHiddenEmptyFunds"
+          >
+            {{
+              showHiddenEmptyFunds
+                ? '收起无持仓且无定投的备选基金'
+                : `已隐藏 ${hiddenEmptyFunds.length} 只无持仓且无定投的备选基金 · 展开查看`
+            }}
+          </button>
         </div>
 
         <!-- 资产分布与偏离 -->
@@ -1119,10 +1310,10 @@ onBeforeUnmount(() => {
           <div class="section-header" style="margin-bottom: 12px">
             <span class="section-title">正在执行 {{ dcaSchedules.length }} 个定投计划</span>
             <div class="fund-actions">
-              <van-button size="mini" plain round @click="showSuggestSheet = true; handleRunSuggest()">
-                档位换算
+              <van-button size="mini" plain round icon="photograph" @click="showDcaImportSheet = true">
+                截图导入
               </van-button>
-              <van-button size="mini" type="danger" round @click="showDcaSheet = true">
+              <van-button size="mini" type="danger" round @click="openNewDcaSheet()">
                 + 新增定投
               </van-button>
             </div>
@@ -1140,7 +1331,10 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="dcaSchedules.length === 0" class="card muted small rule-empty">
-          暂无定投计划，点击「+ 新增定投」录入后每天将自动预记账并结算份额。
+          暂无定投计划，点击「截图导入」上传招行/支付宝定投截图，或在首页右下角直接告诉「AI 助手」（如“每天定投摩根标普500十元，每两周周四投华夏沪深300一百元”）。
+        </div>
+        <div v-else class="dca-ai-hint muted small">
+          提示：可点上方「截图导入」批量识别定投计划，或直接在「AI 助手」里语音/打字录入。
         </div>
 
         <!-- 每条定投计划独立白卡（招行定投专区样式） -->
@@ -1482,61 +1676,300 @@ onBeforeUnmount(() => {
       <van-field v-model="editingBucketYuan" type="number" label="当前(元)" />
     </van-dialog>
 
-    <!-- 新增定投计划弹窗 -->
-    <van-dialog
-      v-model:show="showDcaSheet"
-      title="新增定投计划"
-      show-cancel-button
-      @confirm="handleCreateDca"
+    <!-- 定投截图智能识别导入弹窗 -->
+    <van-popup
+      v-model:show="showDcaImportSheet"
+      position="bottom"
+      round
+      :style="{ height: '84vh' }"
     >
-      <div class="dialog-pad">
-        <div class="small muted mb-4">选择基金</div>
-        <select v-model="dcaFundId" class="native-select mb-8">
-          <option v-for="f in overview?.funds ?? []" :key="f.id" :value="f.id">
-            {{ f.fund_name }} ({{ f.fund_code }})
-          </option>
-        </select>
-        <van-radio-group v-model="dcaFrequency" direction="horizontal" class="mb-8">
-          <van-radio name="TRADING_DAILY">每交易日</van-radio>
-          <van-radio name="BIWEEKLY">每两周</van-radio>
-          <van-radio name="MONTHLY_DAYS">每月指定日</van-radio>
-        </van-radio-group>
-        <van-field
-          v-if="dcaFrequency === 'BIWEEKLY'"
-          v-model="dcaAnchorDate"
-          label="起始日期"
-          placeholder="YYYY-MM-DD 如 2026-12-03"
-        />
-        <van-field
-          v-if="dcaFrequency === 'MONTHLY_DAYS'"
-          v-model="dcaDaysText"
-          label="扣款日"
-          placeholder="如 19"
-        />
-        <van-field v-model="dcaAmountYuan" type="number" label="每期(元)" />
-        <van-field v-model="dcaKeyword" label="匹配词" placeholder="如：标普500" />
-      </div>
-    </van-dialog>
+      <div class="reconcile-shell">
+        <div class="reconcile-header">
+          <div class="reconcile-title">定投截图批量导入</div>
+          <div class="muted small">支持招行定投专区 / 支付宝 / 天天基金截图，自动匹配基金与扣款周期</div>
+        </div>
 
-    <!-- 新增基金弹窗 -->
-    <van-dialog
-      v-model:show="showAddFundSheet"
-      title="新增基金（自动算浮亏）"
-      show-cancel-button
-      @confirm="handleCreateFund"
-    >
-      <div class="dialog-pad">
-        <div class="small muted mb-4">所属配置分组</div>
-        <select v-model="newFundGroupId" class="native-select mb-8">
-          <option v-for="g in overview?.l2_metrics ?? []" :key="g.group_id" :value="g.group_id">
-            {{ g.name }}
-          </option>
-        </select>
-        <van-field v-model="newFundCode" label="基金代码" placeholder="如 110011" />
-        <van-field v-model="newFundName" label="基金名称" placeholder="如 易方达中小盘" />
-        <van-field v-model="newFundLimitYuan" type="number" label="日限购(元)" placeholder="留空不限" />
+        <div class="reconcile-body">
+          <label class="upload-dropzone">
+            <input
+              type="file"
+              accept="image/*"
+              class="sr-only-input"
+              @change="handleDcaScreenshotChange"
+            />
+            <van-loading v-if="dcaImporting" size="24" color="#df4244" />
+            <van-icon v-else name="photograph" size="26" color="#df4244" />
+            <div class="upload-main-text">
+              {{ dcaImporting ? '正在识别定投计划截图...' : '点击选择定投计划截图' }}
+            </div>
+            <div class="upload-sub-text">识别后可逐条修改金额、周期或勾选是否导入</div>
+          </label>
+
+          <div v-if="dcaImportUnmatched.length > 0" class="note-item small">
+            未匹配条目：{{ dcaImportUnmatched.join('、') }}
+          </div>
+
+          <div v-if="dcaImportRows.length > 0" class="reconcile-cards">
+            <div v-for="(row, idx) in dcaImportRows" :key="`${row.fund_id}-${idx}`" class="reconcile-fund-card">
+              <div class="reconcile-fund-head">
+                <label class="dca-import-check">
+                  <input v-model="row.selected" type="checkbox" class="dca-native-checkbox" />
+                  <span class="reconcile-fund-name">{{ row.fund_name }}</span>
+                </label>
+                <span v-if="row.existing_schedule_id" class="pill-warn">覆盖已有</span>
+                <span v-else-if="row.auto_created" class="pill-ok">自动建档</span>
+                <span v-else class="pill-ok">新增定投</span>
+              </div>
+              <div v-if="row.raw_freq_text" class="muted small mb-4">
+                截图原文：{{ row.raw_freq_text }}
+              </div>
+              <div class="freq-pills mb-8">
+                <button
+                  type="button"
+                  class="freq-pill"
+                  :class="{ active: row.frequency === 'TRADING_DAILY' }"
+                  @click="row.frequency = 'TRADING_DAILY'"
+                >
+                  每交易日
+                </button>
+                <button
+                  type="button"
+                  class="freq-pill"
+                  :class="{ active: row.frequency === 'BIWEEKLY' }"
+                  @click="row.frequency = 'BIWEEKLY'"
+                >
+                  每两周
+                </button>
+                <button
+                  type="button"
+                  class="freq-pill"
+                  :class="{ active: row.frequency === 'MONTHLY_DAYS' }"
+                  @click="row.frequency = 'MONTHLY_DAYS'"
+                >
+                  每月指定日
+                </button>
+              </div>
+              <div class="reconcile-input-grid">
+                <label class="reconcile-field">
+                  <span class="muted small">每期金额(元)</span>
+                  <input v-model="row.amountYuan" type="number" step="0.01" class="reconcile-input" />
+                </label>
+                <label v-if="row.frequency === 'BIWEEKLY'" class="reconcile-field">
+                  <span class="muted small">下次/起始扣款日</span>
+                  <input v-model="row.anchorDate" type="date" class="reconcile-input" />
+                </label>
+                <label v-else-if="row.frequency === 'MONTHLY_DAYS'" class="reconcile-field">
+                  <span class="muted small">每月扣款日(1-31)</span>
+                  <input v-model="row.daysText" type="text" class="reconcile-input" placeholder="如 7" />
+                </label>
+                <label v-else class="reconcile-field">
+                  <span class="muted small">短信/通知匹配词</span>
+                  <input v-model="row.matchKeyword" type="text" class="reconcile-input" />
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="reconcile-footer">
+          <van-button
+            type="danger"
+            block
+            round
+            :loading="dcaCommitting"
+            :disabled="dcaImporting || dcaImportRows.filter((r) => r.selected).length === 0"
+            @click="handleCommitDcaImport"
+          >
+            确认导入 {{ dcaImportRows.filter((r) => r.selected).length }} 个定投计划
+          </van-button>
+        </div>
       </div>
-    </van-dialog>
+    </van-popup>
+
+    <!-- 新增定投计划弹窗（底部卡片） -->
+    <van-popup v-model:show="showDcaSheet" position="bottom" round closeable>
+      <div class="modern-sheet">
+        <div class="modern-sheet-title">新增定投计划</div>
+
+        <div class="sheet-field">
+          <div class="sheet-label">定投基金</div>
+          <select v-model="dcaFundId" class="sheet-select">
+            <option v-for="f in overview?.funds ?? []" :key="f.id" :value="f.id">
+              {{ f.fund_name }} ({{ f.fund_code }})
+            </option>
+          </select>
+        </div>
+
+        <div class="sheet-field">
+          <div class="sheet-label">定投周期</div>
+          <div class="freq-pills">
+            <button
+              type="button"
+              class="freq-pill"
+              :class="{ active: dcaFrequency === 'TRADING_DAILY' }"
+              @click="dcaFrequency = 'TRADING_DAILY'"
+            >
+              每交易日
+            </button>
+            <button
+              type="button"
+              class="freq-pill"
+              :class="{ active: dcaFrequency === 'BIWEEKLY' }"
+              @click="dcaFrequency = 'BIWEEKLY'"
+            >
+              每两周
+            </button>
+            <button
+              type="button"
+              class="freq-pill"
+              :class="{ active: dcaFrequency === 'MONTHLY_DAYS' }"
+              @click="dcaFrequency = 'MONTHLY_DAYS'"
+            >
+              每月指定日
+            </button>
+          </div>
+        </div>
+
+        <div v-if="dcaFrequency === 'BIWEEKLY'" class="sheet-field">
+          <div class="sheet-label">起始 / 下次扣款日期</div>
+          <input v-model="dcaAnchorDate" type="date" class="sheet-input" />
+        </div>
+
+        <div v-if="dcaFrequency === 'MONTHLY_DAYS'" class="sheet-field">
+          <div class="sheet-label">每月扣款日（多个用逗号隔开，如 7,19）</div>
+          <input v-model="dcaDaysText" type="text" class="sheet-input" placeholder="如 7 或 1,15" />
+        </div>
+
+        <div class="sheet-field">
+          <div class="sheet-label">每期金额（元）</div>
+          <div class="amount-box">
+            <span class="amount-prefix">¥</span>
+            <input
+              v-model="dcaAmountYuan"
+              type="number"
+              step="0.01"
+              class="amount-input"
+              placeholder="100"
+            />
+          </div>
+          <div class="preset-chips">
+            <button
+              v-for="preset in ['10', '50', '100', '200', '500']"
+              :key="preset"
+              type="button"
+              class="preset-chip"
+              :class="{ active: dcaAmountYuan === preset }"
+              @click="dcaAmountYuan = preset"
+            >
+              ¥{{ preset }}
+            </button>
+          </div>
+        </div>
+
+        <div class="sheet-field">
+          <div class="sheet-label">自动匹配词（选填，用于识别扣款邮件/通知）</div>
+          <input v-model="dcaKeyword" type="text" class="sheet-input" placeholder="如：沪深300" />
+        </div>
+
+        <van-button type="danger" block round class="sheet-submit-btn" @click="handleCreateDca">
+          保存定投计划
+        </van-button>
+      </div>
+    </van-popup>
+
+    <!-- 新增基金弹窗（底部卡片） -->
+    <van-popup v-model:show="showAddFundSheet" position="bottom" round closeable>
+      <div class="modern-sheet">
+        <div class="modern-sheet-title">新增基金</div>
+        <div class="muted small mb-8">
+          前 6 个为核心资产配置权重桶（总目标 100%）；若不纳入权重平衡可选择“独立/卫星仓”，也可自建分组。
+        </div>
+
+        <div class="sheet-field">
+          <div class="sheet-label-row">
+            <span class="sheet-label">所属配置分组</span>
+            <button
+              type="button"
+              class="cmb-text-action"
+              @click="showCustomGroupCreator = !showCustomGroupCreator"
+            >
+              {{ showCustomGroupCreator ? '取消新建分组' : '+ 新建自定义分组' }}
+            </button>
+          </div>
+          <select v-model="newFundGroupId" class="sheet-select">
+            <option v-for="g in overview?.l2_metrics ?? []" :key="g.group_id" :value="g.group_id">
+              {{ g.name }}（{{ l1Label(g.asset_class) }} · 目标 {{ formatBp(g.target_weight_bp) }}）
+            </option>
+            <option :value="-1">独立 / 卫星仓（不占核心目标权重）</option>
+          </select>
+        </div>
+
+        <div v-if="showCustomGroupCreator" class="custom-group-box">
+          <div class="freq-pills mb-8">
+            <button
+              type="button"
+              class="freq-pill"
+              :class="{ active: customGroupAssetClass === 'EQUITY' }"
+              @click="customGroupAssetClass = 'EQUITY'"
+            >
+              权益类
+            </button>
+            <button
+              type="button"
+              class="freq-pill"
+              :class="{ active: customGroupAssetClass === 'GOLD' }"
+              @click="customGroupAssetClass = 'GOLD'"
+            >
+              黄金类
+            </button>
+            <button
+              type="button"
+              class="freq-pill"
+              :class="{ active: customGroupAssetClass === 'BOND' }"
+              @click="customGroupAssetClass = 'BOND'"
+            >
+              债券类
+            </button>
+          </div>
+          <div class="custom-group-row">
+            <input
+              v-model="customGroupName"
+              type="text"
+              class="sheet-input"
+              placeholder="新分组名，如：消费医药 / 海外科技"
+            />
+            <van-button
+              size="small"
+              type="primary"
+              round
+              :loading="creatingGroup"
+              @click="handleCreateCustomGroup"
+            >
+              创建
+            </van-button>
+          </div>
+        </div>
+
+        <div class="sheet-field">
+          <div class="sheet-label">基金代码</div>
+          <input v-model="newFundCode" type="text" class="sheet-input" placeholder="6位基金代码，如 000051" />
+        </div>
+
+        <div class="sheet-field">
+          <div class="sheet-label">基金名称</div>
+          <input v-model="newFundName" type="text" class="sheet-input" placeholder="如：华夏沪深300ETF联接A" />
+        </div>
+
+        <div class="sheet-field">
+          <div class="sheet-label">单日限购额度（元，选填）</div>
+          <input v-model="newFundLimitYuan" type="number" class="sheet-input" placeholder="留空表示不限购" />
+        </div>
+
+        <van-button type="danger" block round class="sheet-submit-btn" @click="handleCreateFund">
+          确认添加基金
+        </van-button>
+      </div>
+    </van-popup>
 
     <!-- 新增止盈/加仓策略规则弹窗 -->
     <van-dialog
@@ -1583,40 +2016,6 @@ onBeforeUnmount(() => {
         label="限购(元)"
         placeholder="留空表示不限购"
       />
-    </van-dialog>
-
-    <!-- 定投档位一键换算弹窗 -->
-    <van-dialog
-      v-model:show="showSuggestSheet"
-      title="月定投档位一键换算"
-      confirm-button-text="关闭"
-    >
-      <div class="dialog-pad">
-        <div class="fund-actions mb-8">
-          <van-button size="mini" plain @click="handleRunSuggest('1000')">1000元</van-button>
-          <van-button size="mini" plain @click="handleRunSuggest('2000')">2000元</van-button>
-          <van-button size="mini" plain @click="handleRunSuggest('3000')">3000元</van-button>
-          <van-button size="mini" plain @click="handleRunSuggest('5800')">5800元</van-button>
-        </div>
-        <div class="milestone-controls mb-8">
-          <span class="small muted">目标月投(元)</span>
-          <input v-model="suggestMonthlyYuan" type="number" class="mini-input" />
-          <van-button size="mini" type="primary" plain @click="handleRunSuggest()">换算</van-button>
-        </div>
-        <div v-if="suggestData" class="reconcile-list">
-          <div v-for="(w, idx) in suggestData.warnings" :key="idx" class="note-item small mb-8">
-            {{ w }}
-          </div>
-          <div v-for="item in suggestData.items" :key="item.fund_id" class="reconcile-item small">
-            <div>
-              <strong>{{ item.fund_name }}</strong> ({{ item.fund_code }})
-            </div>
-            <div class="muted">
-              每次 ¥{{ formatCents(item.suggested_amount_cents) }} · {{ item.note }}
-            </div>
-          </div>
-        </div>
-      </div>
     </van-dialog>
 
     <!-- 单只基金操作菜单 -->
@@ -2553,5 +2952,181 @@ onBeforeUnmount(() => {
 
 .center-loading {
   margin-top: 48px;
+}
+
+.hidden-funds-toggle {
+  display: block;
+  width: 100%;
+  margin-top: 10px;
+  padding: 9px 12px;
+  border: 1px dashed #e5e6eb;
+  border-radius: 10px;
+  background: #fafbfc;
+  color: #4e5969;
+  font-size: 12px;
+  text-align: center;
+}
+
+.dca-ai-hint {
+  margin: 0 12px 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: #fff7f6;
+  color: #86909c;
+  text-align: center;
+}
+
+.dca-import-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dca-native-checkbox {
+  width: 16px;
+  height: 16px;
+  accent-color: #df4244;
+  flex-shrink: 0;
+}
+
+.modern-sheet {
+  padding: 18px 16px 22px;
+  max-height: 82vh;
+  overflow-y: auto;
+  background: #ffffff;
+}
+
+.modern-sheet-title {
+  font-size: 17px;
+  font-weight: 700;
+  color: #1d2129;
+  margin-bottom: 12px;
+}
+
+.sheet-field {
+  margin-bottom: 14px;
+}
+
+.sheet-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #4e5969;
+  margin-bottom: 6px;
+}
+
+.sheet-label-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.sheet-select,
+.sheet-input {
+  width: 100%;
+  box-sizing: border-box;
+  height: 40px;
+  padding: 0 12px;
+  border: 1px solid #e5e6eb;
+  border-radius: 10px;
+  font-size: 14px;
+  color: #1d2129;
+  background: #f7f8fa;
+}
+
+.freq-pills {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.freq-pill {
+  height: 36px;
+  border-radius: 10px;
+  border: 1px solid #e5e6eb;
+  background: #f7f8fa;
+  color: #4e5969;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.freq-pill.active {
+  border-color: #df4244;
+  background: #fff1f0;
+  color: #df4244;
+  font-weight: 600;
+}
+
+.amount-box {
+  display: flex;
+  align-items: center;
+  height: 48px;
+  padding: 0 12px;
+  border: 1.5px solid #f3b5b5;
+  border-radius: 12px;
+  background: #fffafa;
+}
+
+.amount-prefix {
+  font-size: 20px;
+  font-weight: 700;
+  color: #df4244;
+  margin-right: 6px;
+}
+
+.amount-input {
+  width: 100%;
+  border: none;
+  outline: none;
+  background: transparent;
+  font-size: 22px;
+  font-weight: 700;
+  color: #1d2129;
+  font-variant-numeric: tabular-nums;
+}
+
+.preset-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.preset-chip {
+  padding: 5px 12px;
+  border-radius: 99px;
+  border: 1px solid #e5e6eb;
+  background: #f7f8fa;
+  color: #4e5969;
+  font-size: 12px;
+}
+
+.preset-chip.active {
+  border-color: #df4244;
+  background: #df4244;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.custom-group-box {
+  padding: 10px;
+  margin-bottom: 14px;
+  border-radius: 10px;
+  background: #f7f8fa;
+  border: 1px solid #ebedf0;
+}
+
+.custom-group-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.sheet-submit-btn {
+  margin-top: 6px;
+  height: 44px;
+  font-size: 15px;
+  font-weight: 600;
 }
 </style>

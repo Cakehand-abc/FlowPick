@@ -6,7 +6,7 @@ import base64
 import hashlib
 import json
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import quote
@@ -19,8 +19,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.constants import SHANGHAI_TZ
 from app.core.logging_config import log_event
-from app.models.invest import InvestFund, InvestGroup, InvestLot, InvestNavHistory
-from app.schemas.invest import ReconcileCommitItem, ReconcileDiffItem
+from app.models.invest import (
+    InvestDcaSchedule,
+    InvestFund,
+    InvestGroup,
+    InvestLot,
+    InvestNavHistory,
+)
+from app.schemas.invest import (
+    DcaImportCommitItem,
+    DcaScreenshotItemOut,
+    ReconcileCommitItem,
+    ReconcileDiffItem,
+)
 from app.services.invest.nav_sync import sync_single_fund_nav
 
 _NOISE_RE = re.compile(
@@ -166,29 +177,10 @@ def _infer_group_id(
     return groups[0].id
 
 
-async def parse_holdings_screenshot(
-    image_bytes: bytes,
-    content_type: str,
-    existing_funds: list[InvestFund] | None = None,
-    existing_groups: list[InvestGroup] | None = None,
-) -> list[dict[str, Any]]:
-    """Call VLM to extract holdings [{fund_code, fund_name, group_code, actual_shares_1e2, ...}]."""
-    vlm_key = (settings.VLM_API_KEY or settings.LLM_API_KEY).strip()
-    vlm_base = (settings.VLM_API_BASE_URL or settings.LLM_API_BASE_URL).strip()
-    vlm_model = (settings.VLM_MODEL or settings.LLM_MODEL).strip()
-    if not vlm_key or not vlm_base or not vlm_model:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                "未配置 VLM 视觉模型（VLM_API_KEY / VLM_API_BASE_URL / VLM_MODEL），"
-                "请使用手动校准"
-            ),
-        )
-
-    b64 = base64.b64encode(image_bytes).decode("ascii")
-    data_url = f"data:{content_type};base64,{b64}"
-    base_url = vlm_base.rstrip("/")
-
+def _build_vlm_hints_block(
+    existing_funds: list[InvestFund] | None,
+    existing_groups: list[InvestGroup] | None,
+) -> str:
     hints_block = ""
     if existing_funds:
         fund_lines = "\n".join(
@@ -203,18 +195,27 @@ async def parse_holdings_screenshot(
     if existing_groups:
         grp_lines = ", ".join(f"{g.code}({g.name})" for g in existing_groups)
         hints_block += f"可选配置分组 group_code：{grp_lines}\n"
+    return hints_block
 
-    prompt = (
-        "请从这张基金持仓截图中提取每只基金的持仓信息（支持招行、支付宝、天天基金、且慢等任意平台）。"
-        "严格返回 JSON 数组，不要输出任何额外文字。格式："
-        '[{"fund_code": "017641"或null, "fund_name": "基金名称", '
-        '"group_code": "可选配置分组code或null", '
-        '"actual_shares_1e2": 整数(份额乘100取整，无份额填null), '
-        '"actual_value_cents": 整数(当前持仓金额乘100取整，无填null), '
-        '"holding_profit_cents": 整数(持仓收益乘100取整，可为负数，无填null)}]'
-        f"{hints_block}"
-    )
 
+async def _call_vlm_json_list(
+    image_bytes: bytes,
+    content_type: str,
+    prompt: str,
+    log_scope: str,
+) -> list[dict[str, Any]]:
+    vlm_key = (settings.VLM_API_KEY or settings.LLM_API_KEY).strip()
+    vlm_base = (settings.VLM_API_BASE_URL or settings.LLM_API_BASE_URL).strip()
+    vlm_model = (settings.VLM_MODEL or settings.LLM_MODEL).strip()
+    if not vlm_key or not vlm_base or not vlm_model:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="未配置 VLM 视觉模型（VLM_API_KEY / VLM_API_BASE_URL / VLM_MODEL），请手动录入",
+        )
+
+    b64 = base64.b64encode(image_bytes).decode("ascii")
+    data_url = f"data:{content_type};base64,{b64}"
+    base_url = vlm_base.rstrip("/")
     payload = {
         "model": vlm_model,
         "temperature": 0,
@@ -240,7 +241,7 @@ async def parse_holdings_screenshot(
     except httpx.HTTPStatusError as exc:
         snippet = exc.response.text[:160]
         log_event(
-            "invest_vlm",
+            log_scope,
             "error",
             model=vlm_model,
             image_bytes=len(image_bytes),
@@ -253,7 +254,7 @@ async def parse_holdings_screenshot(
         ) from exc
     except httpx.HTTPError as exc:
         log_event(
-            "invest_vlm",
+            log_scope,
             "error",
             model=vlm_model,
             image_bytes=len(image_bytes),
@@ -274,7 +275,7 @@ async def parse_holdings_screenshot(
         if not isinstance(parsed, list):
             raise ValueError("VLM response is not a JSON list")
         log_event(
-            "invest_vlm",
+            log_scope,
             "parsed",
             model=vlm_model,
             image_bytes=len(image_bytes),
@@ -284,8 +285,124 @@ async def parse_holdings_screenshot(
     except (json.JSONDecodeError, ValueError, KeyError, IndexError, TypeError) as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="VLM 截图识别结果格式异常，请重试或使用手动校准",
+            detail="VLM 截图识别结果格式异常，请重试或手动录入",
         ) from exc
+
+
+async def resolve_or_create_fund(
+    db: AsyncSession,
+    user_id: int,
+    *,
+    fund_code: str | None,
+    fund_name: str | None,
+    group_code: str | None = None,
+    funds: list[InvestFund] | None = None,
+    groups: list[InvestGroup] | None = None,
+    auto_create: bool = True,
+) -> tuple[InvestFund | None, bool]:
+    """Match a fund by code/fuzzy name, optionally auto-creating it if missing."""
+    if funds is None:
+        funds = list(
+            (await db.scalars(select(InvestFund).where(InvestFund.user_id == user_id))).all()
+        )
+    if groups is None:
+        groups = list(
+            (await db.scalars(select(InvestGroup).where(InvestGroup.user_id == user_id))).all()
+        )
+
+    by_code = {f.fund_code: f for f in funds}
+    cleaned_code = str(fund_code).strip() if fund_code else ""
+    cleaned_name = (fund_name or "").strip()
+
+    matched = by_code.get(cleaned_code) if cleaned_code else None
+    if matched is None and cleaned_name:
+        matched = _fuzzy_match_fund(cleaned_name, funds)
+    if matched is not None or not auto_create or not cleaned_name:
+        return matched, False
+
+    resolved_code = await _lookup_fund_code(cleaned_name, cleaned_code or None, set(by_code.keys()))
+    if resolved_code in by_code:
+        return by_code[resolved_code], False
+
+    group_id = _infer_group_id(cleaned_name, group_code, groups)
+    new_fund = InvestFund(
+        user_id=user_id,
+        group_id=group_id,
+        fund_code=resolved_code,
+        fund_name=cleaned_name[:128],
+        status="ACTIVE",
+        settle_days=1,
+    )
+    db.add(new_fund)
+    await db.commit()
+    await db.refresh(new_fund)
+    funds.append(new_fund)
+    log_event(
+        "invest_reconcile",
+        "auto_create_fund",
+        user_id=user_id,
+        fund_id=new_fund.id,
+        fund_code=resolved_code,
+        fund_name=new_fund.fund_name,
+        group_id=group_id,
+    )
+    if settings.APP_ENV != "test" and not resolved_code.startswith("9"):
+        try:
+            await sync_single_fund_nav(db, resolved_code)
+        except Exception:
+            pass
+    return new_fund, True
+
+
+async def parse_holdings_screenshot(
+    image_bytes: bytes,
+    content_type: str,
+    existing_funds: list[InvestFund] | None = None,
+    existing_groups: list[InvestGroup] | None = None,
+) -> list[dict[str, Any]]:
+    """Call VLM to extract holdings [{fund_code, fund_name, group_code, actual_shares_1e2, ...}]."""
+    hints_block = _build_vlm_hints_block(existing_funds, existing_groups)
+    prompt = (
+        "请从这张基金持仓截图中提取每只基金的持仓信息（支持招行、支付宝、天天基金、且慢等任意平台）。"
+        "严格返回 JSON 数组，不要输出任何额外文字。格式："
+        '[{"fund_code": "017641"或null, "fund_name": "基金名称", '
+        '"group_code": "可选配置分组code或null", '
+        '"actual_shares_1e2": 整数(份额乘100取整，无份额填null), '
+        '"actual_value_cents": 整数(当前持仓金额乘100取整，无填null), '
+        '"holding_profit_cents": 整数(持仓收益乘100取整，可为负数，无填null)}]'
+        f"{hints_block}"
+    )
+    return await _call_vlm_json_list(image_bytes, content_type, prompt, "invest_vlm")
+
+
+async def parse_dca_screenshot(
+    image_bytes: bytes,
+    content_type: str,
+    existing_funds: list[InvestFund] | None = None,
+    existing_groups: list[InvestGroup] | None = None,
+) -> list[dict[str, Any]]:
+    """Call VLM to extract recurring DCA plans from CMB/Alipay/Tiantian Fund screenshots."""
+    hints_block = _build_vlm_hints_block(existing_funds, existing_groups)
+    prompt = (
+        "请从这张基金定投计划截图中提取所有定投计划（支持招商银行定投专区、支付宝、天天基金等）。"
+        "严格返回 JSON 数组，不要输出任何额外文字。格式：\n"
+        '[{"fund_code": "6位代码或null", "fund_name": "基金全称", '
+        '"group_code": "可选配置分组code或null", '
+        '"amount_cents": 整数(每期定投金额乘100取整，例如100.00元填10000), '
+        '"frequency": "TRADING_DAILY"|"BIWEEKLY"|"MONTHLY_DAYS", '
+        '"anchor_date": "YYYY-MM-DD或null'
+        '(若图中有‘预计YYYY-MM-DD扣款’请直接填该日期)", '
+        '"schedule_days": [整数日列表(仅MONTHLY_DAYS如每月7日定投填[7]，否则[])], '
+        '"weekday": 整数或null(1=周一..7=周日，每周/每两周周四填4), '
+        '"raw_freq_text": "截图中原始周期文案(如每2周周四定投/每天定投/每月7日定投)", '
+        '"is_paused": 布尔值(若明显标注已暂停则true，进行中则false)}]\n'
+        "周期映射规则：\n"
+        "- 每天/每交易日/每日定投 -> TRADING_DAILY\n"
+        "- 每两周/每2周/双周/每周定投 -> BIWEEKLY\n"
+        "- 每月X日/每月X号定投 -> MONTHLY_DAYS，同时把 X 放入 schedule_days\n"
+        f"{hints_block}"
+    )
+    return await _call_vlm_json_list(image_bytes, content_type, prompt, "invest_dca_vlm")
 
 
 def _parse_opt_int(raw: Any, *, allow_negative: bool = False) -> int | None:
@@ -341,7 +458,6 @@ async def build_reconcile_diffs(
     for lt in lots:
         book_by_fund[lt.fund_id] = book_by_fund.get(lt.fund_id, 0) + lt.remaining_shares_1e2
 
-    by_code = {f.fund_code: f for f in funds}
     diffs: list[ReconcileDiffItem] = []
 
     for item in extracted:
@@ -357,54 +473,29 @@ async def build_reconcile_diffs(
             else None
         )
 
-        matched_fund = by_code.get(str(fcode)) if fcode else None
-        if matched_fund is None and fname:
-            matched_fund = _fuzzy_match_fund(fname, funds)
-
-        auto_created = False
-        if matched_fund is None and auto_create and fname:
-            resolved_code = await _lookup_fund_code(fname, fcode, set(by_code.keys()))
-            if resolved_code in by_code:
-                matched_fund = by_code[resolved_code]
-            else:
-                group_id = _infer_group_id(fname, hint_group, groups)
-                new_fund = InvestFund(
-                    user_id=user_id,
-                    group_id=group_id,
-                    fund_code=resolved_code,
-                    fund_name=fname[:128],
-                    status="ACTIVE",
-                    settle_days=1,
-                )
-                db.add(new_fund)
-                await db.commit()
-                await db.refresh(new_fund)
-                funds.append(new_fund)
-                by_code[resolved_code] = new_fund
-                matched_fund = new_fund
-                auto_created = True
-                log_event(
-                    "invest_reconcile",
-                    "auto_create_fund",
-                    user_id=user_id,
-                    fund_id=new_fund.id,
-                    fund_code=resolved_code,
-                    fund_name=new_fund.fund_name,
-                    group_id=group_id,
-                )
-                if settings.APP_ENV != "test" and not resolved_code.startswith("9"):
-                    try:
-                        await sync_single_fund_nav(db, resolved_code)
-                        nav_val = await db.scalar(
-                            select(InvestNavHistory.nav_1e4)
-                            .where(InvestNavHistory.fund_code == resolved_code)
-                            .order_by(InvestNavHistory.nav_date.desc())
-                            .limit(1)
-                        )
-                        if nav_val and nav_val > 0:
-                            latest_nav_by_code[resolved_code] = int(nav_val)
-                    except Exception:
-                        pass
+        matched_fund, auto_created = await resolve_or_create_fund(
+            db,
+            user_id,
+            fund_code=str(fcode) if fcode else None,
+            fund_name=fname,
+            group_code=str(hint_group) if hint_group else None,
+            funds=funds,
+            groups=groups,
+            auto_create=auto_create,
+        )
+        if (
+            auto_created
+            and matched_fund is not None
+            and matched_fund.fund_code not in latest_nav_by_code
+        ):
+            nav_val = await db.scalar(
+                select(InvestNavHistory.nav_1e4)
+                .where(InvestNavHistory.fund_code == matched_fund.fund_code)
+                .order_by(InvestNavHistory.nav_date.desc())
+                .limit(1)
+            )
+            if nav_val and nav_val > 0:
+                latest_nav_by_code[matched_fund.fund_code] = int(nav_val)
 
         actual_1e2 = parsed_shares or 0
         if actual_1e2 == 0 and val_cents and val_cents > 0 and matched_fund is not None:
@@ -553,3 +644,184 @@ async def commit_reconcile(
         await db.commit()
     log_event("invest_reconcile", "commit", user_id=user_id, adjusted_count=adjusted)
     return adjusted
+
+
+def _next_date_for_weekday(weekday_1_to_7: Any, today: date) -> date:
+    """Resolve the next calendar date >= today for ISO weekday 1..7."""
+    try:
+        iso_wd = int(weekday_1_to_7)
+    except (TypeError, ValueError):
+        return today
+    if not 1 <= iso_wd <= 7:
+        return today
+    target_py_wd = iso_wd - 1
+    delta = (target_py_wd - today.weekday()) % 7
+    return today + timedelta(days=delta)
+
+
+async def build_dca_import_preview(
+    db: AsyncSession,
+    user_id: int,
+    extracted: list[dict[str, Any]],
+    *,
+    auto_create: bool = True,
+) -> tuple[list[DcaScreenshotItemOut], list[str]]:
+    """Resolve VLM-extracted DCA plans against user's funds & active schedules."""
+    funds = list(
+        (await db.scalars(select(InvestFund).where(InvestFund.user_id == user_id))).all()
+    )
+    groups = list(
+        (await db.scalars(select(InvestGroup).where(InvestGroup.user_id == user_id))).all()
+    )
+    existing_scheds = list(
+        (
+            await db.scalars(
+                select(InvestDcaSchedule).where(
+                    InvestDcaSchedule.user_id == user_id,
+                    InvestDcaSchedule.is_active.is_(True),
+                )
+            )
+        ).all()
+    )
+    sched_by_fund_id = {s.fund_id: s.id for s in existing_scheds}
+    today_sh = datetime.now(SHANGHAI_TZ).date()
+
+    items: list[DcaScreenshotItemOut] = []
+    unmatched: list[str] = []
+
+    for row in extracted:
+        if bool(row.get("is_paused")):
+            continue
+        fname = str(row.get("fund_name") or "").strip()
+        if not fname:
+            continue
+        amt_cents = _parse_opt_int(row.get("amount_cents"), allow_negative=False)
+        if not amt_cents or amt_cents <= 0:
+            continue
+
+        fcode = row.get("fund_code")
+        hint_group = row.get("group_code")
+        fund, auto_created = await resolve_or_create_fund(
+            db,
+            user_id,
+            fund_code=str(fcode) if fcode else None,
+            fund_name=fname,
+            group_code=str(hint_group) if hint_group else None,
+            funds=funds,
+            groups=groups,
+            auto_create=auto_create,
+        )
+        if fund is None:
+            unmatched.append(fname)
+            continue
+
+        freq = str(row.get("frequency") or "TRADING_DAILY").strip()
+        if freq not in {"TRADING_DAILY", "BIWEEKLY", "MONTHLY_DAYS"}:
+            freq = "TRADING_DAILY"
+
+        parsed_anchor: date | None = None
+        if freq == "BIWEEKLY":
+            raw_anchor = row.get("anchor_date")
+            if raw_anchor:
+                try:
+                    parsed_anchor = date.fromisoformat(str(raw_anchor).strip())
+                except ValueError:
+                    parsed_anchor = None
+            if parsed_anchor is None:
+                parsed_anchor = _next_date_for_weekday(row.get("weekday"), today_sh)
+
+        days: list[int] = []
+        if freq == "MONTHLY_DAYS":
+            for d in row.get("schedule_days") or []:
+                try:
+                    di = int(d)
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= di <= 31 and di not in days:
+                    days.append(di)
+            if not days:
+                days = [today_sh.day]
+
+        norm_core, _ = _normalize_fund_name(fund.fund_name)
+        match_kw = (norm_core or fund.fund_name)[:12]
+        raw_freq = str(row.get("raw_freq_text") or "").strip()[:64]
+
+        items.append(
+            DcaScreenshotItemOut(
+                fund_id=fund.id,
+                fund_code=fund.fund_code,
+                fund_name=fund.fund_name,
+                auto_created=auto_created,
+                amount_cents=amt_cents,
+                frequency=freq,  # type: ignore[arg-type]
+                anchor_date=parsed_anchor,
+                schedule_days=days,
+                match_keyword=match_kw,
+                existing_schedule_id=sched_by_fund_id.get(fund.id),
+                raw_freq_text=raw_freq,
+            )
+        )
+    return items, unmatched
+
+
+async def commit_dca_import(
+    db: AsyncSession,
+    user_id: int,
+    items: list[DcaImportCommitItem],
+) -> tuple[int, int]:
+    """Upsert reviewed DCA schedules into InvestDcaSchedule in one transaction."""
+    created = 0
+    updated = 0
+    today_sh = datetime.now(SHANGHAI_TZ).date()
+
+    for item in items:
+        fund = await db.scalar(
+            select(InvestFund).where(
+                InvestFund.id == item.fund_id,
+                InvestFund.user_id == user_id,
+            )
+        )
+        if fund is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Fund {item.fund_id} not found",
+            )
+        anchor = item.anchor_date
+        if item.frequency == "BIWEEKLY" and anchor is None:
+            anchor = today_sh
+        days = sorted({d for d in item.schedule_days if 1 <= d <= 31})
+        if item.frequency == "MONTHLY_DAYS" and not days:
+            days = [today_sh.day]
+
+        existing = await db.scalar(
+            select(InvestDcaSchedule).where(
+                InvestDcaSchedule.user_id == user_id,
+                InvestDcaSchedule.fund_id == fund.id,
+                InvestDcaSchedule.is_active.is_(True),
+            )
+        )
+        if existing is not None:
+            existing.amount_cents = item.amount_cents
+            existing.frequency = item.frequency
+            existing.anchor_date = anchor if item.frequency == "BIWEEKLY" else None
+            existing.schedule_days = days if item.frequency == "MONTHLY_DAYS" else []
+            existing.match_keyword = item.match_keyword.strip()
+            updated += 1
+        else:
+            db.add(
+                InvestDcaSchedule(
+                    user_id=user_id,
+                    fund_id=fund.id,
+                    amount_cents=item.amount_cents,
+                    frequency=item.frequency,
+                    anchor_date=anchor if item.frequency == "BIWEEKLY" else None,
+                    schedule_days=days if item.frequency == "MONTHLY_DAYS" else [],
+                    match_keyword=item.match_keyword.strip(),
+                    is_active=True,
+                )
+            )
+            created += 1
+
+    await db.commit()
+    log_event("invest_dca_import", "commit", user_id=user_id, created=created, updated=updated)
+    return created, updated

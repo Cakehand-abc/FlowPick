@@ -852,3 +852,128 @@ async def test_bill_import_can_reimport_after_delete_and_clear(
     assert len(active_txs) == 3
     await db_session.refresh(acc_wc)
     assert acc_wc.balance_cents == 50000 - 9850
+
+
+@pytest.mark.asyncio
+async def test_transfer_income_category_and_express_icon(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transfer income defaults to 转账收款 and auto-created 快递 gets icon='express'."""
+    import httpx
+
+    from app.services.category_classifier import infer_icon_key_for_category
+    from app.services.email_parser import suggest_category_name
+
+    assert suggest_category_name("income", "章利 转账") == "转账收款"
+    assert suggest_category_name("income", "余额宝收益") == "理财"
+    assert infer_icon_key_for_category("快递", "category") == "express"
+    assert infer_icon_key_for_category("云服务", "other-expense") == "cloud"
+
+    user = User(username="transfer_icon_u", password_hash="hashed", display_name="TI")
+    db_session.add(user)
+    await db_session.flush()
+    ledger = Ledger(owner_id=user.id, name="日常账本", currency="CNY", is_default=True)
+    db_session.add(ledger)
+    acc = Account(user_id=user.id, name="支付宝", type="alipay", balance_cents=0, sort_order=1)
+    cat_transfer = Category(user_id=user.id, type="income", name="转账收款", icon="transfer")
+    cat_exp = Category(user_id=user.id, type="expense", name="餐饮", icon="food")
+    cat_other_inc = Category(user_id=user.id, type="income", name="其他收入", icon="other-income")
+    cat_other_exp = Category(user_id=user.id, type="expense", name="其他支出", icon="other-expense")
+    db_session.add_all([acc, cat_transfer, cat_exp, cat_other_inc, cat_other_exp])
+    await db_session.commit()
+
+    monkeypatch.setattr(bill_import_service.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(bill_import_service.settings, "LLM_API_BASE_URL", "https://example.com/v1")
+    monkeypatch.setattr(bill_import_service.settings, "LLM_MODEL", "deepseek-v4.1-flash")
+
+    orig_post = httpx.AsyncClient.post
+
+    class _FakeLlmResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "arguments": (
+                                            '{"results":[{"index":0,"create_new":true,'
+                                            '"category_name":"快递","icon_key":"category",'
+                                            '"confidence":0.95}]}'
+                                        )
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+
+    async def _fake_post(self, url, *args, **kwargs):
+        if "example.com" in str(url):
+            return _FakeLlmResp()
+        return await orig_post(self, url, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _fake_post)
+
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+    c_resp = await async_client.post(
+        "/api/v1/bill-import/commit",
+        headers=headers,
+        json={
+            "platform": "alipay",
+            "auto_confirm": True,
+            "use_llm": True,
+            "include_income": True,
+            "items": [
+                {
+                    "external_id": "ali-trf-1",
+                    "platform": "alipay",
+                    "type": "income",
+                    "amount_cents": 50000,
+                    "occurred_at": "2026-12-04T10:00:00+08:00",
+                    "merchant": "章利",
+                    "goods": "转账",
+                    "category_hint": "转账收款",
+                    "note": "支付宝 · 章利 · 转账",
+                    "is_duplicate": False,
+                },
+                {
+                    "external_id": "ali-exp-1",
+                    "platform": "alipay",
+                    "type": "expense",
+                    "amount_cents": 390,
+                    "occurred_at": "2026-12-06T10:11:00+08:00",
+                    "merchant": "杭州菜鸟供应链管理有限公司",
+                    "goods": "菜鸟裹裹-寄件费",
+                    "category_hint": "物流快递",
+                    "note": "菜鸟裹裹-寄件费",
+                    "is_duplicate": False,
+                },
+            ],
+        },
+    )
+    assert c_resp.status_code == 200
+    assert c_resp.json()["imported_confirmed_count"] == 2
+
+    txs = (
+        await db_session.scalars(
+            select(Transaction)
+            .where(Transaction.user_id == user.id, Transaction.is_deleted.is_(False))
+            .order_by(Transaction.id.asc())
+        )
+    ).all()
+    assert len(txs) == 2
+    assert txs[0].category_id == cat_transfer.id
+    express_cat = await db_session.scalar(
+        select(Category).where(Category.user_id == user.id, Category.name == "快递")
+    )
+    assert express_cat is not None
+    assert express_cat.icon == "express"
+    assert txs[1].category_id == express_cat.id

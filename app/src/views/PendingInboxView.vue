@@ -341,7 +341,7 @@ onMounted(async () => {
         >
           <van-icon
             v-if="item.suggested_category_icon"
-            :name="resolveCategoryIcon(item.suggested_category_icon).icon"
+            :name="resolveCategoryIcon(item.suggested_category_icon, item.suggested_category_name).icon"
             style="margin-right: 4px"
           />
           确认入账

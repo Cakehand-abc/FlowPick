@@ -189,8 +189,8 @@ onMounted(async () => {
         </template>
         <template #icon>
           <van-icon
-            :name="resolveCategoryIcon(item.category_icon).icon"
-            :color="resolveCategoryIcon(item.category_icon).color"
+            :name="resolveCategoryIcon(item.category_icon, item.category_name).icon"
+            :color="resolveCategoryIcon(item.category_icon, item.category_name).color"
             size="20"
             style="margin-right: 10px"
           />

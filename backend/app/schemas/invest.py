@@ -35,6 +35,23 @@ class GroupWeightsUpdate(BaseModel):
     weights: list[GroupWeightItem] = Field(min_length=1)
 
 
+class InvestGroupCreate(BaseModel):
+    asset_class: Literal["EQUITY", "GOLD", "BOND"]
+    name: str = Field(min_length=1, max_length=64)
+    target_weight_bp: int = Field(default=0, ge=0, le=10000)
+
+
+class InvestGroupOut(BaseModel):
+    id: int
+    asset_class: str
+    code: str
+    name: str
+    target_weight_bp: int
+    sort_order: int
+
+    model_config = {"from_attributes": True}
+
+
 class L1MetricOut(BaseModel):
     asset_class: str
     target_weight_bp: int
@@ -326,3 +343,40 @@ class DcaSuggestResponse(BaseModel):
     monthly_budget_cents: int
     items: list[DcaSuggestItemOut]
     warnings: list[str]
+
+
+class DcaScreenshotItemOut(BaseModel):
+    fund_id: int | None
+    fund_code: str | None
+    fund_name: str
+    auto_created: bool = False
+    amount_cents: int
+    frequency: Literal["TRADING_DAILY", "BIWEEKLY", "MONTHLY_DAYS"]
+    anchor_date: date | None = None
+    schedule_days: list[int] = Field(default_factory=list)
+    match_keyword: str = ""
+    existing_schedule_id: int | None = None
+    raw_freq_text: str = ""
+
+
+class DcaScreenshotResponse(BaseModel):
+    items: list[DcaScreenshotItemOut]
+    unmatched_names: list[str] = Field(default_factory=list)
+
+
+class DcaImportCommitItem(BaseModel):
+    fund_id: int
+    amount_cents: int = Field(gt=0, le=9_999_999_999)
+    frequency: Literal["TRADING_DAILY", "BIWEEKLY", "MONTHLY_DAYS"]
+    anchor_date: date | None = None
+    schedule_days: list[int] = Field(default_factory=list)
+    match_keyword: str = Field(default="", max_length=128)
+
+
+class DcaImportCommitRequest(BaseModel):
+    items: list[DcaImportCommitItem] = Field(min_length=1)
+
+
+class DcaImportCommitResponse(BaseModel):
+    created_count: int
+    updated_count: int

@@ -180,10 +180,14 @@ def _parse_amount_to_cents(raw: str) -> int | None:
 
 def suggest_category_name(tx_type: str, text: str) -> str:
     if tx_type == "income":
-        if "工资" in text or "代发" in text:
+        if any(kw in text for kw in ("工资", "代发", "薪资", "发薪")):
             return "工资"
-        if "奖金" in text:
+        if any(kw in text for kw in ("奖金", "年终奖", "绩效", "分红")):
             return "奖金"
+        if any(kw in text for kw in ("理财", "收益", "利息", "余额宝", "零钱通", "基金")):
+            return "理财"
+        if any(kw in text for kw in ("转账", "红包", "群收款", "亲属卡", "收款")):
+            return "转账收款"
         return "其他收入"
     for keywords, cat_name in _CATEGORY_KEYWORDS:
         if any(kw.lower() in text.lower() for kw in keywords):

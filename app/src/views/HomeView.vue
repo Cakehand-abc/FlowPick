@@ -234,7 +234,7 @@ function txIconMeta(tx: TransactionItem) {
   if (tx.type === 'transfer') {
     return resolveCategoryIcon('transfer')
   }
-  return resolveCategoryIcon(tx.category_icon)
+  return resolveCategoryIcon(tx.category_icon, tx.category_name)
 }
 
 function txTitle(tx: TransactionItem): string {
