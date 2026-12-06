@@ -7,6 +7,9 @@ from app.api.deps import get_current_user
 from app.core.database import get_db
 from app.models.user import User
 from app.schemas.transaction import (
+    OffsetReimbursementRequest,
+    OffsetReimbursementResponse,
+    ReimbursementSuggestionListResponse,
     TransactionCreate,
     TransactionListResponse,
     TransactionOut,
@@ -83,6 +86,28 @@ async def export_transactions(
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@router.get("/reimbursement-suggestions", response_model=ReimbursementSuggestionListResponse)
+async def list_reimbursement_suggestions(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    year_month: Annotated[str | None, Query()] = None,
+) -> ReimbursementSuggestionListResponse:
+    return await transaction_service.list_reimbursement_suggestions(
+        db,
+        current_user.id,
+        year_month=year_month,
+    )
+
+
+@router.post("/offset-reimbursement", response_model=OffsetReimbursementResponse)
+async def offset_reimbursement(
+    payload: OffsetReimbursementRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> OffsetReimbursementResponse:
+    return await transaction_service.offset_reimbursement(db, current_user.id, payload)
 
 
 @router.get("/{tx_id}", response_model=TransactionOut)

@@ -1,7 +1,7 @@
 import re
 import uuid
 from collections.abc import Iterable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, status
 from sqlalchemy import case, func, or_, select
@@ -10,11 +10,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.core.constants import SHANGHAI_TZ
+from app.core.logging_config import log_event
 from app.models.account import Account
 from app.models.category import Category
 from app.models.ledger import Ledger
 from app.models.transaction import Transaction
 from app.schemas.transaction import (
+    OffsetReimbursementRequest,
+    OffsetReimbursementResponse,
+    ReimbursementSuggestion,
+    ReimbursementSuggestionListResponse,
     TransactionCreate,
     TransactionListResponse,
     TransactionOut,
@@ -601,4 +606,192 @@ async def list_transactions(
         ),
         total_count=total_count,
         items=items,
+    )
+
+
+async def list_reimbursement_suggestions(
+    db: AsyncSession,
+    user_id: int,
+    *,
+    year_month: str | None = None,
+    days_window: int = 7,
+    limit: int = 10,
+) -> ReimbursementSuggestionListResponse:
+    """Detect ±days_window equal-amount expense/income pairs likely from reimbursements or AA."""
+    resolved_ledger_id = await _resolve_ledger_id(db, user_id, None)
+    if year_month is not None:
+        _, month_start, month_end = resolve_month_range(year_month)
+        query_start = month_start - timedelta(days=days_window)
+        query_end = month_end + timedelta(days=days_window)
+    else:
+        month_start = None
+        month_end = None
+        query_end = datetime.now(UTC) + timedelta(days=1)
+        query_start = query_end - timedelta(days=31)
+
+    src_acc = aliased(Account)
+    dst_acc = aliased(Account)
+    rows = (
+        await db.execute(
+            select(
+                Transaction,
+                Category.name.label("category_name"),
+                Category.icon.label("category_icon"),
+                src_acc.name.label("account_name"),
+                dst_acc.name.label("target_account_name"),
+            )
+            .join(src_acc, Transaction.account_id == src_acc.id)
+            .outerjoin(dst_acc, Transaction.target_account_id == dst_acc.id)
+            .outerjoin(Category, Transaction.category_id == Category.id)
+            .where(
+                Transaction.user_id == user_id,
+                Transaction.ledger_id == resolved_ledger_id,
+                Transaction.is_deleted.is_(False),
+                Transaction.type.in_(("expense", "income")),
+                Transaction.occurred_at >= query_start,
+                Transaction.occurred_at < query_end,
+            )
+            .order_by(Transaction.occurred_at.desc(), Transaction.id.desc())
+        )
+    ).all()
+
+    tx_outs = [_row_to_transaction_out(*row) for row in rows]
+    expenses = [t for t in tx_outs if t.type == "expense"]
+    incomes = [t for t in tx_outs if t.type == "income" and t.category_name != "工资"]
+
+    max_delta_seconds = days_window * 86400
+    candidate_pairs: list[tuple[float, TransactionOut, TransactionOut]] = []
+    for exp in expenses:
+        for inc in incomes:
+            if exp.amount_cents != inc.amount_cents:
+                continue
+            delta_sec = abs((inc.occurred_at - exp.occurred_at).total_seconds())
+            if delta_sec > max_delta_seconds:
+                continue
+            if month_start is not None and month_end is not None:
+                in_target = (month_start <= exp.occurred_at < month_end) or (
+                    month_start <= inc.occurred_at < month_end
+                )
+                if not in_target:
+                    continue
+            candidate_pairs.append((delta_sec, exp, inc))
+
+    candidate_pairs.sort(key=lambda p: (p[0], -p[1].occurred_at.timestamp()))
+    used_exp_ids: set[int] = set()
+    used_inc_ids: set[int] = set()
+    suggestions: list[ReimbursementSuggestion] = []
+
+    for delta_sec, exp, inc in candidate_pairs:
+        if exp.id in used_exp_ids or inc.id in used_inc_ids:
+            continue
+        used_exp_ids.add(exp.id)
+        used_inc_ids.add(inc.id)
+        days_apart = int(delta_sec // 86400)
+        suggestions.append(
+            ReimbursementSuggestion(
+                expense_tx=exp,
+                income_tx=inc,
+                offset_amount_cents=exp.amount_cents,
+                match_reason=(
+                    f"{days_apart}天内等额收支（¥{exp.amount_cents / 100:.2f}）"
+                    if days_apart > 0
+                    else f"同日等额收支（¥{exp.amount_cents / 100:.2f}）"
+                ),
+                days_apart=days_apart,
+            )
+        )
+        if len(suggestions) >= limit:
+            break
+
+    return ReimbursementSuggestionListResponse(items=suggestions)
+
+
+async def offset_reimbursement(
+    db: AsyncSession,
+    user_id: int,
+    payload: OffsetReimbursementRequest,
+    *,
+    auto_commit: bool = True,
+) -> OffsetReimbursementResponse:
+    """Offset a reimbursed/AA expense against its corresponding income transaction."""
+    tx_rows = (
+        await db.scalars(
+            select(Transaction)
+            .where(
+                Transaction.user_id == user_id,
+                Transaction.id.in_([payload.expense_tx_id, payload.income_tx_id]),
+                Transaction.is_deleted.is_(False),
+            )
+            .order_by(Transaction.id.asc())
+            .with_for_update()
+        )
+    ).all()
+    tx_map = {t.id: t for t in tx_rows}
+    exp = tx_map.get(payload.expense_tx_id)
+    inc = tx_map.get(payload.income_tx_id)
+    if exp is None or exp.type != "expense":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="未找到对应的有效支出记录",
+        )
+    if inc is None or inc.type != "income":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="未找到对应的有效收入记录",
+        )
+
+    max_offset = min(exp.amount_cents, inc.amount_cents)
+    offset_cents = payload.amount_cents if payload.amount_cents is not None else max_offset
+    if offset_cents <= 0 or offset_cents > max_offset:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"抵消金额必须大于 0 且不超过 ¥{max_offset / 100:.2f}",
+        )
+
+    accounts_map = await _lock_accounts(db, user_id, [exp.account_id, inc.account_id])
+    _apply_delta(accounts_map, "expense", offset_cents, exp.account_id, None, reverse=True)
+    _apply_delta(accounts_map, "income", offset_cents, inc.account_id, None, reverse=True)
+
+    offset_yuan = f"¥{offset_cents / 100:.2f}"
+    if offset_cents == exp.amount_cents:
+        exp.is_deleted = True
+        exp_action: str = "deleted"
+        rem_exp = 0
+    else:
+        exp.amount_cents -= offset_cents
+        suffix = f"（已抵消报销 {offset_yuan}）"
+        exp.note = f"{exp.note}{suffix}"[:255] if exp.note else suffix.strip("（）")
+        exp_action = "reduced"
+        rem_exp = exp.amount_cents
+
+    if offset_cents == inc.amount_cents:
+        inc.is_deleted = True
+        inc_action: str = "deleted"
+        rem_inc = 0
+    else:
+        inc.amount_cents -= offset_cents
+        suffix = f"（已核销报销 {offset_yuan}）"
+        inc.note = f"{inc.note}{suffix}"[:255] if inc.note else suffix.strip("（）")
+        inc_action = "reduced"
+        rem_inc = inc.amount_cents
+
+    if auto_commit:
+        await db.commit()
+
+    log_event(
+        "reimbursement",
+        "offset",
+        user_id=user_id,
+        expense_tx_id=exp.id,
+        income_tx_id=inc.id,
+        offset_amount_cents=offset_cents,
+        expense_action=exp_action,
+        income_action=inc_action,
+    )
+    return OffsetReimbursementResponse(
+        offset_amount_cents=offset_cents,
+        expense_action=exp_action,  # type: ignore[arg-type]
+        income_action=inc_action,  # type: ignore[arg-type]
+        remaining_expense_cents=rem_exp,
+        remaining_income_cents=rem_inc,
     )

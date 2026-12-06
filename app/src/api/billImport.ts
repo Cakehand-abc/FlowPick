@@ -5,6 +5,7 @@ export type BillPlatform = 'wechat' | 'alipay'
 export interface BillImportItem {
   external_id: string
   platform: BillPlatform
+  type: 'expense' | 'income'
   occurred_at: string
   merchant: string
   goods: string
@@ -30,10 +31,13 @@ export interface BillImportPreviewResponse {
   filename: string
   total_rows: number
   expense_count: number
+  income_count: number
   skipped_income_count: number
+  skipped_neutral_count: number
   skipped_refund_count: number
   skipped_duplicate_count: number
   total_expense_cents: number
+  total_income_cents: number
   date_from: string | null
   date_to: string | null
   items: BillImportItem[]
@@ -45,6 +49,7 @@ export interface BillImportCommitRequest {
   items: BillImportItem[]
   auto_confirm: boolean
   use_llm: boolean
+  include_income: boolean
 }
 
 export interface BillImportCommitResponse {
@@ -52,6 +57,7 @@ export interface BillImportCommitResponse {
   imported_pending_count: number
   skipped_duplicate_count: number
   total_imported_cents: number
+  total_imported_income_cents: number
 }
 
 export async function previewBillImportApi(

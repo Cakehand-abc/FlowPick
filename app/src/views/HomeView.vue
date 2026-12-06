@@ -4,7 +4,13 @@ import { useRouter } from 'vue-router'
 import { showConfirmDialog, showToast } from 'vant'
 
 import { fetchBudgetsApi, upsertBudgetApi, type BudgetProgressOut } from '@/api/analytics'
-import type { TransactionItem, TransactionType } from '@/api/bookkeeping'
+import {
+  fetchReimbursementSuggestionsApi,
+  offsetReimbursementApi,
+  type ReimbursementSuggestion,
+  type TransactionItem,
+  type TransactionType,
+} from '@/api/bookkeeping'
 import { fetchInvestOverview, simulateMilestones } from '@/api/invest'
 import { fetchPendingListApi } from '@/api/pending'
 import { useAuthStore } from '@/stores/auth'
@@ -22,6 +28,9 @@ const offlineStore = useOfflineQueueStore()
 const totalBudget = ref<BudgetProgressOut | null>(null)
 const categoryBudgets = ref<BudgetProgressOut[]>([])
 const pendingCount = ref<number>(0)
+const reimbSuggestions = ref<ReimbursementSuggestion[]>([])
+const offsettingPairKey = ref<string | null>(null)
+const DISMISSED_REIMB_KEY = 'flowpick_dismissed_reimbursements'
 const showFailedPopup = ref(false)
 const editingCatBudget = ref<BudgetProgressOut | null>(null)
 const quickLimitInput = ref('')
@@ -119,6 +128,61 @@ async function loadPendingCount(): Promise<void> {
   }
 }
 
+function getDismissedReimbSet(): Set<string> {
+  try {
+    const raw = localStorage.getItem(DISMISSED_REIMB_KEY)
+    const parsed = raw ? (JSON.parse(raw) as unknown) : []
+    return Array.isArray(parsed) ? new Set(parsed.map(String)) : new Set()
+  } catch {
+    return new Set()
+  }
+}
+
+function reimbPairKey(s: ReimbursementSuggestion): string {
+  return `${s.expense_tx.id}-${s.income_tx.id}`
+}
+
+async function loadReimbursementSuggestions(): Promise<void> {
+  try {
+    const res = await fetchReimbursementSuggestionsApi(store.yearMonth)
+    const dismissed = getDismissedReimbSet()
+    reimbSuggestions.value = res.items.filter((item) => !dismissed.has(reimbPairKey(item)))
+  } catch {
+    reimbSuggestions.value = []
+  }
+}
+
+async function handleOffsetSuggestion(s: ReimbursementSuggestion): Promise<void> {
+  const key = reimbPairKey(s)
+  if (offsettingPairKey.value) return
+  offsettingPairKey.value = key
+  try {
+    await offsetReimbursementApi({
+      expense_tx_id: s.expense_tx.id,
+      income_tx_id: s.income_tx.id,
+    })
+    reimbSuggestions.value = reimbSuggestions.value.filter((item) => reimbPairKey(item) !== key)
+    await Promise.all([store.loadAll(), loadBudgetBar(), loadReimbursementSuggestions()])
+    showToast(`已核销报销/AA 抵消 ¥${formatCents(s.offset_amount_cents)}`)
+  } catch {
+    showToast('抵消失败，请稍后重试')
+  } finally {
+    offsettingPairKey.value = null
+  }
+}
+
+function handleDismissSuggestion(s: ReimbursementSuggestion): void {
+  const key = reimbPairKey(s)
+  const dismissed = getDismissedReimbSet()
+  dismissed.add(key)
+  try {
+    localStorage.setItem(DISMISSED_REIMB_KEY, JSON.stringify(Array.from(dismissed).slice(-100)))
+  } catch {
+    // ignore storage errors
+  }
+  reimbSuggestions.value = reimbSuggestions.value.filter((item) => reimbPairKey(item) !== key)
+}
+
 const formattedMonthTitle = computed(() => formatYearMonthTitle(store.yearMonth))
 
 interface DayGroup {
@@ -200,7 +264,7 @@ function txAmountText(tx: TransactionItem): string {
 async function handleChangeMonth(delta: number): Promise<void> {
   try {
     await store.changeMonth(delta)
-    await loadBudgetBar()
+    await Promise.all([loadBudgetBar(), loadReimbursementSuggestions()])
   } catch {
     showToast('切换月份失败，请重试')
   }
@@ -263,7 +327,12 @@ async function handleDelete(tx: TransactionItem): Promise<void> {
 }
 
 function handleDataChanged(): void {
-  void Promise.all([loadInvestSummary(), loadBudgetBar(), loadPendingCount()])
+  void Promise.all([
+    loadInvestSummary(),
+    loadBudgetBar(),
+    loadPendingCount(),
+    loadReimbursementSuggestions(),
+  ])
 }
 
 onMounted(async () => {
@@ -274,6 +343,7 @@ onMounted(async () => {
       loadBudgetBar(),
       loadPendingCount(),
       loadInvestSummary(),
+      loadReimbursementSuggestions(),
     ])
   } catch {
     showToast('拉取账务数据失败，请检查后端连接')
@@ -387,6 +457,37 @@ onBeforeUnmount(() => {
     >
       <span>有 {{ pendingCount }} 笔自动捕获账单待确认</span>
       <span>去处理 ›</span>
+    </div>
+
+    <div
+      v-for="s in reimbSuggestions"
+      :key="reimbPairKey(s)"
+      class="reimb-banner"
+    >
+      <div class="reimb-banner-text">
+        <div class="reimb-banner-title">
+          疑似报销/AA：{{ s.income_tx.account_name }}「{{ s.income_tx.note || '收入' }}」+¥{{
+            formatCents(s.offset_amount_cents)
+          }}
+        </div>
+        <div class="reimb-banner-sub">
+          可抵消 {{ s.expense_tx.account_name }}「{{ s.expense_tx.note || '支出' }}」-{{
+            formatCents(s.expense_tx.amount_cents)
+          }}（{{ s.match_reason }}）
+        </div>
+      </div>
+      <div class="reimb-banner-actions">
+        <van-button size="mini" plain round @click="handleDismissSuggestion(s)">忽略</van-button>
+        <van-button
+          size="mini"
+          type="primary"
+          round
+          :loading="offsettingPairKey === reimbPairKey(s)"
+          @click="handleOffsetSuggestion(s)"
+        >
+          抵消
+        </van-button>
+      </div>
     </div>
 
     <div
@@ -709,6 +810,41 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   align-items: center;
   cursor: pointer;
+}
+
+.reimb-banner {
+  margin-top: 10px;
+  background: #f0f7ff;
+  border: 1px solid #bae0ff;
+  border-radius: 12px;
+  padding: 10px 12px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.reimb-banner-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.reimb-banner-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #0958d9;
+}
+
+.reimb-banner-sub {
+  font-size: 11px;
+  color: #4e5969;
+  margin-top: 2px;
+}
+
+.reimb-banner-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .filter-bar {

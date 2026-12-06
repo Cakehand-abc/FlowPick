@@ -160,6 +160,48 @@ export async function updateTransactionApi(
   return data
 }
 
+export interface ReimbursementSuggestion {
+  expense_tx: TransactionItem
+  income_tx: TransactionItem
+  offset_amount_cents: number
+  match_reason: string
+  days_apart: number
+}
+
+export interface ReimbursementSuggestionListResponse {
+  items: ReimbursementSuggestion[]
+}
+
+export interface OffsetReimbursementResponse {
+  offset_amount_cents: number
+  expense_action: 'deleted' | 'reduced'
+  income_action: 'deleted' | 'reduced'
+  remaining_expense_cents: number
+  remaining_income_cents: number
+}
+
 export async function deleteTransactionApi(id: number): Promise<void> {
   await apiClient.delete(`/api/v1/transactions/${id}`)
+}
+
+export async function fetchReimbursementSuggestionsApi(
+  yearMonth?: string,
+): Promise<ReimbursementSuggestionListResponse> {
+  const { data } = await apiClient.get<ReimbursementSuggestionListResponse>(
+    '/api/v1/transactions/reimbursement-suggestions',
+    { params: yearMonth ? { year_month: yearMonth } : undefined },
+  )
+  return data
+}
+
+export async function offsetReimbursementApi(payload: {
+  expense_tx_id: number
+  income_tx_id: number
+  amount_cents?: number
+}): Promise<OffsetReimbursementResponse> {
+  const { data } = await apiClient.post<OffsetReimbursementResponse>(
+    '/api/v1/transactions/offset-reimbursement',
+    payload,
+  )
+  return data
 }

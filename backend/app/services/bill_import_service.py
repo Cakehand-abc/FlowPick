@@ -93,6 +93,7 @@ class _BillRow:
 @dataclass
 class _CandidateExpense:
     row: _BillRow
+    row_type: Literal["expense", "income"]
     net_cents: int
     partial_refund_cents: int = 0
     netted_from_status: bool = False
@@ -102,7 +103,7 @@ class _CandidateExpense:
 @dataclass
 class _FilteredBillResult:
     candidates: list[_CandidateExpense] = field(default_factory=list)
-    skipped_income_count: int = 0
+    skipped_neutral_count: int = 0
     skipped_refund_count: int = 0
     skipped_samples: list[BillSkippedSample] = field(default_factory=list)
 
@@ -431,14 +432,31 @@ def _filter_and_net_expenses(rows: list[_BillRow]) -> _FilteredBillResult:
 
     for r in rows:
         combined_hint = f"{r.tx_type_col} {r.status_text} {r.goods}"
+        if r.direction == "收入":
+            if any(kw in combined_hint for kw in _REFUND_ROW_KEYWORDS):
+                result.skipped_refund_count += 1
+                refund_rows.append(r)
+                _add_sample(r, r.amount_cents, "退款/退还入账，用于抵消对应支出")
+                continue
+            if any(kw in r.status_text for kw in _CANCELLED_STATUS_KEYWORDS) or (
+                "已退款" in r.status_text and "已部分退款" not in r.status_text
+            ):
+                result.skipped_refund_count += 1
+                _add_sample(r, r.amount_cents, f"状态为「{r.status_text}」，不计入")
+                continue
+            result.candidates.append(
+                _CandidateExpense(row=r, row_type="income", net_cents=r.amount_cents)
+            )
+            continue
+
         if r.direction != "支出":
             if any(kw in combined_hint for kw in _REFUND_ROW_KEYWORDS):
                 result.skipped_refund_count += 1
                 refund_rows.append(r)
-                _add_sample(r, r.amount_cents, "退款/退还入账，不计入支出")
+                _add_sample(r, r.amount_cents, "退款/退还入账，用于抵消对应支出")
             else:
-                result.skipped_income_count += 1
-                _add_sample(r, r.amount_cents, "收入或中性流水，不计入支出")
+                result.skipped_neutral_count += 1
+                _add_sample(r, r.amount_cents, "中性/内部流转，不计入收支")
             continue
 
         # Check partial refund encoded directly on the expense row first
@@ -458,6 +476,7 @@ def _filter_and_net_expenses(rows: list[_BillRow]) -> _FilteredBillResult:
             result.candidates.append(
                 _CandidateExpense(
                     row=r,
+                    row_type="expense",
                     net_cents=r.amount_cents - partial_cents,
                     partial_refund_cents=partial_cents,
                     netted_from_status=True,
@@ -476,7 +495,9 @@ def _filter_and_net_expenses(rows: list[_BillRow]) -> _FilteredBillResult:
             _add_sample(r, r.amount_cents, f"状态为「{r.status_text}」，不计入")
             continue
 
-        result.candidates.append(_CandidateExpense(row=r, net_cents=r.amount_cents))
+        result.candidates.append(
+            _CandidateExpense(row=r, row_type="expense", net_cents=r.amount_cents)
+        )
 
     # Match standalone refund / returned-transfer rows against open candidate expenses
     for ref in refund_rows:
@@ -490,7 +511,7 @@ def _filter_and_net_expenses(rows: list[_BillRow]) -> _FilteredBillResult:
         matched: _CandidateExpense | None = None
         # 1. Order-ID match
         for cand in result.candidates:
-            if cand.cancelled or cand.netted_from_status:
+            if cand.row_type != "expense" or cand.cancelled or cand.netted_from_status:
                 continue
             exp = cand.row
             if (exp.trade_no and ref.trade_no and ref.trade_no.startswith(exp.trade_no)) or (
@@ -507,7 +528,7 @@ def _filter_and_net_expenses(rows: list[_BillRow]) -> _FilteredBillResult:
             if ref_merchant:
                 eligible: list[_CandidateExpense] = []
                 for cand in result.candidates:
-                    if cand.cancelled or cand.netted_from_status:
+                    if cand.row_type != "expense" or cand.cancelled or cand.netted_from_status:
                         continue
                     exp = cand.row
                     if normalize_merchant(exp.counterparty) != ref_merchant:
@@ -601,10 +622,10 @@ async def _find_existing_duplicates(
 
     tx_rows = (
         await db.execute(
-            select(Transaction.amount_cents, Transaction.occurred_at).where(
+            select(Transaction.type, Transaction.amount_cents, Transaction.occurred_at).where(
                 Transaction.user_id == user_id,
                 Transaction.is_deleted.is_(False),
-                Transaction.type == "expense",
+                Transaction.type.in_(("expense", "income")),
                 Transaction.occurred_at >= min_dt,
                 Transaction.occurred_at <= max_dt,
             )
@@ -613,26 +634,30 @@ async def _find_existing_duplicates(
 
     pending_rows = (
         await db.execute(
-            select(PendingTransaction.amount_cents, PendingTransaction.occurred_at).where(
+            select(
+                PendingTransaction.type,
+                PendingTransaction.amount_cents,
+                PendingTransaction.occurred_at,
+            ).where(
                 PendingTransaction.user_id == user_id,
                 PendingTransaction.status == "pending",
-                PendingTransaction.type == "expense",
+                PendingTransaction.type.in_(("expense", "income")),
                 PendingTransaction.occurred_at >= min_dt,
                 PendingTransaction.occurred_at <= max_dt,
             )
         )
     ).all()
 
-    tx_by_amt: dict[int, list[datetime]] = {}
-    for amt, dt in [*tx_rows, *pending_rows]:
-        tx_by_amt.setdefault(int(amt), []).append(dt)
+    tx_by_key: dict[tuple[str, int], list[datetime]] = {}
+    for row_type, amt, dt in [*tx_rows, *pending_rows]:
+        tx_by_key.setdefault((str(row_type), int(amt)), []).append(dt)
 
     dup_ids: set[str] = set()
     for item in items:
         if item.external_id in existing_ext:
             dup_ids.add(item.external_id)
             continue
-        candidates = tx_by_amt.get(item.amount_cents, [])
+        candidates = tx_by_key.get((item.type, item.amount_cents), [])
         if any(abs((item.occurred_at - dt).total_seconds()) <= 300 for dt in candidates):
             dup_ids.add(item.external_id)
     return dup_ids
@@ -657,6 +682,7 @@ async def preview_bill_import(
             BillImportItem(
                 external_id=_build_external_id(r),
                 platform=r.platform,
+                type=cand.row_type,
                 occurred_at=r.occurred_at,
                 merchant=(normalize_merchant(r.counterparty) or r.tx_type_col or "未知商户")[:128],
                 goods="" if r.goods == "/" else r.goods[:255],
@@ -679,6 +705,8 @@ async def preview_bill_import(
 
     preview_items.sort(key=lambda x: x.occurred_at, reverse=True)
     active_items = [i for i in preview_items if not i.is_duplicate]
+    active_expenses = [i for i in active_items if i.type == "expense"]
+    active_incomes = [i for i in active_items if i.type == "income"]
     all_dates = [r.occurred_at.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d") for r in bill_rows]
 
     log_event(
@@ -688,8 +716,9 @@ async def preview_bill_import(
         platform=platform,
         filename=resolved_name,
         total_rows=len(bill_rows),
-        expense_count=len(active_items),
-        skipped_income_count=filtered.skipped_income_count,
+        expense_count=len(active_expenses),
+        income_count=len(active_incomes),
+        skipped_neutral_count=filtered.skipped_neutral_count,
         skipped_refund_count=filtered.skipped_refund_count,
         skipped_duplicate_count=skipped_duplicate_count,
     )
@@ -698,11 +727,14 @@ async def preview_bill_import(
         platform=platform,
         filename=resolved_name,
         total_rows=len(bill_rows),
-        expense_count=len(active_items),
-        skipped_income_count=filtered.skipped_income_count,
+        expense_count=len(active_expenses),
+        income_count=len(active_incomes),
+        skipped_income_count=filtered.skipped_neutral_count,
+        skipped_neutral_count=filtered.skipped_neutral_count,
         skipped_refund_count=filtered.skipped_refund_count,
         skipped_duplicate_count=skipped_duplicate_count,
-        total_expense_cents=sum(i.amount_cents for i in active_items),
+        total_expense_cents=sum(i.amount_cents for i in active_expenses),
+        total_income_cents=sum(i.amount_cents for i in active_incomes),
         date_from=min(all_dates) if all_dates else None,
         date_to=max(all_dates) if all_dates else None,
         items=preview_items,
@@ -817,8 +849,10 @@ async def _batch_classify_merchants_llm(
     return out
 
 
-def _build_fingerprint(user_id: int, amount_cents: int, occurred_at: datetime) -> str:
-    raw = f"{user_id}:expense:{amount_cents}:{occurred_at.isoformat()[:16]}"
+def _build_fingerprint(
+    user_id: int, tx_type: str, amount_cents: int, occurred_at: datetime
+) -> str:
+    raw = f"{user_id}:{tx_type}:{amount_cents}:{occurred_at.isoformat()[:16]}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -833,6 +867,7 @@ async def commit_bill_import(
             imported_pending_count=0,
             skipped_duplicate_count=0,
             total_imported_cents=0,
+            total_imported_income_cents=0,
         )
 
     dup_ids = await _find_existing_duplicates(db, user_id, payload.items)
@@ -856,47 +891,59 @@ async def commit_bill_import(
             platform_acc_id = acc.id
     fallback_acc_id = platform_acc_id or (accounts[0].id if accounts else None)
 
-    cats = await _load_active_categories(db, user_id, "expense")
-    cats_by_id = {c.id: c for c in cats}
-    cats_by_name = {c.name: c for c in cats}
-    fallback_cat = cats_by_name.get("其他支出") or (cats[0] if cats else None)
+    exp_cats = await _load_active_categories(db, user_id, "expense")
+    exp_cats_by_id = {c.id: c for c in exp_cats}
+    exp_cats_by_name = {c.name: c for c in exp_cats}
+    fallback_exp_cat = exp_cats_by_name.get("其他支出") or (exp_cats[0] if exp_cats else None)
 
-    # Pre-classify all non-duplicate items in memory + batched LLM
+    inc_cats = await _load_active_categories(db, user_id, "income")
+    inc_cats_by_id = {c.id: c for c in inc_cats}
+    inc_cats_by_name = {c.name: c for c in inc_cats}
+    fallback_inc_cat = inc_cats_by_name.get("其他收入") or (inc_cats[0] if inc_cats else None)
+
+    # Pre-classify all eligible non-duplicate items in memory + batched LLM
     cls_by_ext_id: dict[str, ClassificationResult] = {}
     llm_needed: dict[str, tuple[str, str, str]] = {}
+    eligible_items = [
+        item for item in payload.items if payload.include_income or item.type == "expense"
+    ]
     pending_items = [
         item
-        for item in payload.items
+        for item in eligible_items
         if not item.is_duplicate and item.external_id not in dup_ids
     ]
 
     for item in pending_items:
         norm_merchant = normalize_merchant(item.merchant)
-        tier1 = await _match_user_rule(db, user_id, "expense", norm_merchant, cats_by_id)
+        cats_by_id = inc_cats_by_id if item.type == "income" else exp_cats_by_id
+        cats_by_name = inc_cats_by_name if item.type == "income" else exp_cats_by_name
+        tier1 = await _match_user_rule(db, user_id, item.type, norm_merchant, cats_by_id)
         if tier1 is not None:
             cls_by_ext_id[item.external_id] = tier1
             continue
         combined = f"{norm_merchant} {item.goods} {item.category_hint}".strip()
-        tier2 = _match_builtin_keyword("expense", combined, cats_by_name)
+        tier2 = _match_builtin_keyword(item.type, combined, cats_by_name)
         if tier2 is not None:
             cls_by_ext_id[item.external_id] = tier2
             continue
-        llm_key = f"{norm_merchant}||{item.category_hint}"
-        if llm_key not in llm_needed:
-            llm_needed[llm_key] = (norm_merchant, item.goods, item.category_hint)
+        if item.type == "expense":
+            llm_key = f"{norm_merchant}||{item.category_hint}"
+            if llm_key not in llm_needed:
+                llm_needed[llm_key] = (norm_merchant, item.goods, item.category_hint)
 
     llm_map: dict[str, ClassificationResult] = {}
     if payload.use_llm and llm_needed:
         raw_llm = await _batch_classify_merchants_llm(
             [(k, m, g, h) for k, (m, g, h) in llm_needed.items()],
-            cats_by_name,
+            exp_cats_by_name,
         )
         llm_map.update(raw_llm)
 
     imported_confirmed = 0
     imported_pending = 0
-    skipped_dup = len(payload.items) - len(pending_items)
-    total_cents = 0
+    skipped_dup = len(eligible_items) - len(pending_items)
+    total_expense_cents = 0
+    total_income_cents = 0
 
     for item in pending_items:
         if item.external_id in dup_ids:
@@ -905,11 +952,12 @@ async def commit_bill_import(
 
         norm_merchant = normalize_merchant(item.merchant)
         llm_key = f"{norm_merchant}||{item.category_hint}"
+        fb_cat = fallback_inc_cat if item.type == "income" else fallback_exp_cat
         cls_res = (
             cls_by_ext_id.get(item.external_id)
-            or llm_map.get(llm_key)
+            or (llm_map.get(llm_key) if item.type == "expense" else None)
             or ClassificationResult(
-                category_id=fallback_cat.id if fallback_cat else None,
+                category_id=fb_cat.id if fb_cat else None,
                 source="fallback",
                 confidence=0,
                 reason="默认兜底分类",
@@ -927,9 +975,9 @@ async def commit_bill_import(
             ledger_id=ledger_id,
             source="manual_import",
             external_id=item.external_id[:255],
-            fingerprint=_build_fingerprint(user_id, item.amount_cents, item.occurred_at),
+            fingerprint=_build_fingerprint(user_id, item.type, item.amount_cents, item.occurred_at),
             status="pending",
-            type="expense",
+            type=item.type,
             amount_cents=item.amount_cents,
             occurred_at=item.occurred_at,
             card_last4=item.card_last4,
@@ -952,7 +1000,7 @@ async def commit_bill_import(
             tx_payload = TransactionCreate(
                 client_tx_id=client_tx_id,
                 ledger_id=ledger_id,
-                type="expense",
+                type=item.type,
                 amount_cents=item.amount_cents,
                 account_id=acc_id,
                 category_id=cls_res.category_id,
@@ -968,7 +1016,10 @@ async def commit_bill_import(
         else:
             imported_pending += 1
 
-        total_cents += item.amount_cents
+        if item.type == "income":
+            total_income_cents += item.amount_cents
+        else:
+            total_expense_cents += item.amount_cents
         dup_ids.add(item.external_id)
 
     await db.commit()
@@ -980,11 +1031,13 @@ async def commit_bill_import(
         imported_confirmed_count=imported_confirmed,
         imported_pending_count=imported_pending,
         skipped_duplicate_count=skipped_dup,
-        total_imported_cents=total_cents,
+        total_imported_cents=total_expense_cents,
+        total_imported_income_cents=total_income_cents,
     )
     return BillImportCommitResponse(
         imported_confirmed_count=imported_confirmed,
         imported_pending_count=imported_pending,
         skipped_duplicate_count=skipped_dup,
-        total_imported_cents=total_cents,
+        total_imported_cents=total_expense_cents,
+        total_imported_income_cents=total_income_cents,
     )

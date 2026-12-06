@@ -18,6 +18,7 @@ from app.core.logging_config import log_event
 from app.models.account import Account
 from app.models.category import Category
 from app.models.invest import InvestDcaSchedule, InvestFund, InvestStrategyRule
+from app.models.transaction import Transaction
 from app.schemas.ai_actions import (
     AiExecuteItemResult,
     AiExecuteResponse,
@@ -26,7 +27,7 @@ from app.schemas.ai_actions import (
 )
 from app.schemas.budget import BudgetAlertOut
 from app.schemas.invest import ReconcileCommitItem
-from app.schemas.transaction import TransactionCreate
+from app.schemas.transaction import OffsetReimbursementRequest, TransactionCreate
 from app.services import transaction_service
 from app.services.invest.reconcile import commit_reconcile
 from app.services.invest.seed import seed_default_invest_portfolio
@@ -41,6 +42,7 @@ _VALID_ACTIONS = {
     "delete_dca_schedule",
     "upsert_strategy_rule",
     "delete_strategy_rule",
+    "offset_reimbursement",
 }
 
 
@@ -97,6 +99,19 @@ async def parse_natural_language_actions(
             .order_by(InvestStrategyRule.id.asc())
         )
     ).all()
+    recent_txs = (
+        await db.execute(
+            select(Transaction, Account.name.label("acc_name"))
+            .join(Account, Transaction.account_id == Account.id)
+            .where(
+                Transaction.user_id == user_id,
+                Transaction.is_deleted.is_(False),
+                Transaction.type.in_(("expense", "income")),
+            )
+            .order_by(Transaction.occurred_at.desc(), Transaction.id.desc())
+            .limit(30)
+        )
+    ).all()
 
     now_sh = datetime.now(SHANGHAI_TZ)
     ctx_snapshot = {
@@ -106,6 +121,17 @@ async def parse_natural_language_actions(
             for a in accounts
         ],
         "categories": [{"id": c.id, "type": c.type, "name": c.name} for c in categories],
+        "recent_transactions": [
+            {
+                "id": tx.id,
+                "type": tx.type,
+                "amount_cents": tx.amount_cents,
+                "occurred_at": tx.occurred_at.astimezone(SHANGHAI_TZ).strftime("%Y-%m-%d %H:%M"),
+                "account": acc_name,
+                "note": tx.note,
+            }
+            for tx, acc_name in recent_txs
+        ],
         "funds": [
             {
                 "id": f.id,
@@ -165,7 +191,10 @@ async def parse_natural_language_actions(
         '"trigger_return_bp":百分比乘100整数(如15%为1500),'
         '"action_mode":"PERCENT"|"FIXED_CENTS",'
         '"action_value":整数(PERCENT填50代表50%, FIXED_CENTS填分),"note":"备注"}\n'
-        '8. "delete_strategy_rule": {"rule_id":整数} (risk_level=danger)\n\n'
+        '8. "delete_strategy_rule": {"rule_id":整数} (risk_level=danger)\n'
+        '9. "offset_reimbursement": {"expense_tx_id":支出流水id,"income_tx_id":收入流水id,'
+        '"amount_cents":抵消分或null(省略表示按两笔较小值抵消)} '
+        "(用于跨平台报销/AA收款抵消支出，从 recent_transactions 找对应记录)\n\n"
         "注意：\n"
         "- 金额一律换算成整数分（例如 18.5 元 -> 1850，100 元 -> 10000）。\n"
         "- 份额一律乘 100 取整（例如 100 份 -> 10000）。\n"
@@ -558,6 +587,23 @@ async def execute_ai_actions(
                     await db.delete(rule)
                     await db.commit()
                     ok, detail = True, "已删除策略规则"
+
+            elif action.action_type == "offset_reimbursement":
+                exp_id = int(p.get("expense_tx_id") or 0)
+                inc_id = int(p.get("income_tx_id") or 0)
+                amt_raw = p.get("amount_cents")
+                amt_cents = int(amt_raw) if amt_raw is not None else None
+                res_off = await transaction_service.offset_reimbursement(
+                    db,
+                    user_id,
+                    OffsetReimbursementRequest(
+                        expense_tx_id=exp_id,
+                        income_tx_id=inc_id,
+                        amount_cents=amt_cents,
+                    ),
+                )
+                ok = True
+                detail = f"已核销报销/AA 抵消 ¥{res_off.offset_amount_cents / 100:.2f}"
         except HTTPException as exc:
             await db.rollback()
             detail = str(exc.detail)

@@ -17,6 +17,7 @@ AiActionType = Literal[
     "delete_dca_schedule",
     "upsert_strategy_rule",
     "delete_strategy_rule",
+    "offset_reimbursement",
 ]
 
 

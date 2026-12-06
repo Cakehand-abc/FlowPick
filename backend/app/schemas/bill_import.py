@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 class BillImportItem(BaseModel):
     external_id: str = Field(min_length=1, max_length=255)
     platform: Literal["wechat", "alipay"]
+    type: Literal["expense", "income"] = "expense"
     occurred_at: datetime
     merchant: str = Field(default="", max_length=128)
     goods: str = Field(default="", max_length=255)
@@ -32,10 +33,13 @@ class BillImportPreviewResponse(BaseModel):
     filename: str
     total_rows: int
     expense_count: int
+    income_count: int = 0
     skipped_income_count: int
+    skipped_neutral_count: int = 0
     skipped_refund_count: int
     skipped_duplicate_count: int
     total_expense_cents: int
+    total_income_cents: int = 0
     date_from: str | None = None
     date_to: str | None = None
     items: list[BillImportItem]
@@ -47,6 +51,7 @@ class BillImportCommitRequest(BaseModel):
     items: list[BillImportItem]
     auto_confirm: bool = True
     use_llm: bool = True
+    include_income: bool = True
 
 
 class BillImportCommitResponse(BaseModel):
@@ -54,3 +59,4 @@ class BillImportCommitResponse(BaseModel):
     imported_pending_count: int
     skipped_duplicate_count: int
     total_imported_cents: int
+    total_imported_income_cents: int = 0

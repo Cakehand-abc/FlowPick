@@ -10,6 +10,11 @@ import {
   type BillImportCommitResponse,
   type BillImportPreviewResponse,
 } from '@/api/billImport'
+import {
+  fetchReimbursementSuggestionsApi,
+  offsetReimbursementApi,
+  type ReimbursementSuggestion,
+} from '@/api/bookkeeping'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
 import { formatCents } from '@/utils/money'
 
@@ -22,13 +27,34 @@ const zipPassword = ref('')
 const guideCollapse = ref<string[]>([])
 const skippedCollapse = ref<string[]>([])
 const autoConfirm = ref(true)
+const includeIncome = ref(true)
 const parsing = ref(false)
 const committing = ref(false)
+const offsettingKey = ref<string | null>(null)
 const preview = ref<BillImportPreviewResponse | null>(null)
 const commitResult = ref<BillImportCommitResponse | null>(null)
+const reimbSuggestions = ref<ReimbursementSuggestion[]>([])
 
 const activeItems = computed(() =>
-  (preview.value?.items ?? []).filter((item) => !item.is_duplicate),
+  (preview.value?.items ?? []).filter(
+    (item) => !item.is_duplicate && (includeIncome.value || item.type === 'expense'),
+  ),
+)
+const activeExpenseCount = computed(
+  () => activeItems.value.filter((i) => i.type === 'expense').length,
+)
+const activeExpenseCents = computed(() =>
+  activeItems.value
+    .filter((i) => i.type === 'expense')
+    .reduce((sum, i) => sum + i.amount_cents, 0),
+)
+const activeIncomeCount = computed(
+  () => activeItems.value.filter((i) => i.type === 'income').length,
+)
+const activeIncomeCents = computed(() =>
+  activeItems.value
+    .filter((i) => i.type === 'income')
+    .reduce((sum, i) => sum + i.amount_cents, 0),
 )
 
 function triggerFilePick(): void {
@@ -57,10 +83,10 @@ async function handlePreview(): Promise<void> {
   try {
     const res = await previewBillImportApi(selectedFile.value, zipPassword.value)
     preview.value = res
-    if (res.expense_count === 0) {
-      showToast('解析完成：没有需要导入的新净支出')
+    if (res.expense_count === 0 && res.income_count === 0) {
+      showToast('解析完成：没有需要导入的新流水')
     } else {
-      showToast(`解析完成：可导入 ${res.expense_count} 笔净支出`)
+      showToast(`解析完成：支出 ${res.expense_count} 笔，收入 ${res.income_count} 笔`)
     }
   } catch (err) {
     let msg = '解析账单失败，请检查文件格式或密码'
@@ -85,9 +111,16 @@ async function handleCommit(): Promise<void> {
       items: activeItems.value,
       auto_confirm: autoConfirm.value,
       use_llm: true,
+      include_income: includeIncome.value,
     })
     commitResult.value = res
     await bookkeepingStore.loadAll()
+    try {
+      const suggRes = await fetchReimbursementSuggestionsApi()
+      reimbSuggestions.value = suggRes.items
+    } catch {
+      reimbSuggestions.value = []
+    }
     showToast(
       `导入完成：入账 ${res.imported_confirmed_count} 笔，待确认 ${res.imported_pending_count} 笔`,
     )
@@ -98,10 +131,39 @@ async function handleCommit(): Promise<void> {
   }
 }
 
+function pairKey(s: ReimbursementSuggestion): string {
+  return `${s.expense_tx.id}-${s.income_tx.id}`
+}
+
+async function handleOffsetSuggestion(s: ReimbursementSuggestion): Promise<void> {
+  const key = pairKey(s)
+  if (offsettingKey.value) return
+  offsettingKey.value = key
+  try {
+    await offsetReimbursementApi({
+      expense_tx_id: s.expense_tx.id,
+      income_tx_id: s.income_tx.id,
+    })
+    reimbSuggestions.value = reimbSuggestions.value.filter((item) => pairKey(item) !== key)
+    await bookkeepingStore.loadAll()
+    showToast(`已抵消报销 ¥${formatCents(s.offset_amount_cents)}`)
+  } catch {
+    showToast('抵消失败，请重试')
+  } finally {
+    offsettingKey.value = null
+  }
+}
+
+function handleDismissSuggestion(s: ReimbursementSuggestion): void {
+  const key = pairKey(s)
+  reimbSuggestions.value = reimbSuggestions.value.filter((item) => pairKey(item) !== key)
+}
+
 function resetImport(): void {
   selectedFile.value = null
   preview.value = null
   commitResult.value = null
+  reimbSuggestions.value = []
   zipPassword.value = ''
   if (fileInputRef.value) {
     fileInputRef.value.value = ''
@@ -117,7 +179,7 @@ function resetImport(): void {
       <div class="notice-banner">
         <van-icon name="shield-o" class="notice-icon" />
         <span>
-          专为统计月度真实支出设计：自动剔除收入、纯转账收款、退回未领转账及全额退款，按实际扣除退款后的净额入账，并按交易单号与 ±5 分钟时间窗口自动去重。
+          保留真实支出（扣减部分退款净额）与有效收入（自动计算每月攒了多少），同时自动剔除全额退款、退回未领转账及信用卡还款等内部流转，并自动去重。
         </span>
       </div>
 
@@ -204,6 +266,43 @@ function resetImport(): void {
             <div class="stat-label">导入净支出</div>
             <div class="stat-value">¥ {{ formatCents(commitResult.total_imported_cents) }}</div>
           </div>
+          <div class="stat-item">
+            <div class="stat-label">导入有效收入</div>
+            <div class="stat-value" style="color: #00b42a">
+              ¥ {{ formatCents(commitResult.total_imported_income_cents) }}
+            </div>
+          </div>
+        </div>
+        <div v-if="reimbSuggestions.length > 0" class="reimb-section">
+          <div class="reimb-title">发现疑似跨平台报销 / AA 收款，可一键抵消：</div>
+          <div v-for="s in reimbSuggestions" :key="pairKey(s)" class="reimb-card">
+            <div class="reimb-info">
+              <div class="reimb-desc">
+                {{ s.income_tx.account_name }} 收到「{{ s.income_tx.note || '转账' }}」+¥{{
+                  formatCents(s.offset_amount_cents)
+                }}
+              </div>
+              <div class="reimb-sub">
+                可抵消 {{ s.expense_tx.account_name }}「{{ s.expense_tx.note || '支出' }}」-{{
+                  formatCents(s.expense_tx.amount_cents)
+                }}（{{ s.match_reason }}）
+              </div>
+            </div>
+            <div class="reimb-btns">
+              <van-button size="mini" plain round @click="handleDismissSuggestion(s)">
+                忽略
+              </van-button>
+              <van-button
+                size="mini"
+                type="primary"
+                round
+                :loading="offsettingKey === pairKey(s)"
+                @click="handleOffsetSuggestion(s)"
+              >
+                抵消
+              </van-button>
+            </div>
+          </div>
         </div>
         <div class="result-actions">
           <van-button size="small" type="primary" round block @click="router.replace('/')">
@@ -233,7 +332,13 @@ function resetImport(): void {
             <div class="stat-item">
               <div class="stat-label">待导入净支出</div>
               <div class="stat-value stat-value--primary">
-                {{ preview.expense_count }} 笔 · ¥{{ formatCents(preview.total_expense_cents) }}
+                {{ activeExpenseCount }} 笔 · ¥{{ formatCents(activeExpenseCents) }}
+              </div>
+            </div>
+            <div class="stat-item">
+              <div class="stat-label">待导入有效收入</div>
+              <div class="stat-value" style="color: #00b42a">
+                {{ activeIncomeCount }} 笔 · ¥{{ formatCents(activeIncomeCents) }}
               </div>
             </div>
             <div class="stat-item">
@@ -241,13 +346,19 @@ function resetImport(): void {
               <div class="stat-value stat-value--warn">{{ preview.skipped_refund_count }} 笔</div>
             </div>
             <div class="stat-item">
-              <div class="stat-label">已过滤收入/中性</div>
-              <div class="stat-value">{{ preview.skipped_income_count }} 笔</div>
+              <div class="stat-label">中性流转 / 已去重</div>
+              <div class="stat-value">
+                {{ preview.skipped_neutral_count }} / {{ preview.skipped_duplicate_count }} 笔
+              </div>
             </div>
-            <div class="stat-item">
-              <div class="stat-label">已去重跳过</div>
-              <div class="stat-value">{{ preview.skipped_duplicate_count }} 笔</div>
+          </div>
+
+          <div class="confirm-toggle">
+            <div>
+              <div class="toggle-title">同时导入有效收入（计算月度结余）</div>
+              <div class="toggle-sub">保留工资、红包与转账收款，自动扣除退回转账与原路退款</div>
             </div>
+            <van-switch v-model="includeIncome" size="20" />
           </div>
 
           <div class="confirm-toggle">
@@ -269,11 +380,13 @@ function resetImport(): void {
             style="margin-top: 12px"
             @click="handleCommit"
           >
-            确认导入 {{ activeItems.length }} 笔净支出（¥ {{ formatCents(preview.total_expense_cents) }}）
+            确认导入 {{ activeItems.length }} 笔（支 ¥{{ formatCents(activeExpenseCents) }} / 收 ¥{{
+              formatCents(activeIncomeCents)
+            }}）
           </van-button>
           <van-empty
             v-else
-            description="本账单中的支出已全部存在或已退款，无需重复导入"
+            description="本账单中的收支已全部存在或已退款，无需重复导入"
           />
         </div>
 
@@ -293,11 +406,12 @@ function resetImport(): void {
         </van-collapse>
 
         <div v-if="activeItems.length > 0" class="card">
-          <div class="section-subtitle">待导入净支出预览（共 {{ activeItems.length }} 笔）</div>
+          <div class="section-subtitle">待导入流水预览（共 {{ activeItems.length }} 笔）</div>
           <div v-for="item in activeItems" :key="item.external_id" class="tx-row">
             <div class="tx-left">
               <div class="tx-merchant">
                 <span>{{ item.merchant }}</span>
+                <van-tag v-if="item.type === 'income'" type="success" plain>收入</van-tag>
                 <van-tag v-if="item.partial_refund_cents > 0" type="warning" plain>
                   已扣退款 ¥{{ formatCents(item.partial_refund_cents) }}
                 </van-tag>
@@ -307,7 +421,9 @@ function resetImport(): void {
                 <span v-if="item.goods">· {{ item.goods }}</span>
               </div>
             </div>
-            <div class="tx-amt">-¥{{ formatCents(item.amount_cents) }}</div>
+            <div class="tx-amt" :class="{ 'tx-amt--inc': item.type === 'income' }">
+              {{ item.type === 'income' ? '+' : '-' }}¥{{ formatCents(item.amount_cents) }}
+            </div>
           </div>
         </div>
       </template>
@@ -540,6 +656,58 @@ function resetImport(): void {
   font-size: 14px;
   font-weight: 600;
   color: #1d2129;
+  flex-shrink: 0;
+}
+
+.tx-amt--inc {
+  color: #00b42a;
+}
+
+.reimb-section {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #f2f3f5;
+}
+
+.reimb-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #1677ff;
+  margin-bottom: 8px;
+}
+
+.reimb-card {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  background: #f0f7ff;
+  border: 1px solid #bae0ff;
+  border-radius: 10px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+}
+
+.reimb-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.reimb-desc {
+  font-size: 12px;
+  font-weight: 600;
+  color: #1d2129;
+}
+
+.reimb-sub {
+  font-size: 11px;
+  color: #4e5969;
+  margin-top: 2px;
+}
+
+.reimb-btns {
+  display: flex;
+  gap: 6px;
   flex-shrink: 0;
 }
 

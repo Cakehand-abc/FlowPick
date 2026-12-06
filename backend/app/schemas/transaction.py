@@ -94,3 +94,29 @@ class TransactionListResponse(BaseModel):
     summary: TransactionSummary
     total_count: int
     items: list[TransactionOut]
+
+
+class ReimbursementSuggestion(BaseModel):
+    expense_tx: TransactionOut
+    income_tx: TransactionOut
+    offset_amount_cents: int
+    match_reason: str
+    days_apart: int
+
+
+class ReimbursementSuggestionListResponse(BaseModel):
+    items: list[ReimbursementSuggestion]
+
+
+class OffsetReimbursementRequest(BaseModel):
+    expense_tx_id: int
+    income_tx_id: int
+    amount_cents: int | None = Field(default=None, gt=0, le=MAX_AMOUNT_CENTS)
+
+
+class OffsetReimbursementResponse(BaseModel):
+    offset_amount_cents: int
+    expense_action: Literal["deleted", "reduced"]
+    income_action: Literal["deleted", "reduced"]
+    remaining_expense_cents: int
+    remaining_income_cents: int

@@ -177,16 +177,23 @@ async def test_wechat_csv_xlsx_and_alipay_gb18030_parsing_and_refund_netting(
     # Net expenses kept: 瑞幸咖啡(1850) + 山姆会员店(10000 - 2000 = 8000)
     assert data["expense_count"] == 2
     assert data["total_expense_cents"] == 9850
-    # Income/neutral: 客户A(收入500) + 信用卡还款(/) = 2
-    assert data["skipped_income_count"] == 2
+    # Valid income retained: 客户A(收入500.00 = 50000 cents)
+    assert data["income_count"] == 1
+    assert data["total_income_cents"] == 50000
+    # Neutral skipped: 信用卡还款(/) = 1
+    assert data["skipped_neutral_count"] == 1
+    assert data["skipped_income_count"] == 1
     # Refund/return: WX1002, WX1002_R, WX1003_R, WX1003, WX1007 = 5
     assert data["skipped_refund_count"] == 5
 
     by_ext = {i["external_id"]: i for i in data["items"]}
+    assert by_ext["wechat:WX1001"]["type"] == "expense"
     assert by_ext["wechat:WX1001"]["amount_cents"] == 1850
     assert by_ext["wechat:WX1004"]["amount_cents"] == 8000
     assert by_ext["wechat:WX1004"]["partial_refund_cents"] == 2000
     assert by_ext["wechat:WX1004"]["card_last4"] == "8848"
+    assert by_ext["wechat:WX1005"]["type"] == "income"
+    assert by_ext["wechat:WX1005"]["amount_cents"] == 50000
 
     # 2. WeChat XLSX preview (with skipped empty cells in column)
     xlsx_bytes = _build_minimal_xlsx(
@@ -247,10 +254,13 @@ async def test_wechat_csv_xlsx_and_alipay_gb18030_parsing_and_refund_netting(
     da = resp_ali.json()
     assert da["platform"] == "alipay"
     assert da["total_rows"] == 8
-    # Kept: ALI2001(400), ALI2003(9000), ALI2004(2500) -> 11900; ALI2002/ALI2006 cancelled
+    # Kept expenses: ALI2001(400), ALI2003(9000), ALI2004(2500); kept income: ALI2005(66600)
     assert da["expense_count"] == 3
     assert da["total_expense_cents"] == 11900
-    assert da["skipped_income_count"] == 1
+    assert da["income_count"] == 1
+    assert da["total_income_cents"] == 66600
+    assert da["skipped_neutral_count"] == 0
+    assert da["skipped_income_count"] == 0
     # Skipped refunds: ALI2002, ALI2003_1, ALI2006_RET, ALI2006 = 4
     assert da["skipped_refund_count"] == 4
     ali_ext = {i["external_id"]: i for i in da["items"]}
@@ -280,7 +290,8 @@ async def test_zip_password_handling_and_idempotent_commit_and_time_dedup(
     )
     cat_coffee = Category(user_id=user.id, type="expense", name="咖啡", icon="coffee")
     cat_other = Category(user_id=user.id, type="expense", name="其他支出", icon="other-expense")
-    db_session.add_all([ledger, acc_wc, acc_cmb, cat_coffee, cat_other])
+    cat_inc = Category(user_id=user.id, type="income", name="其他收入", icon="other-income")
+    db_session.add_all([ledger, acc_wc, acc_cmb, cat_coffee, cat_other, cat_inc])
     await db_session.flush()
 
     # Existing manual transaction at 2026-12-01 09:11+08:00 for 18.50 (within 5 min of WX1001)
@@ -334,10 +345,12 @@ async def test_zip_password_handling_and_idempotent_commit_and_time_dedup(
     )
     assert ok_zip_resp.status_code == 200
     preview = ok_zip_resp.json()
-    # WX1001 should be flagged as duplicate because existing_tx is within ±5 min for 1850 cents!
+    # WX1001 flagged as duplicate; WX1004(8000 exp) and WX1005(50000 inc) retained
     assert preview["skipped_duplicate_count"] == 1
     assert preview["expense_count"] == 1
+    assert preview["income_count"] == 1
     assert preview["total_expense_cents"] == 8000
+    assert preview["total_income_cents"] == 50000
 
     # Commit once (disable external LLM call cleanly in test)
     monkeypatch.setattr(bill_import_service.settings, "LLM_API_KEY", "")
@@ -349,14 +362,16 @@ async def test_zip_password_handling_and_idempotent_commit_and_time_dedup(
             "items": preview["items"],
             "auto_confirm": True,
             "use_llm": False,
+            "include_income": True,
         },
     )
     assert commit_resp.status_code == 200
     c1 = commit_resp.json()
-    assert c1["imported_confirmed_count"] == 1
+    assert c1["imported_confirmed_count"] == 2
     assert c1["imported_pending_count"] == 0
     assert c1["skipped_duplicate_count"] == 1
     assert c1["total_imported_cents"] == 8000
+    assert c1["total_imported_income_cents"] == 50000
 
     # Verify DB transaction used card_last4=8848 account (招行信用卡)
     tx_rows = (
@@ -378,10 +393,163 @@ async def test_zip_password_handling_and_idempotent_commit_and_time_dedup(
             "items": [dict(item, is_duplicate=False) for item in preview["items"]],
             "auto_confirm": True,
             "use_llm": False,
+            "include_income": True,
         },
     )
     assert commit_resp_2.status_code == 200
     c2 = commit_resp_2.json()
     assert c2["imported_confirmed_count"] == 0
-    assert c2["skipped_duplicate_count"] == 2
+    assert c2["skipped_duplicate_count"] == 3
     assert c2["total_imported_cents"] == 0
+    assert c2["total_imported_income_cents"] == 0
+
+
+@pytest.mark.asyncio
+async def test_reimbursement_suggestions_offset_and_ai_copilot(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    user = User(
+        username=f"reimb_user_{uuid.uuid4().hex[:8]}",
+        password_hash="hashed",
+        display_name="Reimb User",
+    )
+    db_session.add(user)
+    await db_session.flush()
+
+    ledger = Ledger(owner_id=user.id, name="日常账本", is_default=True)
+    acc_ali = Account(user_id=user.id, name="支付宝", type="alipay", balance_cents=10000)
+    acc_wc = Account(user_id=user.id, name="微信零钱", type="wechat", balance_cents=20000)
+    cat_exp = Category(user_id=user.id, type="expense", name="餐饮", icon="food")
+    cat_inc = Category(user_id=user.id, type="income", name="其他收入", icon="other-income")
+    cat_salary = Category(user_id=user.id, type="income", name="工资", icon="salary")
+    db_session.add_all([ledger, acc_ali, acc_wc, cat_exp, cat_inc, cat_salary])
+    await db_session.flush()
+
+    # 1. Cross-platform equal reimbursement: Alipay -10.00 Aliyun, WeChat +10.00 friend 2 days later
+    # Simulate post-transaction balances: Alipay 9000 (-1000), WeChat 21000 (+1000)
+    acc_ali.balance_cents = 9000
+    acc_wc.balance_cents = 21000
+    exp_aliyun = Transaction(
+        client_tx_id=uuid.uuid4(),
+        ledger_id=ledger.id,
+        user_id=user.id,
+        account_id=acc_ali.id,
+        category_id=cat_exp.id,
+        type="expense",
+        amount_cents=1000,
+        occurred_at=datetime(2026, 12, 2, 10, 0, 0, tzinfo=SHANGHAI_TZ),
+        note="阿里云服务器",
+    )
+    inc_friend = Transaction(
+        client_tx_id=uuid.uuid4(),
+        ledger_id=ledger.id,
+        user_id=user.id,
+        account_id=acc_wc.id,
+        category_id=cat_inc.id,
+        type="income",
+        amount_cents=1000,
+        occurred_at=datetime(2026, 12, 4, 15, 0, 0, tzinfo=SHANGHAI_TZ),
+        note="张三转账报销",
+    )
+    # 2. Partial AA case: Dinner 100.00, Friend AA 50.00
+    exp_dinner = Transaction(
+        client_tx_id=uuid.uuid4(),
+        ledger_id=ledger.id,
+        user_id=user.id,
+        account_id=acc_wc.id,
+        category_id=cat_exp.id,
+        type="expense",
+        amount_cents=10000,
+        occurred_at=datetime(2026, 12, 3, 19, 0, 0, tzinfo=SHANGHAI_TZ),
+        note="团队聚餐",
+    )
+    inc_aa = Transaction(
+        client_tx_id=uuid.uuid4(),
+        ledger_id=ledger.id,
+        user_id=user.id,
+        account_id=acc_wc.id,
+        category_id=cat_inc.id,
+        type="income",
+        amount_cents=5000,
+        occurred_at=datetime(2026, 12, 4, 11, 0, 0, tzinfo=SHANGHAI_TZ),
+        note="李四AA餐费",
+    )
+    # Salary income with same amount as dinner shouldn't trigger suggestion
+    inc_salary = Transaction(
+        client_tx_id=uuid.uuid4(),
+        ledger_id=ledger.id,
+        user_id=user.id,
+        account_id=acc_wc.id,
+        category_id=cat_salary.id,
+        type="income",
+        amount_cents=10000,
+        occurred_at=datetime(2026, 12, 3, 12, 0, 0, tzinfo=SHANGHAI_TZ),
+        note="工资",
+    )
+    db_session.add_all([exp_aliyun, inc_friend, exp_dinner, inc_aa, inc_salary])
+    await db_session.commit()
+
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+
+    sugg_resp = await async_client.get(
+        "/api/v1/transactions/reimbursement-suggestions?year_month=2026-12",
+        headers=headers,
+    )
+    assert sugg_resp.status_code == 200
+    suggestions = sugg_resp.json()["items"]
+    assert len(suggestions) == 1
+    assert suggestions[0]["expense_tx"]["id"] == exp_aliyun.id
+    assert suggestions[0]["income_tx"]["id"] == inc_friend.id
+    assert suggestions[0]["offset_amount_cents"] == 1000
+    assert suggestions[0]["days_apart"] == 2
+
+    # Full offset of the ¥10 pair
+    off1 = await async_client.post(
+        "/api/v1/transactions/offset-reimbursement",
+        headers=headers,
+        json={"expense_tx_id": exp_aliyun.id, "income_tx_id": inc_friend.id},
+    )
+    assert off1.status_code == 200
+    d1 = off1.json()
+    assert d1["offset_amount_cents"] == 1000
+    assert d1["expense_action"] == "deleted"
+    assert d1["income_action"] == "deleted"
+
+    # Partial AA offset via AI Copilot execution endpoint
+    off_ai = await async_client.post(
+        "/api/v1/ai-actions/execute",
+        headers=headers,
+        json={
+            "actions": [
+                {
+                    "action_type": "offset_reimbursement",
+                    "summary": "用李四AA转账50元抵消团队聚餐100元",
+                    "risk_level": "normal",
+                    "params": {
+                        "expense_tx_id": exp_dinner.id,
+                        "income_tx_id": inc_aa.id,
+                    },
+                }
+            ]
+        },
+    )
+    assert off_ai.status_code == 200
+    ai_res = off_ai.json()
+    assert ai_res["executed_count"] == 1
+    assert ai_res["results"][0]["ok"] is True
+
+    await db_session.refresh(exp_dinner)
+    await db_session.refresh(inc_aa)
+    assert exp_dinner.is_deleted is False
+    assert exp_dinner.amount_cents == 5000
+    assert "已抵消报销 ¥50.00" in exp_dinner.note
+    assert inc_aa.is_deleted is True
+
+    # Suggestions should now be empty
+    sugg_after = await async_client.get(
+        "/api/v1/transactions/reimbursement-suggestions?year_month=2026-12",
+        headers=headers,
+    )
+    assert sugg_after.status_code == 200
+    assert sugg_after.json()["items"] == []
