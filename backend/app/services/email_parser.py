@@ -52,6 +52,10 @@ GENERIC_MERCHANT_TITLES = frozenset(
         "微信支付",
         "支付宝",
         "服务通知",
+        "微信支付已付款",
+        "支付宝已付款",
+        "微信支付成功页",
+        "支付宝付款成功页",
     }
 )
 
@@ -324,16 +328,101 @@ async def parse_by_llm_fallback(
         return None
 
 
+async def parse_accessibility_receipt_by_llm(
+    raw_subject: str,
+    raw_text: str,
+    fallback_occurred_at: datetime | None = None,
+) -> tuple[ParsedCandidate | None, bool]:
+    """Parse full receipt screen text via LLM first; returns (candidate, explicitly_rejected)."""
+    if not (settings.LLM_API_KEY and settings.LLM_API_BASE_URL and settings.LLM_MODEL):
+        return None, False
+
+    masked_subject = re.sub(r"\d{10,}", "***", raw_subject[:200])
+    masked_body = re.sub(r"\d{10,}", "***", raw_text[:1200])
+    prompt = (
+        "你是个人记账助手。下面是从微信或支付宝页面提取的只读屏幕文本。\n"
+        "请判断是否为一笔已完成的真实支付/收款结果页，并严格返回 JSON：\n"
+        '{"is_payment_receipt":true|false,"type":"expense"|"income",'
+        '"amount_cents":整数(分),"merchant":"真实商户/收款方名称",'
+        '"card_last4":"4位卡号或null"}\n'
+        "规则：\n"
+        "1. 若不是已完成的交易结果页（如账单汇总、待支付、余额页、基金定投/申购），"
+        "is_payment_receipt 设为 false。\n"
+        "2. amount_cents 必须取实际付款/收款金额（实付金额），不要取原价或优惠额。\n"
+        "3. merchant 提取具体店铺或收款方名称，不要只写“微信支付”或“支付宝”。\n"
+        "4. 若页面显示付款银行卡后4位，填入 card_last4，否则 null。\n"
+        f"标题: {masked_subject}\n正文:\n{masked_body}"
+    )
+    try:
+        async with httpx.AsyncClient(timeout=settings.LLM_CLASSIFY_TIMEOUT_SECONDS) as client:
+            resp = await client.post(
+                f"{settings.LLM_API_BASE_URL.rstrip('/')}/chat/completions",
+                headers={"Authorization": f"Bearer {settings.LLM_API_KEY}"},
+                json={
+                    "model": settings.LLM_MODEL,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "response_format": {"type": "json_object"},
+                    "temperature": 0,
+                },
+            )
+            resp.raise_for_status()
+            content = resp.json()["choices"][0]["message"]["content"]
+            data = json.loads(content)
+            if data.get("is_payment_receipt") is False:
+                return None, True
+            if data.get("is_payment_receipt") is not True:
+                return None, False
+            tx_type = data.get("type")
+            amount_cents = int(data.get("amount_cents", 0))
+            if (
+                tx_type not in {"expense", "income"}
+                or amount_cents <= 0
+                or amount_cents > MAX_AMOUNT_CENTS
+            ):
+                return None, False
+            card_last4 = data.get("card_last4")
+            if card_last4 is not None and not re.match(r"^\d{4}$", str(card_last4)):
+                card_last4 = None
+            raw_merchant = str(data.get("merchant") or "")[:128]
+            merchant = normalize_merchant(raw_merchant) or normalize_merchant(raw_subject)[:64]
+            return (
+                ParsedCandidate(
+                    type=tx_type,
+                    amount_cents=amount_cents,
+                    occurred_at=fallback_occurred_at or datetime.now(UTC),
+                    card_last4=str(card_last4) if card_last4 else None,
+                    merchant=merchant,
+                    suggested_category_name=suggest_category_name(
+                        tx_type, f"{merchant}\n{masked_body}"
+                    ),
+                ),
+                False,
+            )
+    except Exception as exc:
+        logger.warning("LLM accessibility receipt parse failed: %s", exc)
+        return None, False
+
+
 async def parse_candidate(
     raw_subject: str,
     raw_text: str,
     fallback_occurred_at: datetime | None = None,
+    *,
+    prefer_llm: bool = False,
 ) -> ParsedCandidate | None:
     combined = f"{raw_subject} {raw_text}"
     if any(kw in combined for kw in _RECAP_EXCLUDE_KEYWORDS) or any(
         kw in combined for kw in _INVEST_EXCLUDE_KEYWORDS
     ):
         return None
+    if prefer_llm:
+        llm_parsed, explicitly_rejected = await parse_accessibility_receipt_by_llm(
+            raw_subject, raw_text, fallback_occurred_at
+        )
+        if explicitly_rejected:
+            return None
+        if llm_parsed is not None:
+            return llm_parsed
     parsed = parse_by_regex(raw_subject, raw_text, fallback_occurred_at)
     if parsed is not None:
         return parsed

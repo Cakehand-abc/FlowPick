@@ -330,3 +330,86 @@ async def test_phase4a_edge_cases_idempotency_422_and_empty_imap(
     trig = await async_client.post("/api/v1/email-sync/trigger", headers=headers)
     assert trig.status_code == 200
     assert trig.json() == {"fetched": 2, "created": 1, "merged": 0, "skipped": 1}
+
+
+@pytest.mark.asyncio
+async def test_accessibility_receipt_llm_first_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Accessibility receipts prefer LLM extraction, honor rejection, and fall back to regex."""
+    import json as py_json
+
+    from app.services import email_parser
+
+    captured: list[dict] = []
+
+    class _FakeResp:
+        def __init__(self, content_dict: dict) -> None:
+            self._content = py_json.dumps(content_dict)
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"choices": [{"message": {"content": self._content}}]}
+
+    next_payload = {
+        "is_payment_receipt": True,
+        "type": "expense",
+        "amount_cents": 1590,
+        "merchant": "瑞幸咖啡",
+        "card_last4": "0453",
+    }
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args) -> None:
+            return None
+
+        async def post(self, _url: str, *, json: dict, **_kwargs):
+            captured.append(json)
+            return _FakeResp(next_payload)
+
+    monkeypatch.setattr(settings, "LLM_API_BASE_URL", "https://example.com/v1")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(settings, "LLM_MODEL", "deepseek-v4.1-flash")
+    monkeypatch.setattr(email_parser.httpx, "AsyncClient", _FakeClient)
+
+    # 1. LLM-first extracts real merchant, discounted paid amount, and card last4
+    parsed = await email_parser.parse_candidate(
+        "微信支付成功页",
+        (
+            "已支付 15.90 元\n支付成功\n原价 ¥29.00\n实付 ¥15.90\n"
+            "收款方 瑞幸咖啡\n招商银行储蓄卡(0453)"
+        ),
+        prefer_llm=True,
+    )
+    assert parsed is not None
+    assert parsed.amount_cents == 1590
+    assert parsed.merchant == "瑞幸咖啡"
+    assert parsed.card_last4 == "0453"
+    assert len(captured) == 1
+
+    # 2. LLM explicit non-receipt stops regex fallback from booking false positives
+    next_payload = {"is_payment_receipt": False}
+    rejected = await email_parser.parse_candidate(
+        "微信支付成功页",
+        "已支付 15.90 元\n余额明细",
+        prefer_llm=True,
+    )
+    assert rejected is None
+
+    # 3. Offline / no LLM config falls back cleanly to regex
+    monkeypatch.setattr(settings, "LLM_API_KEY", "")
+    fallback = await email_parser.parse_candidate(
+        "微信支付成功页",
+        "已支付 15.90 元\n支付成功\n￥15.90",
+        prefer_llm=True,
+    )
+    assert fallback is not None
+    assert fallback.amount_cents == 1590

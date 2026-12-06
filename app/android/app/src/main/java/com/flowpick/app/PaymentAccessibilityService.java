@@ -16,11 +16,11 @@ import java.util.regex.Pattern;
 
 /**
  * Strictly READ-ONLY accessibility observer for WeChat / Alipay payment receipt screens.
- * Never performs clicks, scrolls, or gestures; serves as fallback when notifications are muted.
+ * Primary zero-touch capture channel (never performs clicks, scrolls, or gestures).
  */
 public class PaymentAccessibilityService extends AccessibilityService {
     private static final List<String> RECEIPT_MARKERS = Arrays.asList(
-        "支付成功", "付款成功", "向商家付款", "交易成功", "扣款成功"
+        "支付成功", "付款成功", "向商家付款", "交易成功", "扣款成功", "付款完成"
     );
     private static final List<String> IGNORE_MARKERS = Arrays.asList(
         "输入支付密码", "立即支付", "确认付款", "付款码", "扫一扫",
@@ -52,7 +52,7 @@ public class PaymentAccessibilityService extends AccessibilityService {
             return;
         }
 
-        String joined = String.join(" ", texts);
+        String joined = String.join("\n", texts);
         if (!containsAny(joined, RECEIPT_MARKERS) || containsAny(joined, IGNORE_MARKERS)) {
             return;
         }
@@ -71,8 +71,8 @@ public class PaymentAccessibilityService extends AccessibilityService {
         recentDedup.put(dedupKey, nowMs);
 
         String sourceApp = "com.tencent.mm".equals(pkg) ? "wechat" : "alipay";
-        String rawTitle = "wechat".equals(sourceApp) ? "微信支付已付款" : "支付宝已付款";
-        String summary = joined.length() > 300 ? joined.substring(0, 300) : joined;
+        String rawTitle = "wechat".equals(sourceApp) ? "微信支付成功页" : "支付宝付款成功页";
+        String summary = joined.length() > 1200 ? joined.substring(0, 1200) : joined;
         String externalId = "a11y:" + sourceApp + ":" + (nowMs / 30_000L) + ":" + amount;
 
         try {
@@ -80,7 +80,7 @@ public class PaymentAccessibilityService extends AccessibilityService {
             obj.put("externalId", externalId);
             obj.put("sourceApp", sourceApp);
             obj.put("rawTitle", rawTitle);
-            obj.put("rawText", "已支付 " + amount + " 元 · " + summary);
+            obj.put("rawText", "已支付 " + amount + " 元\n" + summary);
             obj.put("capturedAt", BackendSyncHelper.toIsoUtc(nowMs));
 
             PaymentCaptureStore.enqueueEvent(this, obj);

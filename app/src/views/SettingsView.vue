@@ -189,22 +189,22 @@ async function handleLogout(): Promise<void> {
         :value="paymentBridge.isNativeAndroid() ? 'Android App' : 'Web 浏览器调试'"
       />
       <van-cell
-        title="1. 通知使用权（微信/支付宝/银行弹窗）"
-        :value="notifyGranted ? '已授权' : '未授权'"
+        title="1. 支付成功页只读捕获（无障碍 · 主通道）"
+        :value="accessibilityGranted ? '已开启' : '未开启'"
         is-link
-        @click="paymentBridge.openPermissionSettings()"
+        @click="paymentBridge.openAccessibilitySettings()"
       />
       <van-cell
-        title="2. 原生短信直读（工行/建行/招行短信）"
+        title="2. 原生短信直读（定投 / 银行短信辅助）"
         :value="smsGranted ? '已授权' : '未授权'"
         is-link
         @click="handleRequestSms"
       />
       <van-cell
-        title="3. 支付成功页只读兜底（无障碍）"
-        :value="accessibilityGranted ? '已开启' : '未开启'"
+        title="3. 通知使用权（免密扣款 / 公众号辅助）"
+        :value="notifyGranted ? '已授权' : '未授权'"
         is-link
-        @click="paymentBridge.openAccessibilitySettings()"
+        @click="paymentBridge.openPermissionSettings()"
       />
       <van-cell
         title="4. 忽略电池优化（后台保活防杀）"

@@ -135,7 +135,13 @@ async def ingest_candidate(
         if existing_ext is not None:
             return await _to_pending_out(db, existing_ext), "skipped"
 
-    parsed = await parse_candidate(payload.raw_subject, payload.raw_text, payload.occurred_at)
+    prefer_llm = bool(payload.external_id and payload.external_id.startswith("a11y:"))
+    parsed = await parse_candidate(
+        payload.raw_subject,
+        payload.raw_text,
+        payload.occurred_at,
+        prefer_llm=prefer_llm,
+    )
     if parsed is None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
