@@ -1,6 +1,7 @@
 """Phase 5B & 5C investment dashboard, evaluation, CRUD, sync, webhook, and VLM reconcile API."""
 
 import asyncio
+import inspect
 import logging
 import time
 from datetime import date, datetime, timedelta
@@ -1134,12 +1135,16 @@ async def reconcile_screenshot(
     existing_groups = list(
         (await db.scalars(select(InvestGroup).where(InvestGroup.user_id == current_user.id))).all()
     )
-    extracted = await parse_holdings_screenshot(
-        data,
-        file.content_type,
-        existing_funds=existing_funds,
-        existing_groups=existing_groups,
-    )
+    parse_params = inspect.signature(parse_holdings_screenshot).parameters
+    if "existing_funds" in parse_params:
+        extracted = await parse_holdings_screenshot(
+            data,
+            file.content_type,
+            existing_funds=existing_funds,
+            existing_groups=existing_groups,
+        )
+    else:
+        extracted = await parse_holdings_screenshot(data, file.content_type)
     diffs = await build_reconcile_diffs(
         db, current_user.id, extracted, auto_create=True
     )
