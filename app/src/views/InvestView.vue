@@ -1,7 +1,6 @@
 <script setup lang="ts">
-import * as echarts from 'echarts'
 import { showFailToast, showSuccessToast } from 'vant'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 
 import {
   commitReconcile,
@@ -37,8 +36,10 @@ import { notifyStrategyAlerts } from '@/utils/budgetAlerts'
 
 const loading = ref(false)
 const syncing = ref(false)
+const activeTab = ref<'holdings' | 'plan'>('holdings')
 const overview = ref<InvestOverview | null>(null)
 const evalPlan = ref<RebalancePlan | null>(null)
+const orderedInstructionKeys = ref<Record<string, boolean>>({})
 const dcaSchedules = ref<DcaScheduleItem[]>([])
 
 // New cash evaluator
@@ -76,7 +77,7 @@ const dcaDaysText = ref('19')
 const dcaKeyword = ref('')
 
 // Milestones & DCA Tier Suggester
-const milestoneReturnBp = ref<number>(720)
+const milestoneReturnPctInput = ref('7.2')
 const milestoneMonthlyYuan = ref('2000')
 const milestoneData = ref<MilestoneSimulateResponse | null>(null)
 const showSuggestSheet = ref(false)
@@ -104,10 +105,6 @@ const ruleActionMode = ref<'PERCENT' | 'FIXED_CENTS'>('PERCENT')
 const ruleActionVal = ref('50')
 const ruleNote = ref('')
 
-const activeCollapse = ref<string[]>([])
-const chartEl = ref<HTMLDivElement | null>(null)
-let chartInstance: echarts.ECharts | null = null
-
 const activePlan = computed(() => evalPlan.value ?? overview.value?.default_plan ?? null)
 
 const fundById = computed(() => {
@@ -134,20 +131,27 @@ const emergencyBucketReached = computed(() =>
   ),
 )
 
+const overallReturnPct = computed(() => {
+  if (!overview.value || overview.value.total_cost_cents <= 0) {
+    return null
+  }
+  return ((overview.value.total_unrealized_pnl_cents * 100) / overview.value.total_cost_cents).toFixed(2)
+})
+
 const statusBadge = computed(() => {
   if (!overview.value) {
     return { text: '加载中', type: 'default' as const }
   }
   if (overview.value.recent_failed_dca_count > 0) {
     return {
-      text: `近期有 ${overview.value.recent_failed_dca_count} 笔定投扣款失败`,
+      text: `近期有 ${overview.value.recent_failed_dca_count} 笔扣款失败`,
       type: 'danger' as const,
     }
   }
   const mode = activePlan.value?.mode ?? 'NO_OP'
   if (mode === 'NO_OP') return { text: '绿灯 · 无需操作', type: 'success' as const }
   if (mode === 'INCREMENTAL_REDIRECT') return { text: '橙灯 · 增量倾斜', type: 'warning' as const }
-  return { text: `蓝灯 · ${mode}`, type: 'primary' as const }
+  return { text: '蓝灯 · 建议执行', type: 'primary' as const }
 })
 
 function l1Label(ac: string): string {
@@ -167,59 +171,28 @@ function formatSignedCents(cents: number): string {
   return `${sign}¥${formatCents(Math.abs(cents))}`
 }
 
-function renderChart(): void {
-  if (!chartEl.value || !overview.value) return
-  if (!chartInstance) {
-    chartInstance = echarts.init(chartEl.value)
-    chartInstance.getZr().on('click', (params) => {
-      if (!params.target) {
-        chartInstance?.dispatchAction({ type: 'hideTip' })
-      }
-    })
-  }
-  const rows = overview.value.l2_metrics
-  chartInstance.setOption({
-    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
-    legend: { data: ['当前占比(%)', '目标占比(%)'], top: 0, textStyle: { fontSize: 11 } },
-    grid: { left: 112, right: 20, top: 34, bottom: 24 },
-    xAxis: { type: 'value', axisLabel: { formatter: '{value}%', fontSize: 10 } },
-    yAxis: {
-      type: 'category',
-      data: rows.map((r) => r.name),
-      inverse: true,
-      axisLabel: { fontSize: 11 },
-    },
-    series: [
-      {
-        name: '当前占比(%)',
-        type: 'bar',
-        data: rows.map((r) => ({
-          value: Number((r.current_weight_bp / 100).toFixed(2)),
-          itemStyle: {
-            color:
-              Math.abs(r.deviation_bp) >= 500
-                ? '#ee0a24'
-                : Math.abs(r.deviation_bp) >= 300
-                  ? '#ff976a'
-                  : '#1989fa',
-          },
-        })),
-      },
-      {
-        name: '目标占比(%)',
-        type: 'bar',
-        itemStyle: { color: '#dcdee0' },
-        data: rows.map((r) => Number((r.target_weight_bp / 100).toFixed(2))),
-      },
-    ],
-  })
+function pnlClass(cents: number): string {
+  if (cents > 0) return 'pnl-up'
+  if (cents < 0) return 'pnl-down'
+  return 'pnl-flat'
 }
 
-function handleOutsideTap(evt: Event): void {
-  const target = evt.target as Node | null
-  if (target && chartEl.value && !chartEl.value.contains(target)) {
-    chartInstance?.dispatchAction({ type: 'hideTip' })
-  }
+function barColor(deviationBp: number): string {
+  const abs = Math.abs(deviationBp)
+  if (abs >= 500) return '#ee0a24'
+  if (abs >= 300) return '#ff976a'
+  return '#1677ff'
+}
+
+function devTagClass(deviationBp: number): string {
+  const abs = Math.abs(deviationBp)
+  if (abs >= 500) return 'dev-tag--red'
+  if (abs >= 300) return 'dev-tag--orange'
+  return 'dev-tag--muted'
+}
+
+function instructionKey(inst: { action: string; fund_id: number; amount_cents: number }): string {
+  return `${inst.action}-${inst.fund_id}-${inst.amount_cents}`
 }
 
 async function loadAll(): Promise<void> {
@@ -245,12 +218,46 @@ async function loadAll(): Promise<void> {
     manualCostMap.value = costMap
     void notifyStrategyAlerts(ov.strategy_rules)
     void loadMilestones()
-    await nextTick()
-    renderChart()
   } catch (err) {
     showFailToast(err instanceof Error ? err.message : '加载资产数据失败')
   } finally {
     loading.value = false
+  }
+}
+
+async function loadMilestones(): Promise<void> {
+  const yuan = Number(milestoneMonthlyYuan.value || '2000')
+  const monthlyCents = Number.isFinite(yuan) && yuan >= 0 ? Math.round(yuan * 100) : 200000
+  const pct = Number(milestoneReturnPctInput.value)
+  const bp = Number.isFinite(pct) && pct >= 0 && pct <= 50 ? Math.round(pct * 100) : 720
+  try {
+    milestoneData.value = await simulateMilestones({
+      annual_return_bp: bp,
+      monthly_contribution_cents: monthlyCents,
+    })
+  } catch {
+    // non-fatal
+  }
+}
+
+function applyMilestonePreset(pctText: string): void {
+  milestoneReturnPctInput.value = pctText
+  void loadMilestones()
+}
+
+async function handleRunSuggest(presetYuan?: string): Promise<void> {
+  if (presetYuan !== undefined) {
+    suggestMonthlyYuan.value = presetYuan
+  }
+  const yuan = Number(suggestMonthlyYuan.value)
+  if (!Number.isFinite(yuan) || yuan < 100) {
+    showFailToast('月定投总额至少 100 元')
+    return
+  }
+  try {
+    suggestData.value = await suggestDcaSchedules(Math.round(yuan * 100))
+  } catch {
+    showFailToast('测算档位失败')
   }
 }
 
@@ -278,6 +285,7 @@ async function handleEvaluate(): Promise<void> {
   evaluating.value = true
   try {
     evalPlan.value = await evaluateRebalance(Math.round(yuan * 100))
+    orderedInstructionKeys.value = {}
     showEvalSheet.value = false
     showSuccessToast('试算完成')
   } catch {
@@ -292,6 +300,8 @@ async function handleMarkOrdered(inst: {
   fund_id: number
   amount_cents: number
 }): Promise<void> {
+  const key = instructionKey(inst)
+  if (orderedInstructionKeys.value[key]) return
   try {
     await createManualTrade({
       action: inst.action,
@@ -299,12 +309,17 @@ async function handleMarkOrdered(inst: {
       amount_cents: inst.amount_cents,
       source: 'REBALANCE',
     })
-    showSuccessToast('已记入在途单，防止 T+N 重复下单')
-    evalPlan.value = null
+    orderedInstructionKeys.value[key] = true
+    showSuccessToast('已记入在途单，可继续标记其余指令')
     await loadAll()
   } catch {
     showFailToast('记录在途单失败')
   }
+}
+
+function handleCloseEvalPlan(): void {
+  evalPlan.value = null
+  orderedInstructionKeys.value = {}
 }
 
 async function handleScreenshotChange(evt: Event): Promise<void> {
@@ -418,35 +433,6 @@ async function handleDeleteBucket(id: number): Promise<void> {
   await loadAll()
 }
 
-async function loadMilestones(): Promise<void> {
-  const yuan = Number(milestoneMonthlyYuan.value || '2000')
-  const monthlyCents = Number.isFinite(yuan) && yuan >= 0 ? Math.round(yuan * 100) : 200000
-  try {
-    milestoneData.value = await simulateMilestones({
-      annual_return_bp: milestoneReturnBp.value,
-      monthly_contribution_cents: monthlyCents,
-    })
-  } catch {
-    // non-fatal
-  }
-}
-
-async function handleRunSuggest(presetYuan?: string): Promise<void> {
-  if (presetYuan !== undefined) {
-    suggestMonthlyYuan.value = presetYuan
-  }
-  const yuan = Number(suggestMonthlyYuan.value)
-  if (!Number.isFinite(yuan) || yuan < 100) {
-    showFailToast('月定投总额至少 100 元')
-    return
-  }
-  try {
-    suggestData.value = await suggestDcaSchedules(Math.round(yuan * 100))
-  } catch {
-    showFailToast('测算档位失败')
-  }
-}
-
 async function handleCreateDca(): Promise<void> {
   if (dcaFundId.value === null) {
     showFailToast('请选择定投基金')
@@ -495,7 +481,7 @@ async function handleToggleFundStatus(f: InvestFundItem): Promise<void> {
     showSuccessToast(`已切换为 ${nextStatus === 'ACTIVE' ? '主仓参与' : '遗留隔离'}`)
     await loadAll()
   } catch {
-    showFailToast('切换基金状态失败')
+    showFailToast('切换基金状态失败，请先确认已绑定配置分组')
   }
 }
 
@@ -590,16 +576,11 @@ async function handleDeleteRule(id: number): Promise<void> {
 onMounted(() => {
   void loadAll()
 })
-
-onBeforeUnmount(() => {
-  chartInstance?.dispose()
-  chartInstance = null
-})
 </script>
 
 <template>
-  <div class="invest-page" @click="handleOutsideTap">
-    <van-nav-bar title="资产配置与再平衡">
+  <div class="invest-page">
+    <van-nav-bar title="资产配置">
       <template #right>
         <van-button size="mini" type="primary" :loading="syncing" @click="handleSyncNav">
           同步净值
@@ -608,53 +589,53 @@ onBeforeUnmount(() => {
     </van-nav-bar>
 
     <div v-if="overview" class="invest-content">
-      <!-- 1. 状态灯与一句结论卡 -->
+      <!-- 顶部总览卡 -->
       <div class="card hero-card">
         <div class="hero-top">
           <div>
-            <div class="muted">投资主仓总市值</div>
+            <div class="hero-label">投资主仓总市值 (元)</div>
             <div class="aum-value">¥{{ formatCents(overview.total_active_aum_cents) }}</div>
-            <div class="small">
-              累计成本 ¥{{ formatCents(overview.total_cost_cents) }} · 浮盈
-              <span
-                :class="
-                  overview.total_unrealized_pnl_cents >= 0 ? 'pnl-up' : 'pnl-down'
-                "
-              >
-                {{ formatSignedCents(overview.total_unrealized_pnl_cents) }}
-              </span>
-            </div>
-            <div v-if="overview.legacy_ignored_aum_cents > 0" class="muted small">
-              已隔离遗留小仓：¥{{ formatCents(overview.legacy_ignored_aum_cents) }}
-            </div>
           </div>
-          <van-tag :type="statusBadge.type" size="medium">{{ statusBadge.text }}</van-tag>
+          <van-tag :type="statusBadge.type" size="medium" round>{{ statusBadge.text }}</van-tag>
+        </div>
+
+        <div class="hero-metrics">
+          <div class="metric-cell">
+            <span class="metric-label">累计成本</span>
+            <strong class="metric-val">¥{{ formatCents(overview.total_cost_cents) }}</strong>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">持仓浮盈</span>
+            <strong class="metric-val" :class="pnlClass(overview.total_unrealized_pnl_cents)">
+              {{ formatSignedCents(overview.total_unrealized_pnl_cents) }}
+            </strong>
+          </div>
+          <div class="metric-cell">
+            <span class="metric-label">收益率</span>
+            <strong class="metric-val" :class="pnlClass(overview.total_unrealized_pnl_cents)">
+              {{ overallReturnPct !== null ? `${Number(overallReturnPct) > 0 ? '+' : ''}${overallReturnPct}%` : '--' }}
+            </strong>
+          </div>
         </div>
 
         <p v-if="activePlan" class="summary-text">{{ activePlan.summary }}</p>
 
-        <div
-          v-if="activePlan && activePlan.park_cash_cents > 0"
-          class="park-banner small"
-        >
-          货币过渡资金（PARK_CASH）：<strong>¥{{ formatCents(activePlan.park_cash_cents) }}</strong>
+        <div v-if="activePlan && activePlan.park_cash_cents > 0" class="park-banner">
+          货币过渡资金：<strong>¥{{ formatCents(activePlan.park_cash_cents) }}</strong>
         </div>
 
         <div v-if="activePlan && activePlan.notes.length > 0" class="notes-list">
-          <div v-for="(n, idx) in activePlan.notes" :key="idx" class="note-item small">
+          <div v-for="(n, idx) in activePlan.notes" :key="idx" class="note-item">
             {{ n }}
           </div>
         </div>
 
         <div class="action-row">
-          <van-button size="small" type="primary" plain @click="showEvalSheet = true">
-            自定义试算
+          <van-button size="small" type="primary" plain round @click="showReconcileSheet = true">
+            校准持仓
           </van-button>
-          <van-button size="small" plain @click="showReconcileSheet = true">
-            截图/手动校准
-          </van-button>
-          <van-button v-if="evalPlan" size="small" plain @click="evalPlan = null">
-            重置试算
+          <van-button v-if="evalPlan" size="small" plain round @click="handleCloseEvalPlan">
+            关闭试算视图
           </van-button>
         </div>
 
@@ -668,13 +649,22 @@ onBeforeUnmount(() => {
               <van-tag :type="inst.action === 'BUY' ? 'primary' : 'warning'">
                 {{ inst.action === 'BUY' ? '买入' : '卖出' }}
               </van-tag>
-              <span class="inst-name">{{ inst.fund_name }} ({{ inst.fund_code }})</span>
+              <span class="inst-name">{{ inst.fund_name }}</span>
               <span class="inst-amt">¥{{ formatCents(inst.amount_cents) }}</span>
             </div>
-            <div class="muted small">{{ inst.execution_note }}</div>
-            <van-button size="mini" plain type="success" @click="handleMarkOrdered(inst)">
-              我已下单
-            </van-button>
+            <div class="inst-foot">
+              <span class="muted small">{{ inst.execution_note }}</span>
+              <van-button
+                size="mini"
+                round
+                :plain="!orderedInstructionKeys[instructionKey(inst)]"
+                :type="orderedInstructionKeys[instructionKey(inst)] ? 'default' : 'success'"
+                :disabled="Boolean(orderedInstructionKeys[instructionKey(inst)])"
+                @click="handleMarkOrdered(inst)"
+              >
+                {{ orderedInstructionKeys[instructionKey(inst)] ? '已记入在途 ✓' : '我已下单' }}
+              </van-button>
+            </div>
           </div>
         </div>
 
@@ -683,16 +673,14 @@ onBeforeUnmount(() => {
           v-if="activePlan && activePlan.instructions.length > 0 && activePlan.comparison_rows.length > 0"
           class="comp-table"
         >
-          <div class="comp-header small muted">
+          <div class="comp-header muted small">
             <span>分组</span>
             <span>变动额</span>
-            <span>占比变化 (目标)</span>
+            <span>占比 (目标)</span>
           </div>
           <div v-for="row in activePlan.comparison_rows" :key="row.group_id" class="comp-row small">
             <span>{{ row.name }}</span>
-            <span>
-              {{ row.delta_cents >= 0 ? '+' : '' }}¥{{ formatCents(row.delta_cents) }}
-            </span>
+            <span :class="pnlClass(row.delta_cents)">{{ formatSignedCents(row.delta_cents) }}</span>
             <span>
               {{ formatBp(row.before_weight_bp) }} → {{ formatBp(row.after_weight_bp) }}
               <span class="muted">({{ formatBp(row.target_weight_bp) }})</span>
@@ -701,240 +689,341 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- 2. L1 汇总 & ECharts L2 权重偏离图 -->
-      <div class="card">
-        <div class="section-title">资产分布与偏离</div>
-        <div class="l1-row">
-          <div v-for="l1 in overview.l1_metrics" :key="l1.asset_class" class="l1-chip">
-            <span>{{ l1Label(l1.asset_class) }}</span>
-            <strong>{{ formatBp(l1.current_weight_bp) }}</strong>
-            <span class="muted small">目标 {{ formatBp(l1.target_weight_bp) }}</span>
-          </div>
-        </div>
-        <div ref="chartEl" class="chart-box" />
+      <!-- 双 Tab 切换减轻单屏密度 -->
+      <van-tabs v-model:active="activeTab" type="card" color="#1677ff" class="invest-tabs">
+        <van-tab title="持仓与配置" name="holdings" />
+        <van-tab title="定投与规划" name="plan" />
+      </van-tabs>
 
-        <van-collapse v-model="activeCollapse">
-          <van-collapse-item
-            :title="`底层 AI 穿透敞口 ${formatBp(overview.ai_penetration_bp)} · 基金明细`"
-            name="funds"
-          >
-            <div class="mb-8">
-              <van-button size="mini" type="primary" plain @click="showAddFundSheet = true">
-                + 新增基金（自动同步净值算浮亏）
-              </van-button>
+      <!-- Tab 1: 持仓与配置 -->
+      <template v-if="activeTab === 'holdings'">
+        <!-- 资产分布与偏离（清晰双轨进度条，无杂乱图例） -->
+        <div class="card">
+          <div class="section-header">
+            <span class="section-title">资产分布与偏离</span>
+            <span class="muted small">竖线为目标占比</span>
+          </div>
+
+          <div class="l1-row">
+            <div v-for="l1 in overview.l1_metrics" :key="l1.asset_class" class="l1-chip">
+              <span class="muted small">{{ l1Label(l1.asset_class) }}</span>
+              <strong class="l1-val">{{ formatBp(l1.current_weight_bp) }}</strong>
+              <span class="l1-sub">目标 {{ formatBp(l1.target_weight_bp) }}</span>
             </div>
-            <div v-for="f in overview.funds" :key="f.id" class="fund-row">
-              <div class="fund-info">
-                <div class="fund-title">
-                  {{ f.fund_name }} ({{ f.fund_code }})
-                  <van-tag v-if="f.status === 'LEGACY_HOLD'" type="default">遗留隔离</van-tag>
-                  <van-tag v-if="!f.latest_nav_date" type="warning" plain>待同步净值</van-tag>
-                </div>
-                <div class="muted small">
-                  有效 ¥{{ formatCents(f.effective_value_cents) }} · 成本
-                  ¥{{ formatCents(f.cost_cents) }} · 浮盈
-                  <span :class="f.unrealized_pnl_cents >= 0 ? 'pnl-up' : 'pnl-down'">
-                    {{ formatSignedCents(f.unrealized_pnl_cents) }}
-                    ({{ formatBp(f.unrealized_pnl_bp) }})
-                  </span>
-                </div>
-                <div class="muted small">
-                  免赎回可卖 ¥{{ formatCents(f.sellable_free_value_cents) }} · 在途买
-                  ¥{{ formatCents(f.pending_buy_cents) }}
-                  <span v-if="f.daily_purchase_limit_cents !== null">
-                    · 日限购 ¥{{ formatCents(f.daily_purchase_limit_cents) }}
+          </div>
+
+          <div class="alloc-list">
+            <div v-for="g in overview.l2_metrics" :key="g.group_id" class="alloc-row">
+              <div class="alloc-head">
+                <span class="alloc-name">{{ g.name }}</span>
+                <div class="alloc-nums">
+                  <strong class="alloc-cur">{{ formatBp(g.current_weight_bp) }}</strong>
+                  <span class="muted small">/ 目标 {{ formatBp(g.target_weight_bp) }}</span>
+                  <span class="dev-pill" :class="devTagClass(g.deviation_bp)">
+                    {{ g.deviation_bp > 0 ? '+' : '' }}{{ (g.deviation_bp / 100).toFixed(1) }}%
                   </span>
                 </div>
               </div>
+              <div class="alloc-track">
+                <div
+                  class="alloc-fill"
+                  :style="{
+                    width: `${Math.min(100, g.current_weight_bp / 100)}%`,
+                    backgroundColor: barColor(g.deviation_bp),
+                  }"
+                />
+                <div
+                  class="alloc-target-tick"
+                  :style="{ left: `${Math.min(100, g.target_weight_bp / 100)}%` }"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div class="alloc-footer muted small">
+            <span>底层 AI/科技穿透敞口：{{ formatBp(overview.ai_penetration_bp) }}</span>
+            <span v-if="overview.legacy_ignored_aum_cents > 0">
+              遗留隔离 ¥{{ formatCents(overview.legacy_ignored_aum_cents) }}
+            </span>
+          </div>
+        </div>
+
+        <!-- 持仓基金明细（类招行 3 列宽松卡片） -->
+        <div class="card">
+          <div class="section-header">
+            <span class="section-title">持仓基金</span>
+            <van-button size="mini" plain type="primary" round @click="showAddFundSheet = true">
+              + 新增基金
+            </van-button>
+          </div>
+
+          <div v-for="f in overview.funds" :key="f.id" class="fund-item">
+            <div class="fund-top">
+              <div class="fund-name-wrap">
+                <span class="fund-title">{{ f.fund_name }}</span>
+                <span class="muted small">{{ f.fund_code }}</span>
+                <van-tag v-if="f.status === 'LEGACY_HOLD'" type="default">遗留隔离</van-tag>
+                <van-tag v-if="!f.latest_nav_date" type="warning" plain>待同步净值</van-tag>
+                <van-tag v-if="f.daily_purchase_limit_cents !== null" plain>
+                  限{{ (f.daily_purchase_limit_cents / 100).toFixed(0) }}元/日
+                </van-tag>
+              </div>
               <div class="fund-actions">
-                <van-button size="mini" plain @click="openFundLimitEdit(f)">限购</van-button>
-                <van-button size="mini" plain @click="handleToggleFundStatus(f)">
+                <van-button size="mini" plain round @click="openFundLimitEdit(f)">限购</van-button>
+                <van-button size="mini" plain round @click="handleToggleFundStatus(f)">
                   {{ f.status === 'ACTIVE' ? '隔离' : '启用' }}
                 </van-button>
               </div>
             </div>
-          </van-collapse-item>
-        </van-collapse>
-      </div>
-
-      <!-- 3. 自定义止盈 / 加仓策略规则 -->
-      <div class="card">
-        <div class="section-header">
-          <span class="section-title">自定义买卖 / 止盈加仓策略</span>
-          <van-button size="mini" plain type="primary" @click="showRuleSheet = true">
-            + 新增规则
-          </van-button>
-        </div>
-        <div v-if="overview.strategy_rules.length === 0" class="muted small">
-          暂无策略规则（可设置“涨超 +X% 卖出 Y%”或“跌超 -X% 加仓 Y 元”）
-        </div>
-        <div v-for="r in overview.strategy_rules" :key="r.id" class="bucket-row">
-          <div class="fund-info">
-            <div class="bucket-name">
-              <span>{{ r.fund_name }} ({{ r.fund_code }})</span>
-              <van-tag :type="r.triggered ? 'danger' : 'default'">
-                {{ r.triggered ? '已触发' : r.rule_type === 'TAKE_PROFIT' ? '止盈' : '逢低加仓' }}
-              </van-tag>
-            </div>
-            <div class="muted small">
-              {{
-                r.rule_type === 'TAKE_PROFIT'
-                  ? `涨超 +${formatBp(r.trigger_return_bp)} 卖出`
-                  : `跌超 -${formatBp(r.trigger_return_bp)} 加仓`
-              }}
-              {{ r.action_mode === 'PERCENT' ? `${r.action_value}%` : `¥${formatCents(r.action_value)}` }}
-              · {{ r.trigger_message }}
+            <div class="fund-grid">
+              <div class="fund-col">
+                <span class="muted small">有效金额</span>
+                <strong>¥{{ formatCents(f.effective_value_cents) }}</strong>
+              </div>
+              <div class="fund-col">
+                <span class="muted small">持仓成本</span>
+                <span>¥{{ formatCents(f.cost_cents) }}</span>
+              </div>
+              <div class="fund-col fund-col--right">
+                <span class="muted small">持仓收益/率</span>
+                <strong :class="pnlClass(f.unrealized_pnl_cents)">
+                  {{ formatSignedCents(f.unrealized_pnl_cents) }}
+                  <span class="small">({{ formatBp(f.unrealized_pnl_bp) }})</span>
+                </strong>
+              </div>
             </div>
           </div>
-          <van-button size="mini" plain type="danger" @click="handleDeleteRule(r.id)">
-            删除
-          </van-button>
         </div>
-      </div>
 
-      <!-- 4. 阶段里程碑复利推演卡 -->
-      <div class="card">
-        <div class="section-header">
-          <span class="section-title">阶段里程碑推演</span>
-          <div class="fund-actions">
-            <van-button
-              size="mini"
-              :type="milestoneReturnBp === 720 ? 'primary' : 'default'"
-              plain
-              @click="milestoneReturnBp = 720; loadMilestones()"
-            >
-              名义 7.2%
-            </van-button>
-            <van-button
-              size="mini"
-              :type="milestoneReturnBp === 500 ? 'primary' : 'default'"
-              plain
-              @click="milestoneReturnBp = 500; loadMilestones()"
-            >
-              实际 5.0%
+        <!-- 止盈 / 加仓策略规则 -->
+        <div class="card">
+          <div class="section-header">
+            <span class="section-title">自定义止盈 / 加仓策略</span>
+            <van-button size="mini" plain type="primary" round @click="showRuleSheet = true">
+              + 新增规则
             </van-button>
           </div>
-        </div>
-        <div class="milestone-input-row">
-          <span class="small muted">月均投入(元)</span>
-          <input
-            v-model="milestoneMonthlyYuan"
-            type="number"
-            class="mini-input"
-            @change="loadMilestones()"
-          />
-          <van-button size="mini" plain type="primary" @click="loadMilestones()">刷新推演</van-button>
-        </div>
-        <div v-if="milestoneData" class="milestone-list">
-          <div v-for="m in milestoneData.items" :key="m.target_cents" class="bucket-block">
-            <div class="bucket-row">
-              <strong class="small">{{ (m.target_cents / 1000000).toFixed(0) }} 万目标</strong>
-              <span class="small muted">
-                <template v-if="m.reached">已达成</template>
-                <template v-else-if="m.estimated_year_month">
-                  预计 {{ m.estimated_year_month }}（{{ (m.months_needed! / 12).toFixed(1) }}年）
-                </template>
-                <template v-else>超50年未达标</template>
-              </span>
-            </div>
-            <van-progress :percentage="Math.round(m.progress_bp / 100)" stroke-width="6" />
-            <div class="small muted">
-              本金 ¥{{ formatCents(m.principal_cents) }} · 复利收益 ¥{{ formatCents(m.compound_gain_cents) }}
-            </div>
+          <div v-if="overview.strategy_rules.length === 0" class="muted small rule-empty">
+            暂无策略规则，可设置涨超止盈卖出或跌超逢低加仓提醒。
           </div>
-        </div>
-      </div>
-
-      <!-- 5. 独立现金隔离池 & 定投计划 -->
-      <div class="card">
-        <div class="section-header">
-          <span class="section-title">独立现金隔离池（不计入投资仓）</span>
-          <van-button size="mini" plain type="primary" @click="showBucketSheet = true">
-            + 新增
-          </van-button>
-        </div>
-        <div v-if="emergencyBucketReached" class="park-banner small mb-8">
-          安全备用金池已达标，建议评估上调月定投档位。
-        </div>
-        <div v-if="overview.cash_buckets.length === 0" class="muted small">
-          暂无隔离现金池
-        </div>
-        <div v-for="b in overview.cash_buckets" :key="b.id" class="bucket-block">
-          <div class="bucket-row">
-            <div>
-              <div class="bucket-name">
-                {{ b.name }}
-                <van-tag plain type="primary">
-                  {{ b.bucket_type === 'EMERGENCY_RESERVE' ? '备用金' : '专款' }}
+          <div v-for="r in overview.strategy_rules" :key="r.id" class="list-row">
+            <div class="list-info">
+              <div class="row-title">
+                <span>{{ r.fund_name }}</span>
+                <van-tag :type="r.triggered ? 'danger' : 'primary'" plain>
+                  {{ r.triggered ? '已触发' : r.rule_type === 'TAKE_PROFIT' ? '止盈' : '加仓' }}
                 </van-tag>
               </div>
               <div class="muted small">
-                ¥{{ formatCents(b.current_cents) }} / 目标 ¥{{ formatCents(b.target_cents) }}
+                {{ r.rule_type === 'TAKE_PROFIT' ? '涨超' : '跌超' }}
+                {{ formatBp(r.trigger_return_bp) }} · 动作
+                {{ r.action_mode === 'PERCENT' ? `${r.action_value}%` : `¥${formatCents(r.action_value)}` }}
+                · {{ r.trigger_message }}
               </div>
             </div>
+            <van-button size="mini" plain type="danger" round @click="handleDeleteRule(r.id)">
+              删除
+            </van-button>
+          </div>
+        </div>
+      </template>
+
+      <!-- Tab 2: 定投与规划 -->
+      <template v-else>
+        <!-- 定投计划 -->
+        <div class="card">
+          <div class="section-header">
+            <span class="section-title">定投计划</span>
             <div class="fund-actions">
-              <van-button size="mini" plain type="primary" @click="openBucketEdit(b)">
-                更新余额
+              <van-button size="mini" plain round @click="showSuggestSheet = true; handleRunSuggest()">
+                档位换算
               </van-button>
-              <van-button size="mini" plain type="danger" @click="handleDeleteBucket(b.id)">
-                删除
+              <van-button size="mini" plain type="primary" round @click="showDcaSheet = true">
+                + 新增
               </van-button>
             </div>
           </div>
-          <van-progress
-            v-if="b.target_cents > 0"
-            :percentage="bucketPercent(b)"
-            stroke-width="6"
-          />
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="section-header">
-          <span class="section-title">定投计划</span>
-          <div class="fund-actions">
-            <van-button
-              size="mini"
-              plain
-              @click="showSuggestSheet = true; handleRunSuggest()"
-            >
-              档位换算
+          <div v-if="dcaSchedules.length === 0" class="muted small">
+            暂无定投计划，点击「+ 新增」录入后每天将自动预记账并结算份额。
+          </div>
+          <div v-for="d in dcaSchedules" :key="d.id" class="list-row">
+            <div class="list-info">
+              <div class="row-title">
+                {{
+                  fundById[d.fund_id]
+                    ? `${fundById[d.fund_id].fund_name}`
+                    : `基金#${d.fund_id}`
+                }}
+              </div>
+              <div class="muted small">
+                每期 ¥{{ formatCents(d.amount_cents) }} ·
+                {{
+                  d.frequency === 'TRADING_DAILY'
+                    ? '每交易日'
+                    : d.frequency === 'BIWEEKLY'
+                      ? `每两周 (${d.anchor_date ?? ''})`
+                      : `每月 ${d.schedule_days.join(',')} 号`
+                }}
+              </div>
+            </div>
+            <van-button size="mini" plain type="danger" round @click="handleDeleteDca(d.id)">
+              删除
             </van-button>
-            <van-button size="mini" plain type="primary" @click="showDcaSheet = true">
+          </div>
+        </div>
+
+        <!-- 阶段里程碑推演 -->
+        <div class="card">
+          <div class="section-header">
+            <span class="section-title">阶段里程碑推演</span>
+            <div class="fund-actions">
+              <van-button
+                size="mini"
+                round
+                :type="milestoneReturnPctInput === '7.2' ? 'primary' : 'default'"
+                plain
+                @click="applyMilestonePreset('7.2')"
+              >
+                7.2%
+              </van-button>
+              <van-button
+                size="mini"
+                round
+                :type="milestoneReturnPctInput === '5.0' ? 'primary' : 'default'"
+                plain
+                @click="applyMilestonePreset('5.0')"
+              >
+                5.0%
+              </van-button>
+              <van-button
+                v-if="overallReturnPct !== null && Number(overallReturnPct) >= 0"
+                size="mini"
+                round
+                :type="milestoneReturnPctInput === overallReturnPct ? 'primary' : 'default'"
+                plain
+                @click="applyMilestonePreset(overallReturnPct!)"
+              >
+                当前 {{ overallReturnPct }}%
+              </van-button>
+            </div>
+          </div>
+
+          <div class="milestone-controls">
+            <label class="ctrl-item">
+              <span class="muted small">预期年化(%)</span>
+              <input
+                v-model="milestoneReturnPctInput"
+                type="number"
+                step="0.1"
+                class="mini-input"
+                @change="loadMilestones()"
+              />
+            </label>
+            <label class="ctrl-item">
+              <span class="muted small">月均投入(元)</span>
+              <input
+                v-model="milestoneMonthlyYuan"
+                type="number"
+                class="mini-input"
+                @change="loadMilestones()"
+              />
+            </label>
+            <van-button size="mini" plain type="primary" round @click="loadMilestones()">
+              推演
+            </van-button>
+          </div>
+
+          <div v-if="milestoneData" class="milestone-list">
+            <div v-for="m in milestoneData.items" :key="m.target_cents" class="milestone-row">
+              <div class="milestone-head">
+                <span class="row-title">
+                  {{ (m.target_cents / 1000000).toFixed(0) }} 万目标
+                  <span class="milestone-pct">{{ (m.progress_bp / 100).toFixed(1) }}%</span>
+                </span>
+                <span class="muted small">
+                  <template v-if="m.reached">已达成</template>
+                  <template v-else-if="m.estimated_year_month">
+                    {{ m.estimated_year_month }}（{{ (m.months_needed! / 12).toFixed(1) }}年）
+                  </template>
+                  <template v-else>超50年</template>
+                </span>
+              </div>
+              <van-progress
+                :percentage="Math.round(m.progress_bp / 100)"
+                :show-pivot="false"
+                stroke-width="6"
+              />
+              <div class="muted small">
+                本金 ¥{{ formatCents(m.principal_cents) }} · 复利收益 ¥{{ formatCents(m.compound_gain_cents) }}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 独立现金隔离池 -->
+        <div class="card">
+          <div class="section-header">
+            <span class="section-title">独立现金隔离池</span>
+            <van-button size="mini" plain type="primary" round @click="showBucketSheet = true">
               + 新增
             </van-button>
           </div>
-        </div>
-        <div v-if="dcaSchedules.length === 0" class="muted small">暂无定投计划</div>
-        <div v-for="d in dcaSchedules" :key="d.id" class="bucket-row">
-          <div class="small">
-            {{
-              fundById[d.fund_id]
-                ? `${fundById[d.fund_id].fund_name} (${fundById[d.fund_id].fund_code})`
-                : `基金#${d.fund_id}`
-            }}
-            · ¥{{ formatCents(d.amount_cents) }} ·
-            {{
-              d.frequency === 'TRADING_DAILY'
-                ? '每交易日'
-                : d.frequency === 'BIWEEKLY'
-                  ? `每两周 (${d.anchor_date ?? ''})`
-                  : `每月 ${d.schedule_days.join(',')} 号`
-            }}
+          <div v-if="emergencyBucketReached" class="park-banner mb-8">
+            安全备用金池已达标，建议评估上调月定投档位。
           </div>
-          <van-button size="mini" plain type="danger" @click="handleDeleteDca(d.id)">
-            删除
+          <div v-if="overview.cash_buckets.length === 0" class="muted small">
+            暂无隔离现金池（可用于追踪旅行专款、毕业备用金，不参与基金权重）。
+          </div>
+          <div v-for="b in overview.cash_buckets" :key="b.id" class="milestone-row">
+            <div class="list-row" style="border-top: none; padding: 0">
+              <div>
+                <div class="row-title">
+                  {{ b.name }}
+                  <van-tag plain type="primary">
+                    {{ b.bucket_type === 'EMERGENCY_RESERVE' ? '备用金' : '专款' }}
+                  </van-tag>
+                </div>
+                <div class="muted small">
+                  ¥{{ formatCents(b.current_cents) }} / 目标 ¥{{ formatCents(b.target_cents) }}
+                </div>
+              </div>
+              <div class="fund-actions">
+                <van-button size="mini" plain type="primary" round @click="openBucketEdit(b)">
+                  改余额
+                </van-button>
+                <van-button size="mini" plain type="danger" round @click="handleDeleteBucket(b.id)">
+                  删除
+                </van-button>
+              </div>
+            </div>
+            <van-progress
+              v-if="b.target_cents > 0"
+              :percentage="bucketPercent(b)"
+              :show-pivot="false"
+              stroke-width="6"
+            />
+          </div>
+        </div>
+
+        <!-- 偶发闲钱分配试算（低频入口放规划 Tab 底部） -->
+        <div class="card tool-row-card">
+          <div>
+            <div class="row-title">偶发闲钱分配试算</div>
+            <div class="muted small">收到奖金或额外闲钱想加投基金时测算分配</div>
+          </div>
+          <van-button size="small" plain type="primary" round @click="showEvalSheet = true">
+            去试算
           </van-button>
         </div>
-      </div>
+      </template>
     </div>
 
     <van-loading v-else-if="loading" class="center-loading" vertical>加载中...</van-loading>
 
-    <!-- 自定义买入试算弹窗 -->
+    <!-- 偶发闲钱分配试算弹窗 -->
     <van-dialog
       v-model:show="showEvalSheet"
-      title="自定义买入试算"
+      title="偶发闲钱分配试算"
       show-cancel-button
       @confirm="handleEvaluate"
     >
@@ -958,7 +1047,7 @@ onBeforeUnmount(() => {
               <strong>{{ f.fund_name }}</strong> ({{ f.fund_code }}) · 账面
               {{ (f.confirmed_shares_1e2 / 100).toFixed(2) }} 份
               <span v-if="diffByFundId[f.id]" class="diff-tag">
-                · 识别差异
+                · 差异
                 {{ diffByFundId[f.id].diff_shares_1e2 >= 0 ? '+' : '' }}
                 {{ (diffByFundId[f.id].diff_shares_1e2 / 100).toFixed(2) }} 份
               </span>
@@ -972,7 +1061,7 @@ onBeforeUnmount(() => {
             <van-field
               v-model="manualCostMap[f.id]"
               type="number"
-              label="新增成本(元)"
+              label="持仓成本(元)"
               placeholder="留空按最新净值自动估算"
             />
           </div>
@@ -1125,7 +1214,7 @@ onBeforeUnmount(() => {
           <van-button size="mini" plain @click="handleRunSuggest('3000')">3000元</van-button>
           <van-button size="mini" plain @click="handleRunSuggest('5800')">5800元</van-button>
         </div>
-        <div class="milestone-input-row mb-8">
+        <div class="milestone-controls mb-8">
           <span class="small muted">目标月投(元)</span>
           <input v-model="suggestMonthlyYuan" type="number" class="mini-input" />
           <van-button size="mini" type="primary" plain @click="handleRunSuggest()">换算</van-button>
@@ -1150,187 +1239,475 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .invest-page {
-  padding-bottom: 72px;
-  background: #f7f8fa;
+  padding-bottom: 76px;
+  background: #f5f6f8;
   min-height: 100vh;
 }
+
 .invest-content {
-  padding: 12px;
+  padding: 12px 14px;
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
+
 .card {
   background: #fff;
-  border-radius: 12px;
-  padding: 14px;
+  border-radius: 14px;
+  padding: 16px;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
 }
-.hero-top,
-.section-header,
-.bucket-row,
-.fund-row {
+
+.hero-card {
+  padding: 18px 16px;
+}
+
+.hero-top {
   display: flex;
   justify-content: space-between;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
 }
+
+.hero-label {
+  font-size: 12px;
+  color: #86909c;
+}
+
 .aum-value {
-  font-size: 24px;
+  font-size: 28px;
   font-weight: 700;
-  margin: 4px 0;
+  color: #1d2129;
+  margin-top: 4px;
+  font-variant-numeric: tabular-nums;
 }
-.pnl-up {
-  color: #ee0a24;
-  font-weight: 600;
+
+.hero-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-top: 14px;
+  padding: 10px 8px;
+  background: #f7f8fa;
+  border-radius: 10px;
 }
-.pnl-down {
-  color: #07c160;
-  font-weight: 600;
+
+.metric-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
 }
-.summary-text {
+
+.metric-label {
+  font-size: 11px;
+  color: #86909c;
+}
+
+.metric-val {
   font-size: 13px;
-  color: #323233;
-  margin: 10px 0;
+  font-weight: 600;
+  color: #1d2129;
+  font-variant-numeric: tabular-nums;
 }
+
+.pnl-up {
+  color: #e53935;
+}
+
+.pnl-down {
+  color: #00a870;
+}
+
+.pnl-flat {
+  color: #4e5969;
+}
+
+.summary-text {
+  margin: 12px 0;
+  font-size: 13px;
+  color: #4e5969;
+  line-height: 1.5;
+}
+
 .park-banner {
-  background: #ecf5ff;
-  color: #1989fa;
-  padding: 6px 10px;
-  border-radius: 6px;
-  margin-bottom: 8px;
+  background: #fffbe8;
+  color: #ed6a0c;
+  padding: 8px 10px;
+  border-radius: 8px;
+  margin-bottom: 10px;
+  font-size: 12px;
 }
+
 .notes-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  margin-bottom: 8px;
+  gap: 6px;
+  margin-bottom: 10px;
 }
+
 .note-item {
   background: #fff7e6;
-  color: #ed6a0c;
-  padding: 6px 10px;
-  border-radius: 6px;
+  color: #d46b08;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.4;
 }
+
 .action-row {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
 }
+
+.invest-tabs {
+  --van-tabs-card-height: 32px;
+}
+
 .instructions-box {
   margin-top: 12px;
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
+
 .inst-item {
   background: #f7f8fa;
-  padding: 8px 10px;
-  border-radius: 8px;
+  padding: 10px;
+  border-radius: 10px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
 }
+
 .inst-main {
   display: flex;
   align-items: center;
   gap: 6px;
 }
+
 .inst-name {
   flex: 1;
   font-size: 13px;
   font-weight: 500;
 }
+
 .inst-amt {
   font-weight: 600;
 }
+
+.inst-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
 .comp-table {
   margin-top: 12px;
   border-top: 1px solid #f2f3f5;
   padding-top: 8px;
 }
+
 .comp-header,
 .comp-row {
   display: grid;
-  grid-template-columns: 1fr 1fr 1.4fr;
-  padding: 4px 0;
+  grid-template-columns: 1fr 0.9fr 1.4fr;
+  padding: 5px 0;
   gap: 4px;
 }
-.section-title {
-  font-size: 14px;
-  font-weight: 600;
-  margin-bottom: 8px;
+
+.section-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
 }
+
+.section-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: #1d2129;
+}
+
 .l1-row {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 8px;
-  margin-bottom: 8px;
+  margin-bottom: 12px;
 }
+
 .l1-chip {
   background: #f7f8fa;
-  border-radius: 8px;
-  padding: 8px;
+  border-radius: 10px;
+  padding: 10px 8px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  font-size: 12px;
+  gap: 2px;
 }
-.chart-box {
-  width: 100%;
-  height: 260px;
+
+.l1-val {
+  font-size: 15px;
+  color: #1d2129;
 }
-.muted {
-  color: #969799;
+
+.l1-sub {
+  font-size: 11px;
+  color: #86909c;
 }
-.small {
-  font-size: 12px;
-}
-.fund-row,
-.bucket-row {
-  padding: 8px 0;
-  border-top: 1px solid #f2f3f5;
-}
-.bucket-block {
+
+.alloc-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding-bottom: 6px;
 }
-.bucket-name {
+
+.alloc-row {
+  padding: 10px 0;
+  border-top: 1px solid #f2f3f5;
+}
+
+.alloc-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.alloc-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: #1d2129;
+}
+
+.alloc-nums {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.alloc-cur {
+  font-size: 13px;
+  color: #1d2129;
+  font-variant-numeric: tabular-nums;
+}
+
+.dev-pill {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  font-weight: 500;
+}
+
+.dev-tag--red {
+  background: #fff1f0;
+  color: #cf1322;
+}
+
+.dev-tag--orange {
+  background: #fff7e6;
+  color: #d46b08;
+}
+
+.dev-tag--muted {
+  background: #f2f3f5;
+  color: #4e5969;
+}
+
+.alloc-track {
+  position: relative;
+  height: 7px;
+  background: #f0f2f5;
+  border-radius: 99px;
+  overflow: visible;
+}
+
+.alloc-fill {
+  height: 100%;
+  border-radius: 99px;
+  transition: width 0.25s ease;
+}
+
+.alloc-target-tick {
+  position: absolute;
+  top: -2px;
+  width: 2px;
+  height: 11px;
+  background: #4e5969;
+  border-radius: 1px;
+  transform: translateX(-1px);
+}
+
+.alloc-footer {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid #f2f3f5;
+}
+
+.fund-item {
+  padding: 12px 0;
+  border-top: 1px solid #f2f3f5;
+}
+
+.fund-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.fund-name-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.fund-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #1d2129;
+}
+
+.fund-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1.2fr;
+  gap: 6px;
+}
+
+.fund-col {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.fund-col--right {
+  text-align: right;
+}
+
+.list-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 0;
+  border-top: 1px solid #f2f3f5;
+}
+
+.list-info {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.row-title {
   display: flex;
   align-items: center;
   gap: 6px;
   font-size: 13px;
+  font-weight: 600;
+  color: #1d2129;
+}
+
+.rule-empty {
+  line-height: 1.5;
+}
+
+.milestone-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.ctrl-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mini-input {
+  width: 70px;
+  padding: 4px 8px;
+  border: 1px solid #e5e6eb;
+  border-radius: 6px;
+  font-size: 12px;
+  background: #fff;
+}
+
+.milestone-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.milestone-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 0;
+  border-top: 1px solid #f2f3f5;
+}
+
+.milestone-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.milestone-pct {
+  font-size: 12px;
+  color: #1677ff;
   font-weight: 500;
 }
-.fund-info {
-  flex: 1;
+
+.tool-row-card {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
 }
+
 .fund-actions {
   display: flex;
   gap: 4px;
+  flex-shrink: 0;
 }
-.fund-title {
-  font-size: 13px;
-  font-weight: 500;
+
+.muted {
+  color: #86909c;
 }
+
+.small {
+  font-size: 12px;
+}
+
 .dialog-pad {
   padding: 12px;
 }
+
 .reconcile-list {
   max-height: 260px;
   overflow-y: auto;
   margin-top: 8px;
 }
+
 .reconcile-item {
   padding: 6px 0;
   border-top: 1px solid #f2f3f5;
 }
+
 .diff-tag {
   color: #ed6a0c;
   font-weight: 500;
 }
+
 .native-select {
   width: 100%;
   padding: 8px;
@@ -1339,30 +1716,15 @@ onBeforeUnmount(() => {
   font-size: 13px;
   background: #fff;
 }
+
 .mb-4 {
   margin-bottom: 4px;
 }
+
 .mb-8 {
   margin-bottom: 8px;
 }
-.milestone-input-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
-}
-.mini-input {
-  width: 90px;
-  padding: 4px 8px;
-  border: 1px solid #ebedf0;
-  border-radius: 6px;
-  font-size: 12px;
-}
-.milestone-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
+
 .center-loading {
   margin-top: 48px;
 }

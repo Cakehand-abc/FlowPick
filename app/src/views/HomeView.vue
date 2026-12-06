@@ -186,7 +186,6 @@ const filterOptions: { value: TransactionType | ''; label: string }[] = [
   { value: '', label: '全部' },
   { value: 'expense', label: '支出' },
   { value: 'income', label: '收入' },
-  { value: 'transfer', label: '转账' },
 ]
 
 async function handleFlushOffline(): Promise<void> {
@@ -433,7 +432,7 @@ onMounted(async () => {
     </div>
 
     <div v-if="dayGroups.length === 0 && !store.loading" class="empty-wrap">
-      <van-empty description="本月暂无流水，点击右下角 + 极速记一笔" />
+      <van-empty description="本月暂无流水，消费后将自动记账，也可点右上角 + 补记" />
     </div>
 
     <div v-for="group in dayGroups" :key="group.dateKey" class="day-group">
@@ -566,6 +565,12 @@ onMounted(async () => {
   gap: 10px;
   overflow-x: auto;
   padding: 12px 0 4px;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.account-strip::-webkit-scrollbar {
+  display: none;
 }
 
 .budget-mini {
