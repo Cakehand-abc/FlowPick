@@ -513,3 +513,47 @@ async def test_legacy_fund_without_group_cannot_activate(
         json={"status": "ACTIVE"},
     )
     assert patch_resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_delete_fund_and_recap_notification_blocked(
+    async_client: AsyncClient,
+    db_session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DELETE /funds/{id} deletes fund cleanly and recap alerts return None."""
+    from app.services.email_parser import parse_candidate
+
+    async def _noop_sync(*_args, **_kwargs) -> int:
+        return 0
+
+    monkeypatch.setattr("app.api.v1.invest.sync_single_fund_nav", _noop_sync)
+
+    recap = await parse_candidate(
+        "支付宝交易提醒",
+        "您昨日通过银行卡累计消费人民币128.50元，点击查看账单汇总",
+    )
+    assert recap is None
+
+    user = User(username="del_fund_u", password_hash="hashed", display_name="DelFund")
+    db_session.add(user)
+    await db_session.commit()
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+
+    create_resp = await async_client.post(
+        "/api/v1/invest/funds",
+        headers=headers,
+        json={
+            "group_id": None,
+            "fund_code": "999003",
+            "fund_name": "待删测试基金",
+            "status": "LEGACY_HOLD",
+        },
+    )
+    assert create_resp.status_code == 201
+    fid = create_resp.json()["id"]
+
+    del_resp = await async_client.delete(f"/api/v1/invest/funds/{fid}", headers=headers)
+    assert del_resp.status_code == 204
+    del_again = await async_client.delete(f"/api/v1/invest/funds/{fid}", headers=headers)
+    assert del_again.status_code == 404

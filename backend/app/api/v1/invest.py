@@ -162,15 +162,34 @@ class DcaScheduleOut(BaseModel):
 
 def _format_plan_out(state: PortfolioState, plan: RebalancePlan) -> RebalancePlanOut:
     group_name_by_id = {g.group_id: g.name for g in state.groups}
+    fund_limit_by_id = {
+        f.fund_id: f.daily_purchase_limit_cents for g in state.groups for f in g.funds
+    }
     instructions_out: list[TradeInstructionOut] = []
     for inst in plan.instructions:
         if inst.action == "BUY":
             if inst.split_days and inst.split_days > 1:
-                daily = inst.amount_cents // inst.split_days
-                exec_note = (
-                    f"受 QDII 单日限购限制，建议拆分为 {inst.split_days} 个交易日买入"
-                    f"（约 {daily / 100:.2f} 元/日）"
-                )
+                limit = fund_limit_by_id.get(inst.fund_id)
+                if limit and limit > 0:
+                    full_days = inst.amount_cents // limit
+                    tail_cents = inst.amount_cents % limit
+                    if tail_cents == 0:
+                        exec_note = (
+                            f"受单日限购 ¥{limit / 100:.2f} 限制：连续 {full_days} 个交易日，"
+                            f"每日买入 ¥{limit / 100:.2f}"
+                        )
+                    else:
+                        exec_note = (
+                            f"受单日限购 ¥{limit / 100:.2f} 限制：前 {full_days} 个交易日每日买入"
+                            f" ¥{limit / 100:.2f}，最后 1 天补足 ¥{tail_cents / 100:.2f}"
+                            f"（共 {inst.split_days} 天）"
+                        )
+                else:
+                    daily = inst.amount_cents // inst.split_days
+                    exec_note = (
+                        f"受 QDII 单日限购限制，建议拆分为 {inst.split_days} 个交易日买入"
+                        f"（约 {daily / 100:.2f} 元/日）"
+                    )
             else:
                 exec_note = f"一次性买入 {inst.amount_cents / 100:.2f} 元"
         else:
@@ -652,6 +671,21 @@ async def update_fund(
         )
     await db.commit()
     return {"id": fund.id, "status": fund.status}
+
+
+@router.delete("/funds/{fund_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_fund(
+    fund_id: int,
+    db: DbDep,
+    current_user: UserDep,
+) -> None:
+    fund = await db.scalar(
+        select(InvestFund).where(InvestFund.id == fund_id, InvestFund.user_id == current_user.id)
+    )
+    if fund is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Fund not found")
+    await db.delete(fund)
+    await db.commit()
 
 
 def _build_strategy_rule_out(

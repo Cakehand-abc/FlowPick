@@ -77,7 +77,9 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
     private static final List<String> EXCLUDE_KEYWORDS = Arrays.asList(
         "验证码", "校验码", "动态密码", "立减", "满减", "抽奖", "领券",
         "优惠券", "积分", "年化", "额度", "账单已出", "最后还款日",
-        "还款提醒", "即将到期"
+        "还款提醒", "即将到期", "昨日", "昨天", "上周", "上月",
+        "账单汇总", "消费汇总", "支出汇总", "周报", "月报", "年报",
+        "累计消费", "共计消费", "共消费", "共支出"
     );
 
     private static final Pattern AMOUNT_PATTERN = Pattern.compile("\\d+(?:\\.\\d{1,2})?");

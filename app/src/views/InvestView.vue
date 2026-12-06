@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { showFailToast, showSuccessToast } from 'vant'
+import { showConfirmDialog, showFailToast, showSuccessToast } from 'vant'
 import { computed, onMounted, ref } from 'vue'
 
 import {
@@ -11,6 +11,7 @@ import {
   createStrategyRule,
   deleteCashBucket,
   deleteDcaSchedule,
+  deleteFund,
   deleteStrategyRule,
   evaluateRebalance,
   fetchInvestOverview,
@@ -485,6 +486,24 @@ async function handleToggleFundStatus(f: InvestFundItem): Promise<void> {
   }
 }
 
+async function handleDeleteFund(f: InvestFundItem): Promise<void> {
+  try {
+    await showConfirmDialog({
+      title: '删除基金',
+      message: `确认删除「${f.fund_name} (${f.fund_code})」？其关联持仓与定投计划将一并删除。`,
+    })
+  } catch {
+    return
+  }
+  try {
+    await deleteFund(f.id)
+    showSuccessToast('已删除基金')
+    await loadAll()
+  } catch {
+    showFailToast('删除基金失败')
+  }
+}
+
 function openFundLimitEdit(f: InvestFundItem): void {
   editingFund.value = f
   editingFundLimitYuan.value =
@@ -772,6 +791,9 @@ onMounted(() => {
                 <van-button size="mini" plain round @click="openFundLimitEdit(f)">限购</van-button>
                 <van-button size="mini" plain round @click="handleToggleFundStatus(f)">
                   {{ f.status === 'ACTIVE' ? '隔离' : '启用' }}
+                </van-button>
+                <van-button size="mini" plain type="danger" round @click="handleDeleteFund(f)">
+                  删除
                 </van-button>
               </div>
             </div>

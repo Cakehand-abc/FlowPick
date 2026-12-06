@@ -58,6 +58,22 @@ GENERIC_MERCHANT_TITLES = frozenset(
 _REFUND_KEYWORDS = ("退款", "返现", "退货")
 _INCOME_KEYWORDS = ("存入", "入账", "收入", "转入", "工资", "奖金", "代发")
 _EXPENSE_KEYWORDS = ("消费", "支出", "扣款", "付款", "支付", "转出", "取现", "快捷支付")
+_RECAP_EXCLUDE_KEYWORDS = (
+    "昨日",
+    "昨天",
+    "上周",
+    "上月",
+    "账单汇总",
+    "消费汇总",
+    "支出汇总",
+    "周报",
+    "月报",
+    "年报",
+    "累计消费",
+    "共计消费",
+    "共消费",
+    "共支出",
+)
 
 _CATEGORY_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
     (
@@ -299,6 +315,9 @@ async def parse_candidate(
     raw_text: str,
     fallback_occurred_at: datetime | None = None,
 ) -> ParsedCandidate | None:
+    combined = f"{raw_subject} {raw_text}"
+    if any(kw in combined for kw in _RECAP_EXCLUDE_KEYWORDS):
+        return None
     parsed = parse_by_regex(raw_subject, raw_text, fallback_occurred_at)
     if parsed is not None:
         return parsed

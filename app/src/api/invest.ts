@@ -357,6 +357,10 @@ export async function createFund(payload: {
   await http.post('/api/v1/invest/funds', payload, { timeout: 25000 })
 }
 
+export async function deleteFund(fundId: number): Promise<void> {
+  await http.delete(`/api/v1/invest/funds/${fundId}`)
+}
+
 export async function createStrategyRule(payload: {
   fund_id: number
   rule_type: 'TAKE_PROFIT' | 'BUY_DIP'
