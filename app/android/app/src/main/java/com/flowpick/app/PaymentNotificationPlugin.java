@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
@@ -290,21 +291,62 @@ public class PaymentNotificationPlugin extends Plugin {
         call.resolve(ret);
     }
 
-    @PluginMethod
-    public void requestIgnoreBatteryOptimization(PluginCall call) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !isBatteryOptimizationIgnored()) {
+    private String openBatteryOptimizationSettingsScreen(String pkg) {
+        try {
+            Intent intent = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(intent);
+            return "settings";
+        } catch (Exception ignored) {
             try {
-                Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
-                intent.setData(Uri.parse("package:" + getContext().getPackageName()));
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                getContext().startActivity(intent);
-            } catch (Exception ignored) {
-                Intent fallback = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
-                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                getContext().startActivity(fallback);
+                Intent details = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                details.setData(Uri.parse("package:" + pkg));
+                details.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(details);
+                return "app_details";
+            } catch (Exception ignored2) {
+                return "failed";
             }
         }
-        call.resolve();
+    }
+
+    @PluginMethod
+    public void requestIgnoreBatteryOptimization(PluginCall call) {
+        JSObject ret = new JSObject();
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            ret.put("granted", true);
+            ret.put("opened", "already_granted");
+            call.resolve(ret);
+            return;
+        }
+        Context ctx = getContext();
+        String pkg = ctx.getPackageName();
+        if (isBatteryOptimizationIgnored()) {
+            String opened = openBatteryOptimizationSettingsScreen(pkg);
+            ret.put("granted", true);
+            ret.put("opened", opened);
+            call.resolve(ret);
+            return;
+        }
+        if (!PaymentCaptureStore.hasTriedBatteryPrompt(ctx)) {
+            PaymentCaptureStore.markBatteryPromptTried(ctx);
+            try {
+                Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                intent.setData(Uri.parse("package:" + pkg));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(intent);
+                ret.put("granted", false);
+                ret.put("opened", "dialog");
+                call.resolve(ret);
+                return;
+            } catch (Exception ignored) {
+                // Fall through to system settings screen below
+            }
+        }
+        String opened = openBatteryOptimizationSettingsScreen(pkg);
+        ret.put("granted", isBatteryOptimizationIgnored());
+        ret.put("opened", opened);
+        call.resolve(ret);
     }
 
     @PluginMethod

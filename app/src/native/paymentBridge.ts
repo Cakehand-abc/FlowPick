@@ -43,7 +43,7 @@ export interface PaymentNotificationPlugin {
   checkSmsPermission(): Promise<{ granted: boolean }>
   requestSmsPermission(): Promise<{ granted: boolean }>
   checkBatteryOptimizationIgnored(): Promise<{ granted: boolean }>
-  requestIgnoreBatteryOptimization(): Promise<void>
+  requestIgnoreBatteryOptimization(): Promise<{ granted: boolean; opened: string }>
   checkAccessibilityPermission(): Promise<{ granted: boolean }>
   openAccessibilitySettings(): Promise<void>
   consumeSharedImage(): Promise<SharedImageEvent>
@@ -173,10 +173,11 @@ export const paymentBridge = {
     return res.granted
   },
 
-  async requestIgnoreBatteryOptimization(): Promise<void> {
-    if (this.isNativeAndroid()) {
-      await NativePaymentBridge.requestIgnoreBatteryOptimization()
+  async requestIgnoreBatteryOptimization(): Promise<{ granted: boolean; opened: string }> {
+    if (!this.isNativeAndroid()) {
+      return { granted: true, opened: 'web' }
     }
+    return NativePaymentBridge.requestIgnoreBatteryOptimization()
   },
 
   async checkAccessibilityPermission(): Promise<boolean> {

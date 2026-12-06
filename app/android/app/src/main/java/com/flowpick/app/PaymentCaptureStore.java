@@ -20,6 +20,7 @@ public final class PaymentCaptureStore {
     private static final String KEY_SHARED_IMG_B64 = "shared_image_base64";
     private static final String KEY_SHARED_IMG_MIME = "shared_image_mime";
     private static final String KEY_NOTIFIED_PREFIX = "notified_date_";
+    private static final String KEY_BATTERY_PROMPT_TRIED = "battery_prompt_tried";
     private static final int MAX_EVENTS = 100;
 
     private PaymentCaptureStore() {}
@@ -135,6 +136,14 @@ public final class PaymentCaptureStore {
 
     public static synchronized void markNotifiedToday(Context context, String key, String todayKey) {
         prefs(context).edit().putString(KEY_NOTIFIED_PREFIX + key, todayKey).apply();
+    }
+
+    public static synchronized boolean hasTriedBatteryPrompt(Context context) {
+        return prefs(context).getBoolean(KEY_BATTERY_PROMPT_TRIED, false);
+    }
+
+    public static synchronized void markBatteryPromptTried(Context context) {
+        prefs(context).edit().putBoolean(KEY_BATTERY_PROMPT_TRIED, true).apply();
     }
 
     private static void enqueueIntoKey(Context context, String key, JSONObject event) {

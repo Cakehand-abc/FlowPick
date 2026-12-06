@@ -52,6 +52,14 @@ async function handleRequestPostNotify(): Promise<void> {
   postNotifyGranted.value = await paymentBridge.requestPostNotificationPermission()
 }
 
+async function handleRequestBatteryOptimization(): Promise<void> {
+  const res = await paymentBridge.requestIgnoreBatteryOptimization()
+  await refreshNotifyPermission()
+  if (res.opened === 'settings' || res.opened === 'app_details') {
+    showToast('请在列表中找到 FlowPick，设为「不优化 / 允许后台运行」')
+  }
+}
+
 async function handleTestBudgetAlert(): Promise<void> {
   const sentNative = await notifyBudgetAlerts([
     {
@@ -104,13 +112,19 @@ function handleVisibilityChange(): void {
   }
 }
 
+function handleFocus(): void {
+  void refreshNotifyPermission()
+}
+
 onMounted(() => {
   void refreshNotifyPermission()
   document.addEventListener('visibilitychange', handleVisibilityChange)
+  window.addEventListener('focus', handleFocus)
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', handleVisibilityChange)
+  window.removeEventListener('focus', handleFocus)
 })
 
 async function handleSaveAndTest(): Promise<void> {
@@ -196,7 +210,7 @@ async function handleLogout(): Promise<void> {
         title="4. 忽略电池优化（后台保活防杀）"
         :value="batteryIgnored ? '已开启' : '未开启'"
         is-link
-        @click="paymentBridge.requestIgnoreBatteryOptimization()"
+        @click="handleRequestBatteryOptimization"
       />
       <van-cell
         title="5. 系统状态栏预警通知权"
