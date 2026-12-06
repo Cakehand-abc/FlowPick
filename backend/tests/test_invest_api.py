@@ -557,3 +557,55 @@ async def test_delete_fund_and_recap_notification_blocked(
     assert del_resp.status_code == 204
     del_again = await async_client.delete(f"/api/v1/invest/funds/{fid}", headers=headers)
     assert del_again.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_vlm_model_separation_and_invest_exclusion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fund DCA messages do not book daily expenses and VLM uses VLM_MODEL over LLM_MODEL."""
+    from app.core.config import settings
+    from app.services.email_parser import parse_candidate
+    from app.services.invest.reconcile import parse_holdings_screenshot
+
+    invest_msg = await parse_candidate(
+        "招商银行通知",
+        "您尾号0453的储蓄卡基金定投扣款人民币100.00元",
+    )
+    assert invest_msg is None
+
+    captured_models: list[str] = []
+
+    class _FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            content = (
+                '[{"fund_code":"017641","fund_name":"标普","actual_shares_1e2":1000}]'
+            )
+            return {"choices": [{"message": {"content": content}}]}
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args) -> None:
+            return None
+
+        async def post(self, _url: str, *, json: dict, **_kwargs):
+            captured_models.append(json["model"])
+            return _FakeResp()
+
+    monkeypatch.setattr(settings, "LLM_API_BASE_URL", "https://example.com/v1")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "k-test")
+    monkeypatch.setattr(settings, "LLM_MODEL", "deepseek-v4.1-flash")
+    monkeypatch.setattr(settings, "VLM_MODEL", "qwen-vl-plus")
+    monkeypatch.setattr("app.services.invest.reconcile.httpx.AsyncClient", _FakeClient)
+
+    rows = await parse_holdings_screenshot(b"fake-img", "image/png")
+    assert len(rows) == 1
+    assert captured_models == ["qwen-vl-plus"]

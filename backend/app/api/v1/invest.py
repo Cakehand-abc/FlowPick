@@ -1,5 +1,8 @@
 """Phase 5B & 5C investment dashboard, evaluation, CRUD, sync, webhook, and VLM reconcile API."""
 
+import asyncio
+import logging
+import time
 from datetime import date, datetime, timedelta
 from typing import Annotated, Literal
 
@@ -9,7 +12,9 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, get_db
+from app.core.config import settings
 from app.core.constants import SHANGHAI_TZ
+from app.core.database import AsyncSessionLocal
 from app.models.invest import (
     InvestCashBucket,
     InvestConfig,
@@ -61,6 +66,7 @@ from app.services.invest import (
     ValuationProvider,
     seed_default_invest_portfolio,
 )
+from app.services.invest.calendar import is_cn_trading_day
 from app.services.invest.dca_sync import handle_dca_webhook, run_dca_prebooking
 from app.services.invest.nav_sync import (
     settle_pending_lots,
@@ -73,7 +79,54 @@ from app.services.invest.reconcile import (
     parse_holdings_screenshot,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/invest", tags=["invest"])
+
+_NAV_SELF_HEAL_COOLDOWN_SEC = 600.0
+_last_auto_nav_sync_ts = 0.0
+_bg_nav_tasks: set[asyncio.Task[None]] = set()
+
+
+def _prev_cn_trading_day(d: date) -> date:
+    cur = d - timedelta(days=1)
+    while not is_cn_trading_day(cur):
+        cur -= timedelta(days=1)
+    return cur
+
+
+async def _background_self_heal_navs() -> None:
+    try:
+        async with AsyncSessionLocal() as session:
+            await sync_active_fund_navs(session)
+            await settle_pending_lots(session)
+    except Exception as exc:
+        logger.warning("Background NAV self-heal failed: %s", exc)
+
+
+def _maybe_schedule_nav_self_heal(
+    active_funds: list[InvestFund],
+    nav_info: dict[str, tuple[int, date | None]],
+    now_sh: datetime,
+) -> None:
+    global _last_auto_nav_sync_ts
+    if settings.APP_ENV == "test" or not active_funds:
+        return
+    now_ts = time.monotonic()
+    if now_ts - _last_auto_nav_sync_ts < _NAV_SELF_HEAL_COOLDOWN_SEC:
+        return
+    prev_td = _prev_cn_trading_day(now_sh.date())
+    after_evening = (now_sh.hour, now_sh.minute) >= (21, 30)
+    needs_sync = any(
+        nav_info.get(f.fund_code, (10000, None))[1] is None
+        or (after_evening and (nav_info[f.fund_code][1] or date.min) < prev_td)
+        for f in active_funds
+    )
+    if not needs_sync:
+        return
+    _last_auto_nav_sync_ts = now_ts
+    task = asyncio.create_task(_background_self_heal_navs())
+    _bg_nav_tasks.add(task)
+    task.add_done_callback(_bg_nav_tasks.discard)
 
 DbDep = Annotated[AsyncSession, Depends(get_db)]
 UserDep = Annotated[User, Depends(get_current_user)]
@@ -283,7 +336,8 @@ async def get_invest_overview(
     await seed_default_invest_portfolio(db, current_user.id)
     await db.commit()
 
-    today_sh = datetime.now(SHANGHAI_TZ).date()
+    now_sh = datetime.now(SHANGHAI_TZ)
+    today_sh = now_sh.date()
     state = await ValuationProvider().load_portfolio_state(
         db, current_user.id, as_of_date=today_sh
     )
@@ -459,6 +513,11 @@ async def get_invest_overview(
 
     ai_penetration_bp = (
         ai_weighted_sum // state.total_aum_cents if state.total_aum_cents > 0 else 0
+    )
+    _maybe_schedule_nav_self_heal(
+        [f for f in db_funds if f.status == "ACTIVE"],
+        nav_info,
+        now_sh,
     )
 
     failed_since = today_sh - timedelta(days=3)

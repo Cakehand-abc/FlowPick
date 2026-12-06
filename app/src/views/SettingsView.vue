@@ -24,15 +24,28 @@ const newPassword = ref('')
 const changingPwd = ref(false)
 const notifyGranted = ref(false)
 const postNotifyGranted = ref(true)
+const smsGranted = ref(false)
+const batteryIgnored = ref(false)
+const accessibilityGranted = ref(false)
 const bgUploadEnabled = ref(paymentBridge.getBgUploadEnabled())
 
 async function refreshNotifyPermission(): Promise<void> {
-  const [nGranted, pGranted] = await Promise.all([
+  const [nGranted, pGranted, sGranted, bIgnored, aGranted] = await Promise.all([
     paymentBridge.checkPermission(),
     paymentBridge.checkPostNotificationPermission(),
+    paymentBridge.checkSmsPermission(),
+    paymentBridge.checkBatteryOptimizationIgnored(),
+    paymentBridge.checkAccessibilityPermission(),
   ])
   notifyGranted.value = nGranted
   postNotifyGranted.value = pGranted
+  smsGranted.value = sGranted
+  batteryIgnored.value = bIgnored
+  accessibilityGranted.value = aGranted
+}
+
+async function handleRequestSms(): Promise<void> {
+  smsGranted.value = await paymentBridge.requestSmsPermission()
 }
 
 async function handleRequestPostNotify(): Promise<void> {
@@ -156,18 +169,42 @@ async function handleLogout(): Promise<void> {
       <van-cell title="预算管理" is-link to="/manage/budgets" />
     </van-cell-group>
 
-    <van-cell-group inset title="Android 支付通知捕获" style="margin-top: 14px">
+    <van-cell-group inset title="Android 零接触自动化权限" style="margin-top: 14px">
       <van-cell
         title="运行环境"
         :value="paymentBridge.isNativeAndroid() ? 'Android App' : 'Web 浏览器调试'"
       />
       <van-cell
-        title="通知使用权"
+        title="1. 通知使用权（微信/支付宝/银行弹窗）"
         :value="notifyGranted ? '已授权' : '未授权'"
         is-link
         @click="paymentBridge.openPermissionSettings()"
       />
-      <van-cell title="后台直报待确认池">
+      <van-cell
+        title="2. 原生短信直读（工行/建行/招行短信）"
+        :value="smsGranted ? '已授权' : '未授权'"
+        is-link
+        @click="handleRequestSms"
+      />
+      <van-cell
+        title="3. 支付成功页只读兜底（无障碍）"
+        :value="accessibilityGranted ? '已开启' : '未开启'"
+        is-link
+        @click="paymentBridge.openAccessibilitySettings()"
+      />
+      <van-cell
+        title="4. 忽略电池优化（后台保活防杀）"
+        :value="batteryIgnored ? '已开启' : '未开启'"
+        is-link
+        @click="paymentBridge.requestIgnoreBatteryOptimization()"
+      />
+      <van-cell
+        title="5. 系统状态栏预警通知权"
+        :value="postNotifyGranted ? '已授权' : '未授权'"
+        is-link
+        @click="handleRequestPostNotify"
+      />
+      <van-cell title="后台自动直报账单">
         <template #right-icon>
           <van-switch
             :model-value="bgUploadEnabled"
@@ -181,12 +218,6 @@ async function handleLogout(): Promise<void> {
         title="模拟微信支付通知（测试 ±5 分钟合并）"
         is-link
         @click="handleMockWechatNotify"
-      />
-      <van-cell
-        title="预算预警通知权限"
-        :value="postNotifyGranted ? '已授权' : '未授权'"
-        is-link
-        @click="handleRequestPostNotify"
       />
       <van-cell
         v-if="isDev"

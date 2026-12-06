@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { showConfirmDialog, showFailToast, showSuccessToast } from 'vant'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 
 import {
   commitReconcile,
@@ -33,7 +34,11 @@ import {
   type RebalancePlan,
   type ReconcileDiffItem,
 } from '@/api/invest'
+import { paymentBridge } from '@/native/paymentBridge'
 import { notifyStrategyAlerts } from '@/utils/budgetAlerts'
+
+const route = useRoute()
+const router = useRouter()
 
 const loading = ref(false)
 const syncing = ref(false)
@@ -323,10 +328,7 @@ function handleCloseEvalPlan(): void {
   orderedInstructionKeys.value = {}
 }
 
-async function handleScreenshotChange(evt: Event): Promise<void> {
-  const input = evt.target as HTMLInputElement
-  const file = input.files?.[0]
-  if (!file) return
+async function runReconcileFile(file: File): Promise<void> {
   reconciling.value = true
   try {
     const res = await reconcileScreenshot(file)
@@ -341,8 +343,47 @@ async function handleScreenshotChange(evt: Event): Promise<void> {
     showFailToast(err instanceof Error ? err.message : '截图识别失败，可直接手动输入份额')
   } finally {
     reconciling.value = false
-    input.value = ''
   }
+}
+
+async function handleScreenshotChange(evt: Event): Promise<void> {
+  const input = evt.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  await runReconcileFile(file)
+  input.value = ''
+}
+
+async function tryAutoReconcileShared(): Promise<void> {
+  let raw = sessionStorage.getItem('flowpick_shared_image_json')
+  let payload: { base64: string; mimeType: string } | null = null
+  if (raw) {
+    sessionStorage.removeItem('flowpick_shared_image_json')
+    try {
+      payload = JSON.parse(raw)
+    } catch {
+      payload = null
+    }
+  } else {
+    payload = await paymentBridge.consumeSharedImage()
+  }
+  if (!payload || !payload.base64) {
+    return
+  }
+  const binary = atob(payload.base64)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i)
+  }
+  const file = new File([bytes], 'shared-holdings.png', {
+    type: payload.mimeType || 'image/png',
+  })
+  activeTab.value = 'holdings'
+  showReconcileSheet.value = true
+  if (route.query.reconcile) {
+    void router.replace({ path: '/invest' })
+  }
+  await runReconcileFile(file)
 }
 
 async function handleCommitReconcile(): Promise<void> {
@@ -592,8 +633,18 @@ async function handleDeleteRule(id: number): Promise<void> {
   await loadAll()
 }
 
-onMounted(() => {
-  void loadAll()
+watch(
+  () => route.query.reconcile,
+  (val) => {
+    if (val === 'shared') {
+      void tryAutoReconcileShared()
+    }
+  },
+)
+
+onMounted(async () => {
+  await loadAll()
+  await tryAutoReconcileShared()
 })
 </script>
 

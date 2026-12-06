@@ -14,6 +14,12 @@ export interface CapturedPaymentEvent {
   capturedAt: string
 }
 
+export interface SharedImageEvent {
+  hasImage?: boolean
+  base64: string
+  mimeType: string
+}
+
 export interface AuthSyncConfig {
   apiBaseUrl: string
   accessToken: string
@@ -34,9 +40,20 @@ export interface PaymentNotificationPlugin {
     notificationId: number
   }): Promise<{ sent: boolean }>
   getDeviceId(): Promise<{ deviceId: string }>
+  checkSmsPermission(): Promise<{ granted: boolean }>
+  requestSmsPermission(): Promise<{ granted: boolean }>
+  checkBatteryOptimizationIgnored(): Promise<{ granted: boolean }>
+  requestIgnoreBatteryOptimization(): Promise<void>
+  checkAccessibilityPermission(): Promise<{ granted: boolean }>
+  openAccessibilitySettings(): Promise<void>
+  consumeSharedImage(): Promise<SharedImageEvent>
   addListener(
     eventName: 'paymentCaptured',
     listenerFunc: (event: CapturedPaymentEvent) => void,
+  ): Promise<PluginListenerHandle>
+  addListener(
+    eventName: 'sharedImageReceived',
+    listenerFunc: (event: SharedImageEvent) => void,
   ): Promise<PluginListenerHandle>
 }
 
@@ -131,11 +148,61 @@ export const paymentBridge = {
   },
 
   getBgUploadEnabled(): boolean {
-    return localStorage.getItem(BG_UPLOAD_KEY) === '1'
+    return localStorage.getItem(BG_UPLOAD_KEY) !== '0'
   },
 
   setBgUploadEnabled(enabled: boolean): void {
     localStorage.setItem(BG_UPLOAD_KEY, enabled ? '1' : '0')
+  },
+
+  async checkSmsPermission(): Promise<boolean> {
+    if (!this.isNativeAndroid()) return true
+    const res = await NativePaymentBridge.checkSmsPermission()
+    return res.granted
+  },
+
+  async requestSmsPermission(): Promise<boolean> {
+    if (!this.isNativeAndroid()) return true
+    const res = await NativePaymentBridge.requestSmsPermission()
+    return res.granted
+  },
+
+  async checkBatteryOptimizationIgnored(): Promise<boolean> {
+    if (!this.isNativeAndroid()) return true
+    const res = await NativePaymentBridge.checkBatteryOptimizationIgnored()
+    return res.granted
+  },
+
+  async requestIgnoreBatteryOptimization(): Promise<void> {
+    if (this.isNativeAndroid()) {
+      await NativePaymentBridge.requestIgnoreBatteryOptimization()
+    }
+  },
+
+  async checkAccessibilityPermission(): Promise<boolean> {
+    if (!this.isNativeAndroid()) return false
+    const res = await NativePaymentBridge.checkAccessibilityPermission()
+    return res.granted
+  },
+
+  async openAccessibilitySettings(): Promise<void> {
+    if (this.isNativeAndroid()) {
+      await NativePaymentBridge.openAccessibilitySettings()
+    }
+  },
+
+  async consumeSharedImage(): Promise<SharedImageEvent | null> {
+    if (!this.isNativeAndroid()) return null
+    const res = await NativePaymentBridge.consumeSharedImage()
+    if (!res.hasImage || !res.base64) return null
+    return res
+  },
+
+  async onSharedImageReceived(
+    handler: (event: SharedImageEvent) => void,
+  ): Promise<PluginListenerHandle | null> {
+    if (!this.isNativeAndroid()) return null
+    return NativePaymentBridge.addListener('sharedImageReceived', handler)
   },
 
   async syncStoredAuthConfig(overrides?: Partial<AuthSyncConfig>): Promise<void> {

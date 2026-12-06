@@ -44,6 +44,9 @@ class Settings(BaseSettings):
     LLM_API_BASE_URL: str = ""
     LLM_API_KEY: str = ""
     LLM_MODEL: str = ""
+    VLM_API_BASE_URL: str = ""
+    VLM_API_KEY: str = ""
+    VLM_MODEL: str = ""
     CLASSIFIER_MODE: Literal["rules_first", "llm_first"] = "rules_first"
     LLM_CLASSIFY_TIMEOUT_SECONDS: float = 10.0
     LLM_ENABLE_THINKING: bool = False

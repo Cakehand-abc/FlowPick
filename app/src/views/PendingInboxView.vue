@@ -25,6 +25,7 @@ const store = useBookkeepingStore()
 const items = ref<PendingTransactionItem[]>([])
 const syncStatus = ref<EmailSyncStatus | null>(null)
 const syncing = ref(false)
+const confirmingAll = ref(false)
 const showMockPopup = ref(false)
 const mockSubject = ref('招商银行信用卡交易提醒')
 const mockBody = ref('您尾号8848的信用卡于2026-11-30 12:30:00消费人民币38.50元，商户：瑞幸咖啡。')
@@ -155,6 +156,51 @@ async function handleConfirm(item: PendingTransactionItem): Promise<void> {
   }
 }
 
+async function handleConfirmAll(): Promise<void> {
+  if (items.value.length === 0 || confirmingAll.value) {
+    return
+  }
+  confirmingAll.value = true
+  let okCount = 0
+  const alerts: import('@/api/bookkeeping').BudgetAlertItem[] = []
+  try {
+    for (const item of [...items.value]) {
+      const accountId = selectedAccounts.value[item.id] ?? store.accounts[0]?.id
+      if (!accountId) continue
+      const createNew = Boolean(
+        adoptNewCategory.value[item.id] && item.suggested_new_category_name,
+      )
+      try {
+        const created = await confirmPendingApi(item.id, {
+          account_id: accountId,
+          category_id: createNew
+            ? null
+            : (selectedCategories.value[item.id] ?? item.suggested_category_id),
+          note: editedNotes.value[item.id] ?? item.merchant,
+          create_new_category: createNew,
+          new_category_name: createNew ? item.suggested_new_category_name : null,
+          new_category_icon: createNew ? item.suggested_new_category_icon : null,
+        })
+        okCount += 1
+        if (created.budget_alerts?.length) {
+          alerts.push(...created.budget_alerts)
+        }
+      } catch {
+        // continue confirming others
+      }
+    }
+    if (okCount > 0) {
+      showToast(`已一键入账 ${okCount} 笔`)
+      void notifyBudgetAlerts(alerts)
+      await Promise.all([loadData(), store.loadAll(), store.loadCategories()])
+    } else {
+      showToast('没有可入账的账单，请检查账户选择')
+    }
+  } finally {
+    confirmingAll.value = false
+  }
+}
+
 async function handleIgnore(item: PendingTransactionItem): Promise<void> {
   if (processingIds.value[item.id]) {
     return
@@ -192,6 +238,17 @@ onMounted(async () => {
         @click="handleSyncNow"
       >
         立即同步邮箱
+      </van-button>
+      <van-button
+        v-if="items.length > 0"
+        size="small"
+        plain
+        type="success"
+        round
+        :loading="confirmingAll"
+        @click="handleConfirmAll"
+      >
+        一键全部入账
       </van-button>
       <van-button v-if="isDev" size="small" plain type="primary" round @click="showMockPopup = true">
         模拟银行邮件测试

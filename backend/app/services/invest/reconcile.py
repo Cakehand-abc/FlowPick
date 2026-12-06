@@ -24,15 +24,21 @@ async def parse_holdings_screenshot(
     content_type: str,
 ) -> list[dict[str, Any]]:
     """Call VLM to extract holdings [{fund_code, fund_name, actual_shares_1e2}]."""
-    if not settings.LLM_API_KEY or not settings.LLM_API_BASE_URL or not settings.LLM_MODEL:
+    vlm_key = (settings.VLM_API_KEY or settings.LLM_API_KEY).strip()
+    vlm_base = (settings.VLM_API_BASE_URL or settings.LLM_API_BASE_URL).strip()
+    vlm_model = (settings.VLM_MODEL or settings.LLM_MODEL).strip()
+    if not vlm_key or not vlm_base or not vlm_model:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="未配置 VLM 视觉模型（LLM_API_KEY / LLM_API_BASE_URL），请使用手动校准",
+            detail=(
+                "未配置 VLM 视觉模型（VLM_API_KEY / VLM_API_BASE_URL / VLM_MODEL），"
+                "请使用手动校准"
+            ),
         )
 
     b64 = base64.b64encode(image_bytes).decode("ascii")
     data_url = f"data:{content_type};base64,{b64}"
-    base_url = settings.LLM_API_BASE_URL.rstrip("/")
+    base_url = vlm_base.rstrip("/")
 
     prompt = (
         "请从这张招商银行/基金持仓截图中提取每只基金的持有份额。"
@@ -42,7 +48,7 @@ async def parse_holdings_screenshot(
     )
 
     payload = {
-        "model": settings.LLM_MODEL,
+        "model": vlm_model,
         "temperature": 0,
         "messages": [
             {
@@ -55,7 +61,7 @@ async def parse_holdings_screenshot(
         ],
     }
     headers = {
-        "Authorization": f"Bearer {settings.LLM_API_KEY}",
+        "Authorization": f"Bearer {vlm_key}",
         "Content-Type": "application/json",
     }
     try:

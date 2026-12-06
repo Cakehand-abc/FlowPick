@@ -100,79 +100,27 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
         return null;
     }
 
+    private void postDcaWebhookInBackground(String eventType, String rawText, long postTimeMillis) {
+        try {
+            JSONObject dca = new JSONObject();
+            String safeText = rawText.isEmpty() ? eventType : rawText;
+            dca.put("externalId", "dca-notify:" + postTimeMillis + ":" + safeText.hashCode());
+            dca.put("event_type", eventType);
+            dca.put("raw_text", safeText);
+            dca.put("occurred_at", BackendSyncHelper.toIsoUtc(postTimeMillis));
+            BackendSyncHelper.uploadDcaEventAsync(this, dca);
+        } catch (Exception ignored) {
+        }
+    }
+
     private void showDcaFailedNotification(String summary) {
-        showSystemNotification(
+        BackendSyncHelper.showSystemNotification(
+            this,
             "招行定投扣款失败",
             summary.isEmpty() ? "请检查银行卡余额" : summary,
             (int) (System.currentTimeMillis() & 0x7fffffff),
             android.R.drawable.ic_dialog_alert
         );
-    }
-
-    private void showSystemNotification(String title, String body, int notificationId, int smallIcon) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-            && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                != PackageManager.PERMISSION_GRANTED) {
-            return;
-        }
-        String channelId = "flowpick_budget_alerts";
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            NotificationChannel channel = new NotificationChannel(
-                channelId,
-                "预算与定投提醒",
-                NotificationManager.IMPORTANCE_HIGH
-            );
-            NotificationManager nm = getSystemService(NotificationManager.class);
-            if (nm != null) {
-                nm.createNotificationChannel(channel);
-            }
-        }
-        NotificationCompat.Builder builder = new NotificationCompat.Builder(this, channelId)
-            .setSmallIcon(smallIcon)
-            .setContentTitle(title)
-            .setContentText(body)
-            .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setAutoCancel(true);
-        NotificationManagerCompat.from(this).notify(notificationId, builder.build());
-    }
-
-    private void postDcaWebhookInBackground(String eventType, String rawText, long postTimeMillis) {
-        final String baseUrl = PaymentCaptureStore.getApiBaseUrl(this).replaceAll("/+$", "");
-        final String token = PaymentCaptureStore.getAccessToken(this);
-        if (baseUrl.isEmpty() || token.isEmpty()) {
-            return;
-        }
-        UPLOAD_EXECUTOR.execute(() -> {
-            HttpURLConnection conn = null;
-            try {
-                SimpleDateFormat iso = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US);
-                iso.setTimeZone(TimeZone.getTimeZone("UTC"));
-                JSONObject body = new JSONObject();
-                body.put("event_type", eventType);
-                body.put("raw_text", rawText.isEmpty() ? eventType : rawText);
-                body.put("occurred_at", iso.format(new Date(postTimeMillis)));
-
-                URL url = new URL(baseUrl + "/api/v1/invest/webhooks/dca-event");
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod("POST");
-                conn.setConnectTimeout(5000);
-                conn.setReadTimeout(5000);
-                conn.setDoOutput(true);
-                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-                conn.setRequestProperty("Authorization", "Bearer " + token);
-                try (OutputStream os = conn.getOutputStream()) {
-                    os.write(body.toString().getBytes(StandardCharsets.UTF_8));
-                }
-                conn.getResponseCode();
-            } catch (Exception ignored) {
-                // Best-effort background DCA webhook
-            } finally {
-                if (conn != null) {
-                    conn.disconnect();
-                }
-            }
-        });
     }
 
     @Override
@@ -214,12 +162,12 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
                 postDcaWebhookInBackground(dcaEventType, combined.trim(), sbn.getPostTime());
                 return;
             }
-            if (isSmsPkg) {
-                return;
-            }
         }
 
-        if ("com.tencent.mm".equals(pkg) && !isWechatPaymentTitle(rawTitle)) {
+        if ("com.tencent.mm".equals(pkg)
+            && !isWechatPaymentTitle(rawTitle)
+            && !combined.contains("微信支付")
+            && !combined.contains("微信收款助手")) {
             return;
         }
 
@@ -238,7 +186,7 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
 
         long postTime = sbn.getPostTime();
         String externalId = "android:" + pkg + ":" + postTime + ":" + combined.hashCode();
-        String capturedAt = toIsoUtc(postTime);
+        String capturedAt = BackendSyncHelper.toIsoUtc(postTime);
 
         try {
             JSONObject event = new JSONObject();
@@ -253,7 +201,7 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
 
             if (!PaymentNotificationPlugin.isActive()
                 && PaymentCaptureStore.isBackgroundUploadEnabled(this)) {
-                uploadInBackground(externalId, rawTitle, rawText, capturedAt);
+                BackendSyncHelper.uploadPaymentEventAsync(this, event);
             }
         } catch (Exception ignored) {
         }
@@ -281,91 +229,5 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
             }
         }
         return false;
-    }
-
-    private String toIsoUtc(long epochMs) {
-        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US);
-        sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
-        return sdf.format(new Date(epochMs));
-    }
-
-    private void uploadInBackground(
-        String externalId,
-        String rawTitle,
-        String rawText,
-        String capturedAt
-    ) {
-        final String baseUrl = PaymentCaptureStore.getApiBaseUrl(this);
-        final String token = PaymentCaptureStore.getAccessToken(this);
-        if (baseUrl.isEmpty() || token.isEmpty()) {
-            return;
-        }
-
-        UPLOAD_EXECUTOR.execute(() -> {
-            HttpURLConnection conn = null;
-            try {
-                String cleanBase = baseUrl.replaceAll("/+$", "");
-                URL url = new URL(cleanBase + "/api/v1/pending/ingest");
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod("POST");
-                conn.setConnectTimeout(8000);
-                conn.setReadTimeout(8000);
-                conn.setDoOutput(true);
-                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
-                conn.setRequestProperty("Authorization", "Bearer " + token);
-
-                JSONObject body = new JSONObject();
-                body.put("source", "android_notify");
-                body.put("external_id", externalId);
-                body.put("raw_subject", rawTitle);
-                body.put("raw_text", rawText.isEmpty() ? rawTitle : rawText);
-                body.put("occurred_at", capturedAt);
-
-                byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
-                try (OutputStream os = conn.getOutputStream()) {
-                    os.write(bytes);
-                }
-
-                int code = conn.getResponseCode();
-                if (code >= 200 && code < 300) {
-                    PaymentCaptureStore.removeByExternalId(getApplicationContext(), externalId);
-                    try (InputStream is = conn.getInputStream();
-                         ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
-                        byte[] buf = new byte[1024];
-                        int n;
-                        while ((n = is.read(buf)) != -1) {
-                            baos.write(buf, 0, n);
-                        }
-                        String respText = baos.toString(StandardCharsets.UTF_8.name());
-                        JSONObject resp = new JSONObject(respText);
-                        JSONArray alerts = resp.optJSONArray("budget_alerts");
-                        if (alerts != null) {
-                            for (int i = 0; i < alerts.length(); i++) {
-                                JSONObject item = alerts.optJSONObject(i);
-                                if (item == null) {
-                                    continue;
-                                }
-                                int catId = item.optInt("category_id", 0);
-                                int threshold = item.optInt("threshold", 80);
-                                String title = item.optString("title", "FlowPick 预算提醒");
-                                String msg = item.optString("message", "");
-                                showSystemNotification(
-                                    title,
-                                    msg,
-                                    catId * 1000 + threshold,
-                                    android.R.drawable.ic_dialog_info
-                                );
-                            }
-                        }
-                    } catch (Exception ignored) {
-                    }
-                }
-            } catch (Exception ignored) {
-            } finally {
-                if (conn != null) {
-                    conn.disconnect();
-                }
-            }
-        });
     }
 }

@@ -6,7 +6,9 @@ import android.app.NotificationManager;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Build;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.TextUtils;
 
@@ -35,6 +37,13 @@ import java.util.List;
         @Permission(
             alias = "notifications",
             strings = { Manifest.permission.POST_NOTIFICATIONS }
+        ),
+        @Permission(
+            alias = "sms",
+            strings = {
+                Manifest.permission.RECEIVE_SMS,
+                Manifest.permission.READ_SMS
+            }
         )
     }
 )
@@ -211,6 +220,16 @@ public class PaymentNotificationPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    public static void emitSharedImageIfActive(String base64, String mimeType) {
+        if (activeInstance == null || base64 == null || base64.isEmpty()) {
+            return;
+        }
+        JSObject jsObj = new JSObject();
+        jsObj.put("base64", base64);
+        jsObj.put("mimeType", mimeType == null ? "image/png" : mimeType);
+        activeInstance.notifyListeners("sharedImageReceived", jsObj);
+    }
+
     @PluginMethod
     public void getDeviceId(PluginCall call) {
         String androidId = Settings.Secure.getString(
@@ -219,6 +238,111 @@ public class PaymentNotificationPlugin extends Plugin {
         );
         JSObject ret = new JSObject();
         ret.put("deviceId", androidId == null ? "" : androidId);
+        call.resolve(ret);
+    }
+
+    private boolean hasSmsPermission() {
+        return ContextCompat.checkSelfPermission(getContext(), Manifest.permission.RECEIVE_SMS)
+            == PackageManager.PERMISSION_GRANTED
+            && ContextCompat.checkSelfPermission(getContext(), Manifest.permission.READ_SMS)
+            == PackageManager.PERMISSION_GRANTED;
+    }
+
+    @PluginMethod
+    public void checkSmsPermission(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("granted", hasSmsPermission());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void requestSmsPermission(PluginCall call) {
+        if (hasSmsPermission()) {
+            JSObject ret = new JSObject();
+            ret.put("granted", true);
+            call.resolve(ret);
+            return;
+        }
+        requestPermissionForAlias("sms", call, "smsPermCallback");
+    }
+
+    @PermissionCallback
+    private void smsPermCallback(PluginCall call) {
+        boolean granted = getPermissionState("sms") == PermissionState.GRANTED
+            || hasSmsPermission();
+        JSObject ret = new JSObject();
+        ret.put("granted", granted);
+        call.resolve(ret);
+    }
+
+    private boolean isBatteryOptimizationIgnored() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            return true;
+        }
+        PowerManager pm = getContext().getSystemService(PowerManager.class);
+        return pm != null && pm.isIgnoringBatteryOptimizations(getContext().getPackageName());
+    }
+
+    @PluginMethod
+    public void checkBatteryOptimizationIgnored(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("granted", isBatteryOptimizationIgnored());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void requestIgnoreBatteryOptimization(PluginCall call) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !isBatteryOptimizationIgnored()) {
+            try {
+                Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                intent.setData(Uri.parse("package:" + getContext().getPackageName()));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(intent);
+            } catch (Exception ignored) {
+                Intent fallback = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(fallback);
+            }
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void checkAccessibilityPermission(PluginCall call) {
+        String enabledServices = Settings.Secure.getString(
+            getContext().getContentResolver(),
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        );
+        boolean granted = false;
+        if (!TextUtils.isEmpty(enabledServices)) {
+            ComponentName cn = new ComponentName(getContext(), PaymentAccessibilityService.class);
+            granted = enabledServices.contains(cn.flattenToString())
+                || enabledServices.contains(cn.flattenToShortString());
+        }
+        JSObject ret = new JSObject();
+        ret.put("granted", granted);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void openAccessibilitySettings(PluginCall call) {
+        Intent intent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        getContext().startActivity(intent);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void consumeSharedImage(PluginCall call) {
+        JSONObject obj = PaymentCaptureStore.consumePendingSharedImage(getContext());
+        JSObject ret = new JSObject();
+        if (obj != null) {
+            ret.put("hasImage", true);
+            ret.put("base64", obj.optString("base64", ""));
+            ret.put("mimeType", obj.optString("mimeType", "image/png"));
+        } else {
+            ret.put("hasImage", false);
+        }
         call.resolve(ret);
     }
 }

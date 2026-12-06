@@ -5,7 +5,7 @@ import { showConfirmDialog, showToast } from 'vant'
 
 import { fetchBudgetsApi, upsertBudgetApi, type BudgetProgressOut } from '@/api/analytics'
 import type { TransactionItem, TransactionType } from '@/api/bookkeeping'
-import { fetchInvestOverview } from '@/api/invest'
+import { fetchInvestOverview, simulateMilestones } from '@/api/invest'
 import { fetchPendingListApi } from '@/api/pending'
 import { useAuthStore } from '@/stores/auth'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
@@ -27,15 +27,43 @@ const editingCatBudget = ref<BudgetProgressOut | null>(null)
 const quickLimitInput = ref('')
 const investAumCents = ref(0)
 const investPnlCents = ref(0)
+const cashBucketsCents = ref(0)
+const investMode = ref('NO_OP')
+const failedDcaCount = ref(0)
+const nextMilestoneLabel = ref('20万')
+const nextMilestonePct = ref('0.0%')
 const triggeredRulesCount = ref(0)
+
+const investStatusChip = computed(() => {
+  if (failedDcaCount.value > 0) return { text: '定投异常', color: '#ee0a24' }
+  if (investMode.value === 'REBALANCE') return { text: '蓝灯 · 需调仓', color: '#1677ff' }
+  if (investMode.value === 'INCREMENTAL_REDIRECT') return { text: '橙灯 · 倾斜', color: '#ed6a0c' }
+  return { text: '绿灯 · 正常', color: '#00a870' }
+})
 
 async function loadInvestSummary(): Promise<void> {
   try {
     const ov = await fetchInvestOverview()
     investAumCents.value = ov.total_active_aum_cents + ov.legacy_ignored_aum_cents
     investPnlCents.value = ov.total_unrealized_pnl_cents
+    cashBucketsCents.value = ov.cash_buckets.reduce((s, b) => s + b.current_cents, 0)
+    investMode.value = ov.default_plan.mode
+    failedDcaCount.value = ov.recent_failed_dca_count
     triggeredRulesCount.value = ov.strategy_rules.filter((r) => r.triggered).length
     void notifyStrategyAlerts(ov.strategy_rules)
+    try {
+      const ms = await simulateMilestones({
+        annual_return_bp: 720,
+        monthly_contribution_cents: 200000,
+      })
+      const target = ms.items.find((i) => !i.reached) ?? ms.items[0]
+      if (target) {
+        nextMilestoneLabel.value = `${(target.target_cents / 1000000).toFixed(0)}万`
+        nextMilestonePct.value = `${(target.progress_bp / 100).toFixed(1)}%`
+      }
+    } catch {
+      // keep default milestone display
+    }
   } catch {
     // ignore invest load errors on home
   }
@@ -267,7 +295,7 @@ onMounted(async () => {
     <div class="summary-card">
       <div class="summary-top">
         <span>日常账本 · {{ authStore.me?.username ?? '离线模式' }}</span>
-        <span>总资产(含基金) ¥ {{ formatCents(store.totalBalanceCents + investAumCents) }}</span>
+        <span>总资产 ¥ {{ formatCents(store.totalBalanceCents + investAumCents + cashBucketsCents) }}</span>
       </div>
       <div class="summary-expense-label">{{ isFiltered ? '筛选结果支出' : '本月支出' }}</div>
       <div class="summary-amount">¥ {{ formatCents(store.summary.total_expense_cents) }}</div>
@@ -278,6 +306,15 @@ onMounted(async () => {
           {{ investPnlCents >= 0 ? '+' : '-' }}¥{{ formatCents(Math.abs(investPnlCents)) }}
         </span>
       </div>
+    </div>
+
+    <div class="cockpit-strip" @click="router.push('/invest')">
+      <span class="cockpit-dot" :style="{ backgroundColor: investStatusChip.color }" />
+      <span :style="{ color: investStatusChip.color, fontWeight: 600 }">{{ investStatusChip.text }}</span>
+      <span class="cockpit-sep">·</span>
+      <span>冲刺{{ nextMilestoneLabel }} {{ nextMilestonePct }}</span>
+      <span class="cockpit-sep">·</span>
+      <span>隔离池 ¥{{ formatCents(cashBucketsCents) }} ›</span>
     </div>
 
     <div class="budget-mini" @click="router.push('/manage/budgets')">
@@ -579,6 +616,32 @@ onMounted(async () => {
   padding: 10px 12px;
   margin-top: 10px;
   cursor: pointer;
+}
+
+.cockpit-strip {
+  margin-top: 10px;
+  background: #ffffff;
+  border-radius: 12px;
+  padding: 9px 12px;
+  font-size: 12px;
+  color: #4e5969;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.cockpit-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.cockpit-sep {
+  color: #c9cdd4;
 }
 
 .budget-mini-top {

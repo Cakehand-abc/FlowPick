@@ -229,6 +229,18 @@ async def handle_dca_webhook(
         matched_lot, matched_fund = candidates[0]
 
     if matched_lot is None or matched_fund is None:
+        if event_type == "DCA_FAILED" and len(candidates) > 1:
+            return DcaWebhookResult(
+                matched=False,
+                lot_id=None,
+                fund_code=None,
+                new_status=None,
+                alert_title="招行定投扣款失败（多笔待核对）",
+                alert_body=(
+                    f"当日有 {len(candidates)} 笔在途定投，收到扣款失败通知，"
+                    "请打开 FlowPick 核对银行卡余额。"
+                ),
+            )
         return DcaWebhookResult(matched=False, lot_id=None, fund_code=None, new_status=None)
 
     if matched_lot.status != target_status:
