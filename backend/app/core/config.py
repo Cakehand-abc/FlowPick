@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     IMAP_PASSWORD: str = ""
     IMAP_SENDER_ALLOWLIST: str = ""
     IMAP_POLL_INTERVAL_SECONDS: int = 120
+    IMAP_CURRENT_MONTH_ONLY: bool = True
 
     # Optional OpenAI-compatible LLM fallback for email parsing
     LLM_API_BASE_URL: str = ""

@@ -187,9 +187,10 @@ def _build_vlm_hints_block(
             f"- {f.fund_code}: {f.fund_name}" for f in existing_funds[:30]
         )
         hints_block += (
-            "\n用户系统已有基金库（若截图中的基金与下列某只属于同一只基金——"
-            "例如多了“人民币”、“发起式”、“(QDII)”等平台后缀——"
-            "请直接把 fund_code 填成下方对应的 6 位代码）：\n"
+            "\n用户系统已有基金库（注意：只有当【基金公司品牌】和【追踪标的】都完全一致，"
+            "仅差“人民币/发起式/(QDII)”等后缀时才能填下方 code；若基金公司不同——"
+            "例如“华夏沪深300”与“景顺长城沪深300”属于不同公司产品——"
+            "必须把 fund_code 设为 null，并一字不差抄写截图原名称）：\n"
             f"{fund_lines}\n"
         )
     if existing_groups:
@@ -315,6 +316,12 @@ async def resolve_or_create_fund(
     cleaned_name = (fund_name or "").strip()
 
     matched = by_code.get(cleaned_code) if cleaned_code else None
+    if matched is not None and cleaned_name:
+        req_core, _ = _normalize_fund_name(cleaned_name)
+        mat_core, _ = _normalize_fund_name(matched.fund_name)
+        if len(req_core) >= 2 and len(mat_core) >= 2 and req_core[:2] != mat_core[:2]:
+            matched = None
+            cleaned_code = ""
     if matched is None and cleaned_name:
         matched = _fuzzy_match_fund(cleaned_name, funds)
     if matched is not None or not auto_create or not cleaned_name:
@@ -384,17 +391,23 @@ async def parse_dca_screenshot(
     """Call VLM to extract recurring DCA plans from CMB/Alipay/Tiantian Fund screenshots."""
     hints_block = _build_vlm_hints_block(existing_funds, existing_groups)
     prompt = (
-        "请从这张基金定投计划截图中提取所有定投计划（支持招商银行定投专区、支付宝、天天基金等）。"
+        "请从这张基金定投计划截图中【严格按从上到下每个独立白色卡片】逐一提取全部定投计划"
+        "（每张卡片包含顶部黑色加粗基金全称、中间周期与每期金额、底部灰色‘预计YYYY-MM-DD扣款’提示）。\n"
+        "严格要求：\n"
+        "1. 每张卡片单独生成 1 条 JSON，切勿遗漏卡片或把相邻两张卡片的名称/日期串位；\n"
+        "2. fund_name 必须一字不差抄写该卡片顶部的基金全称，不同基金公司绝不混用代码；\n"
+        "3. anchor_date 必须严格提取该卡片底部自己的‘预计YYYY-MM-DD...’日期，"
+        "切勿臆测或沿用上一张。\n"
         "严格返回 JSON 数组，不要输出任何额外文字。格式：\n"
-        '[{"fund_code": "6位代码或null", "fund_name": "基金全称", '
+        '[{"fund_code": "6位代码或null", "fund_name": "该卡片顶部的基金全称", '
         '"group_code": "可选配置分组code或null", '
         '"amount_cents": 整数(每期定投金额乘100取整，例如100.00元填10000), '
         '"frequency": "TRADING_DAILY"|"BIWEEKLY"|"MONTHLY_DAYS", '
         '"anchor_date": "YYYY-MM-DD或null'
-        '(若图中有‘预计YYYY-MM-DD扣款’请直接填该日期)", '
+        '(直接填写该卡片底部‘预计YYYY-MM-DD扣款’的日期)", '
         '"schedule_days": [整数日列表(仅MONTHLY_DAYS如每月7日定投填[7]，否则[])], '
         '"weekday": 整数或null(1=周一..7=周日，每周/每两周周四填4), '
-        '"raw_freq_text": "截图中原始周期文案(如每2周周四定投/每天定投/每月7日定投)", '
+        '"raw_freq_text": "该卡片原始周期文案(如每2周周四定投/每天定投/每月7日定投)", '
         '"is_paused": 布尔值(若明显标注已暂停则true，进行中则false)}]\n'
         "周期映射规则：\n"
         "- 每天/每交易日/每日定投 -> TRADING_DAILY\n"

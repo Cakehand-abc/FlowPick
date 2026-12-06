@@ -853,3 +853,30 @@ async def test_dca_screenshot_import_and_custom_group(
 
     scheds_resp = await async_client.get("/api/v1/invest/dca-schedules", headers=headers)
     assert len(scheds_resp.json()) == 3
+
+
+@pytest.mark.asyncio
+async def test_resolve_fund_rejects_cross_company_code_hallucination(
+    async_client: AsyncClient,
+    db_session,
+) -> None:
+    """Brand mismatch between VLM fund_code hint (000311) and fund_name (华夏) must not alias."""
+    from app.services.invest.reconcile import resolve_or_create_fund
+
+    user = User(username="brand_guard_u", password_hash="hashed", display_name="BG")
+    db_session.add(user)
+    await db_session.commit()
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+    await async_client.get("/api/v1/invest/overview", headers=headers)
+
+    fund, created = await resolve_or_create_fund(
+        db_session,
+        user.id,
+        fund_code="000311",
+        fund_name="华夏沪深300ETF联接A",
+        auto_create=True,
+    )
+    assert fund is not None
+    assert created is True
+    assert fund.fund_code == "000051"
+    assert "华夏" in fund.fund_name

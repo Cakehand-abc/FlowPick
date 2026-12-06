@@ -252,7 +252,8 @@ async function handleUploadClientLogs(): Promise<void> {
         @click="handleOpenAppLaunch"
       />
       <van-cell
-        title="1. 支付成功页只读捕获（无障碍 · 主通道）"
+        title="1. 支付成功页只读捕获（仅微信/支付宝）"
+        label="说明：招行等银行 App 会将系统无障碍误判为「共享屏幕」而拦截；用银行卡建议关闭本项，改用下方通知/短信/QQ邮箱"
         :value="accessibilityGranted ? '已开启' : '未开启'"
         is-link
         @click="paymentBridge.openAccessibilitySettings()"

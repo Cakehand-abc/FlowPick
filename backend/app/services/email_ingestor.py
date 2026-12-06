@@ -14,6 +14,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.constants import SHANGHAI_TZ
 from app.models.email_sync_state import EmailSyncState
 from app.models.pending_transaction import PendingTransaction
 from app.models.user import User
@@ -75,6 +76,12 @@ def _extract_body_text(msg: email.message.Message) -> str:
     return text
 
 
+_IMAP_MONTHS = (
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+)
+
+
 def _fetch_imap_messages_sync(
     last_uid: int,
     uid_validity: int | None,
@@ -84,6 +91,11 @@ def _fetch_imap_messages_sync(
         for item in settings.IMAP_SENDER_ALLOWLIST.split(",")
         if item.strip()
     ]
+    month_start_sh = datetime.now(SHANGHAI_TZ).replace(
+        day=1, hour=0, minute=0, second=0, microsecond=0
+    )
+    month_start_utc = month_start_sh.astimezone(UTC)
+
     client = imaplib.IMAP4_SSL(settings.IMAP_HOST, settings.IMAP_PORT, timeout=15)
     try:
         client.login(settings.IMAP_USERNAME, settings.IMAP_PASSWORD)
@@ -97,17 +109,26 @@ def _fetch_imap_messages_sync(
             0 if (uid_validity is not None and current_uv != uid_validity) else last_uid
         )
 
-        search_criteria = f"UID {effective_last_uid + 1}:*"
-        typ, msg_ids = client.uid("search", None, search_criteria)
+        if effective_last_uid == 0 and settings.IMAP_CURRENT_MONTH_ONLY:
+            since_str = (
+                f"{month_start_sh.day:02d}-"
+                f"{_IMAP_MONTHS[month_start_sh.month - 1]}-"
+                f"{month_start_sh.year}"
+            )
+            typ, msg_ids = client.uid("search", None, "SINCE", since_str)
+        else:
+            search_criteria = f"UID {effective_last_uid + 1}:*"
+            typ, msg_ids = client.uid("search", None, search_criteria)
         if typ != "OK" or not msg_ids or not msg_ids[0]:
             return effective_last_uid, current_uv, []
 
         uids = [int(u) for u in msg_ids[0].split() if int(u) > effective_last_uid]
-        if effective_last_uid == 0 and len(uids) > 50:
-            uids = uids[-50:]
+        batch_limit = 100 if effective_last_uid == 0 else 50
+        if len(uids) > batch_limit:
+            uids = uids[-batch_limit:]
         results: list[dict] = []
         max_uid = effective_last_uid
-        for uid in uids[:50]:
+        for uid in uids:
             max_uid = max(max_uid, uid)
             typ, fetched = client.uid("fetch", str(uid), "(RFC822)")
             if typ != "OK" or not fetched or not isinstance(fetched[0], tuple):
@@ -127,6 +148,13 @@ def _fetch_imap_messages_sync(
                     occurred_at = dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
                 except Exception:
                     occurred_at = None
+            if (
+                effective_last_uid == 0
+                and settings.IMAP_CURRENT_MONTH_ONLY
+                and occurred_at is not None
+                and occurred_at < month_start_utc
+            ):
+                continue
             results.append(
                 {
                     "external_id": ext_id[:255],
