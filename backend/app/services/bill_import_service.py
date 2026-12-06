@@ -13,7 +13,7 @@ from typing import Literal
 
 import httpx
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -610,10 +610,20 @@ async def _find_existing_duplicates(
     existing_ext = set(
         (
             await db.scalars(
-                select(PendingTransaction.external_id).where(
+                select(PendingTransaction.external_id)
+                .outerjoin(Transaction, PendingTransaction.confirmed_tx_id == Transaction.id)
+                .where(
                     PendingTransaction.user_id == user_id,
                     PendingTransaction.source == "manual_import",
                     PendingTransaction.external_id.in_(ext_ids),
+                    or_(
+                        PendingTransaction.status == "pending",
+                        and_(
+                            PendingTransaction.status == "confirmed",
+                            Transaction.id.is_not(None),
+                            Transaction.is_deleted.is_(False),
+                        ),
+                    ),
                 )
             )
         ).all()
@@ -970,6 +980,35 @@ async def commit_bill_import(
     total_expense_cents = 0
     total_income_cents = 0
 
+    # Clean up any stale non-active PendingTransaction rows (e.g. linked tx was deleted/cleared)
+    reimport_ext_ids = [
+        item.external_id[:255]
+        for item in pending_items
+        if item.external_id not in dup_ids
+    ]
+    if reimport_ext_ids:
+        stale_ids = list(
+            (
+                await db.scalars(
+                    select(PendingTransaction.id).where(
+                        PendingTransaction.user_id == user_id,
+                        PendingTransaction.source == "manual_import",
+                        PendingTransaction.external_id.in_(reimport_ext_ids),
+                    )
+                )
+            ).all()
+        )
+        if stale_ids:
+            await db.execute(
+                update(PendingTransaction)
+                .where(PendingTransaction.merged_into_id.in_(stale_ids))
+                .values(merged_into_id=None)
+            )
+            await db.execute(
+                delete(PendingTransaction).where(PendingTransaction.id.in_(stale_ids))
+            )
+            await db.flush()
+
     for item in pending_items:
         if item.external_id in dup_ids:
             skipped_dup += 1
@@ -1060,9 +1099,7 @@ async def commit_bill_import(
         await db.flush()
 
         if payload.auto_confirm and acc_id is not None and cls_res.category_id is not None:
-            client_tx_id = uuid.uuid5(
-                uuid.NAMESPACE_URL, f"flowpick:bill:{user_id}:{item.external_id}"
-            )
+            client_tx_id = uuid.uuid4()
             tx_payload = TransactionCreate(
                 client_tx_id=client_tx_id,
                 ledger_id=ledger_id,

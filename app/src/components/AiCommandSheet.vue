@@ -437,10 +437,14 @@ onBeforeUnmount(() => {
 
             <div v-if="msg.actions && msg.actions.length > 0" class="msg-actions">
               <div v-for="(act, idx) in msg.actions" :key="idx" class="action-chip">
-                <van-tag :type="act.risk_level === 'danger' ? 'danger' : 'primary'" plain>
+                <van-tag
+                  :type="act.risk_level === 'danger' ? 'danger' : 'primary'"
+                  plain
+                  class="action-tag"
+                >
                   {{ actionTypeLabel(act.action_type) }}
                 </van-tag>
-                <span>{{ act.summary }}</span>
+                <span class="action-text">{{ act.summary }}</span>
               </div>
 
               <div v-if="msg.status === 'pending'" class="confirm-row">
@@ -659,10 +663,27 @@ onBeforeUnmount(() => {
 
 .action-chip {
   display: flex;
-  align-items: center;
-  gap: 6px;
+  align-items: flex-start;
+  gap: 8px;
   font-size: 12px;
+  line-height: 1.45;
   color: #4e5969;
+  background: #f7f8fa;
+  border-radius: 8px;
+  padding: 6px 8px;
+}
+
+.action-tag {
+  flex-shrink: 0;
+  white-space: nowrap;
+  border-radius: 6px;
+  padding: 1px 6px;
+  font-size: 11px;
+}
+
+.action-text {
+  flex: 1;
+  min-width: 0;
 }
 
 .confirm-row {

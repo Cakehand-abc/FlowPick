@@ -755,3 +755,100 @@ async def test_ai_actions_transcribe_endpoint(
     )
     assert resp.status_code == 200
     assert resp.json()["text"] == "微信在瑞幸咖啡花了十八块五"
+
+
+@pytest.mark.asyncio
+async def test_bill_import_can_reimport_after_delete_and_clear(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = User(
+        username=f"bill_reimport_{uuid.uuid4().hex[:8]}",
+        password_hash="hashed",
+        display_name="Reimport User",
+    )
+    db_session.add(user)
+    await db_session.flush()
+
+    ledger = Ledger(owner_id=user.id, name="日常账本", is_default=True)
+    acc_wc = Account(user_id=user.id, name="微信零钱", type="wechat", balance_cents=0)
+    cat_coffee = Category(user_id=user.id, type="expense", name="咖啡", icon="coffee")
+    cat_other_exp = Category(user_id=user.id, type="expense", name="其他支出", icon="other-expense")
+    cat_other_inc = Category(user_id=user.id, type="income", name="其他收入", icon="other-income")
+    db_session.add_all([ledger, acc_wc, cat_coffee, cat_other_exp, cat_other_inc])
+    await db_session.commit()
+
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+    monkeypatch.setattr(bill_import_service.settings, "LLM_API_KEY", "")
+
+    # 1. Import WeChat bill initially
+    p1 = (
+        await async_client.post(
+            "/api/v1/bill-import/preview",
+            headers=headers,
+            files={"file": ("wechat.csv", _WECHAT_CSV_SAMPLE.encode("utf-8-sig"), "text/csv")},
+        )
+    ).json()
+    assert p1["expense_count"] == 2
+    assert p1["income_count"] == 1
+    c1 = (
+        await async_client.post(
+            "/api/v1/bill-import/commit",
+            headers=headers,
+            json={
+                "platform": "wechat",
+                "items": p1["items"],
+                "auto_confirm": True,
+                "use_llm": False,
+                "include_income": True,
+            },
+        )
+    ).json()
+    assert c1["imported_confirmed_count"] == 3
+    assert c1["total_imported_cents"] == 9850
+
+    # 2. Simulate deleting all transactions WITHOUT clearing pending_transactions
+    txs = (
+        await db_session.scalars(select(Transaction).where(Transaction.user_id == user.id))
+    ).all()
+    for t in txs:
+        await async_client.delete(f"/api/v1/transactions/{t.id}", headers=headers)
+
+    # 3. Preview again -> deleted transactions should NOT be blocked as duplicates
+    p2 = (
+        await async_client.post(
+            "/api/v1/bill-import/preview",
+            headers=headers,
+            files={"file": ("wechat.csv", _WECHAT_CSV_SAMPLE.encode("utf-8-sig"), "text/csv")},
+        )
+    ).json()
+    assert p2["skipped_duplicate_count"] == 0
+    assert p2["expense_count"] == 2
+    assert p2["income_count"] == 1
+
+    # 4. Re-commit -> all 3 transactions should become active (not blocked by deleted client_tx_id)
+    c2 = (
+        await async_client.post(
+            "/api/v1/bill-import/commit",
+            headers=headers,
+            json={
+                "platform": "wechat",
+                "items": p2["items"],
+                "auto_confirm": True,
+                "use_llm": False,
+                "include_income": True,
+            },
+        )
+    ).json()
+    assert c2["imported_confirmed_count"] == 3
+    active_txs = (
+        await db_session.scalars(
+            select(Transaction).where(
+                Transaction.user_id == user.id, Transaction.is_deleted.is_(False)
+            )
+        )
+    ).all()
+    assert len(active_txs) == 3
+    await db_session.refresh(acc_wc)
+    assert acc_wc.balance_cents == 50000 - 9850

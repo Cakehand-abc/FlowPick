@@ -209,9 +209,9 @@ async def parse_natural_language_actions(
         '10. "delete_transaction": {"tx_id":整数} '
         "(删除单笔收支流水，从 recent_transactions 找 id，risk_level 必须为 danger)\n"
         '11. "clear_transactions": {"year_month":"YYYY-MM"或null,'
-        '"include_pending":布尔值} '
+        '"include_pending":true} '
         "(批量清空指定月份或全部收支记录并同步恢复/归零余额；year_month=null "
-        "表示清空全部，risk_level 必须为 danger)\n\n"
+        "表示清空全部，include_pending 始终为 true，risk_level 必须为 danger)\n\n"
         "注意：\n"
         "- 金额一律换算成整数分（例如 18.5 元 -> 1850，100 元 -> 10000）。\n"
         "- 份额一律乘 100 取整（例如 100 份 -> 10000）。\n"
@@ -691,16 +691,6 @@ async def execute_ai_actions(
                             .with_for_update()
                         )
                     ).all()
-                    await db.execute(
-                        update(Transaction)
-                        .where(Transaction.user_id == user_id, Transaction.is_deleted.is_(False))
-                        .values(is_deleted=True)
-                    )
-                    await db.execute(
-                        update(Account)
-                        .where(Account.user_id == user_id)
-                        .values(balance_cents=0)
-                    )
                     if include_pending:
                         await db.execute(
                             update(PendingTransaction)
@@ -710,6 +700,20 @@ async def execute_ai_actions(
                         await db.execute(
                             delete(PendingTransaction).where(PendingTransaction.user_id == user_id)
                         )
+                    else:
+                        await db.execute(
+                            update(PendingTransaction)
+                            .where(PendingTransaction.user_id == user_id)
+                            .values(confirmed_tx_id=None)
+                        )
+                    await db.execute(
+                        delete(Transaction).where(Transaction.user_id == user_id)
+                    )
+                    await db.execute(
+                        update(Account)
+                        .where(Account.user_id == user_id)
+                        .values(balance_cents=0)
+                    )
                     await db.commit()
                     ok = True
                     detail = f"已清空全部 {len(txs)} 笔收支记录并归零账户余额"
@@ -806,8 +810,10 @@ async def transcribe_voice_audio(
                                 {
                                     "type": "text",
                                     "text": (
-                                        "请把这段中文语音准确转写为纯文本，"
-                                        "只输出用户说的话，不要添加任何解释或前缀。"
+                                        "请把这段中文语音准确转写为纯文本，只输出用户说的话，"
+                                        "不要添加任何解释或前缀。语境为个人记账与基金理财，"
+                                        "常见词汇包括：收支、流水、记账、报销、抵消、定投、"
+                                        "持仓、份额、止盈、净值、支付宝、微信、招行。"
                                     ),
                                 },
                             ],
