@@ -603,9 +603,88 @@ async def test_vlm_model_separation_and_invest_exclusion(
     monkeypatch.setattr(settings, "LLM_API_BASE_URL", "https://example.com/v1")
     monkeypatch.setattr(settings, "LLM_API_KEY", "k-test")
     monkeypatch.setattr(settings, "LLM_MODEL", "deepseek-v4.1-flash")
-    monkeypatch.setattr(settings, "VLM_MODEL", "qwen-vl-plus")
+    monkeypatch.setattr(settings, "VLM_MODEL", "qwen3-vl-plus")
     monkeypatch.setattr("app.services.invest.reconcile.httpx.AsyncClient", _FakeClient)
 
     rows = await parse_holdings_screenshot(b"fake-img", "image/png")
     assert len(rows) == 1
-    assert captured_models == ["qwen-vl-plus"]
+    assert captured_models == ["qwen3-vl-plus"]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_amount_and_profit_mode(
+    client,
+    auth_headers: dict[str, str],
+    db_session,
+) -> None:
+    """Reconcile computes shares from NAV and cost from value-profit without manual share input."""
+    from datetime import date
+
+    from sqlalchemy import select
+
+    from app.models.invest import InvestFund, InvestNavHistory
+    from app.services.invest.reconcile import build_reconcile_diffs
+
+    ov = await client.get("/api/v1/invest/overview", headers=auth_headers)
+    assert ov.status_code == 200
+    sp500 = next(f for f in ov.json()["funds"] if f["fund_code"] == "017641")
+    fund_id = sp500["id"]
+    user_id = (await db_session.scalar(select(InvestFund.user_id).where(InvestFund.id == fund_id)))
+    assert user_id is not None
+
+    existing_nav = await db_session.scalar(
+        select(InvestNavHistory).where(
+            InvestNavHistory.fund_code == "017641",
+            InvestNavHistory.nav_date == date(2026, 12, 4),
+        )
+    )
+    if existing_nav is None:
+        db_session.add(
+            InvestNavHistory(
+                fund_code="017641",
+                nav_date=date(2026, 12, 4),
+                nav_1e4=12500,  # 1.2500 per share
+            )
+        )
+        await db_session.commit()
+
+    diffs = await build_reconcile_diffs(
+        db_session,
+        user_id,
+        [
+            {
+                "fund_code": "017641",
+                "fund_name": "摩根标普500指数(QDII)A",
+                "actual_shares_1e2": None,
+                "actual_value_cents": 25000,  # 250.00 yuan -> 200.00 shares at nav 1.2500
+                "holding_profit_cents": 1500,  # +15.00 yuan -> cost 235.00 yuan
+            }
+        ],
+    )
+    assert len(diffs) == 1
+    assert diffs[0].matched is True
+    assert diffs[0].actual_shares_1e2 == 20000
+    assert diffs[0].actual_value_cents == 25000
+    assert diffs[0].actual_cost_cents == 23500
+
+    res = await client.post(
+        "/api/v1/invest/reconcile/commit",
+        headers=auth_headers,
+        json={
+            "items": [
+                {
+                    "fund_id": fund_id,
+                    "actual_value_cents": 25000,
+                    "actual_cost_cents": 23500,
+                }
+            ]
+        },
+    )
+    assert res.status_code == 200
+    assert res.json()["adjusted_count"] == 1
+
+    ov2 = await client.get("/api/v1/invest/overview", headers=auth_headers)
+    assert ov2.status_code == 200
+    f2 = next(f for f in ov2.json()["funds"] if f["id"] == fund_id)
+    assert f2["confirmed_shares_1e2"] == 20000
+    assert f2["cost_cents"] == 23500

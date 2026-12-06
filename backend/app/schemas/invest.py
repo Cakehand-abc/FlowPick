@@ -233,6 +233,8 @@ class ReconcileDiffItem(BaseModel):
     book_shares_1e2: int
     actual_shares_1e2: int
     diff_shares_1e2: int
+    actual_value_cents: int | None = None
+    actual_cost_cents: int | None = None
     matched: bool
 
 
@@ -242,7 +244,8 @@ class ReconcileScreenshotResponse(BaseModel):
 
 class ReconcileCommitItem(BaseModel):
     fund_id: int
-    actual_shares_1e2: int = Field(ge=0)
+    actual_shares_1e2: int | None = Field(default=None, ge=0)
+    actual_value_cents: int | None = Field(default=None, ge=0)
     actual_cost_cents: int | None = Field(default=None, ge=0)
 
 

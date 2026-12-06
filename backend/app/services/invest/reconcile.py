@@ -41,10 +41,12 @@ async def parse_holdings_screenshot(
     base_url = vlm_base.rstrip("/")
 
     prompt = (
-        "请从这张招商银行/基金持仓截图中提取每只基金的持有份额。"
+        "请从这张基金持仓截图中提取每只基金的持仓信息（支持招行、支付宝、天天基金、且慢等任意平台）。"
         "严格返回 JSON 数组，不要输出任何额外文字。格式："
         '[{"fund_code": "017641"或null, "fund_name": "基金名称", '
-        '"actual_shares_1e2": 整数(份额乘以100取整), "actual_value_cents": 整数或null}]'
+        '"actual_shares_1e2": 整数(份额乘100取整，无份额填null), '
+        '"actual_value_cents": 整数(当前持仓金额乘100取整，无填null), '
+        '"holding_profit_cents": 整数(持仓收益乘100取整，可为负数，无填null)}]'
     )
 
     payload = {
@@ -65,10 +67,16 @@ async def parse_holdings_screenshot(
         "Content-Type": "application/json",
     }
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=45.0) as client:
             resp = await client.post(f"{base_url}/chat/completions", json=payload, headers=headers)
             resp.raise_for_status()
             data = resp.json()
+    except httpx.HTTPStatusError as exc:
+        snippet = exc.response.text[:160]
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"VLM 视觉模型请求失败（HTTP {exc.response.status_code}）：{snippet}",
+        ) from exc
     except httpx.HTTPError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -92,6 +100,18 @@ async def parse_holdings_screenshot(
         ) from exc
 
 
+def _parse_opt_int(raw: Any, *, allow_negative: bool = False) -> int | None:
+    """Safely convert numeric/string JSON fields to integer fixed-point values."""
+    if raw is None or raw == "":
+        return None
+    try:
+        cleaned = str(raw).replace(",", "").strip()
+        val = int(Decimal(cleaned))
+        return val if allow_negative else max(0, val)
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+
 async def build_reconcile_diffs(
     db: AsyncSession,
     user_id: int,
@@ -110,6 +130,20 @@ async def build_reconcile_diffs(
         )
     ).all()
 
+    latest_nav_by_code: dict[str, int] = {}
+    fund_codes = [f.fund_code for f in funds]
+    if fund_codes:
+        nav_rows = (
+            await db.execute(
+                select(InvestNavHistory.fund_code, InvestNavHistory.nav_1e4)
+                .where(InvestNavHistory.fund_code.in_(fund_codes))
+                .order_by(InvestNavHistory.fund_code.asc(), InvestNavHistory.nav_date.desc())
+            )
+        ).all()
+        for code, nav_1e4 in nav_rows:
+            if code not in latest_nav_by_code and nav_1e4 and nav_1e4 > 0:
+                latest_nav_by_code[code] = int(nav_1e4)
+
     book_by_fund: dict[int, int] = {}
     for lt in lots:
         book_by_fund[lt.fund_id] = book_by_fund.get(lt.fund_id, 0) + lt.remaining_shares_1e2
@@ -120,12 +154,14 @@ async def build_reconcile_diffs(
     for item in extracted:
         fcode = item.get("fund_code")
         fname = str(item.get("fund_name") or "").strip()
-        raw_shares = item.get("actual_shares_1e2")
-        try:
-            cleaned = str(raw_shares if raw_shares is not None else "0").replace(",", "").strip()
-            actual_1e2 = max(0, int(Decimal(cleaned)))
-        except (InvalidOperation, ValueError, TypeError):
-            actual_1e2 = 0
+        parsed_shares = _parse_opt_int(item.get("actual_shares_1e2"), allow_negative=False)
+        val_cents = _parse_opt_int(item.get("actual_value_cents"), allow_negative=False)
+        profit_cents = _parse_opt_int(item.get("holding_profit_cents"), allow_negative=True)
+        actual_cost_cents = (
+            max(0, val_cents - profit_cents)
+            if val_cents is not None and profit_cents is not None
+            else None
+        )
 
         matched_fund = by_code.get(str(fcode)) if fcode else None
         if matched_fund is None and fname:
@@ -133,6 +169,12 @@ async def build_reconcile_diffs(
                 if fname in f.fund_name or f.fund_name in fname:
                     matched_fund = f
                     break
+
+        actual_1e2 = parsed_shares or 0
+        if actual_1e2 == 0 and val_cents and val_cents > 0 and matched_fund is not None:
+            nav_1e4 = latest_nav_by_code.get(matched_fund.fund_code, 0)
+            if nav_1e4 > 0:
+                actual_1e2 = (val_cents * 10000 + nav_1e4 // 2) // nav_1e4
 
         if matched_fund is not None:
             book_1e2 = book_by_fund.get(matched_fund.id, 0)
@@ -144,6 +186,8 @@ async def build_reconcile_diffs(
                     book_shares_1e2=book_1e2,
                     actual_shares_1e2=actual_1e2,
                     diff_shares_1e2=actual_1e2 - book_1e2,
+                    actual_value_cents=val_cents,
+                    actual_cost_cents=actual_cost_cents,
                     matched=True,
                 )
             )
@@ -156,6 +200,8 @@ async def build_reconcile_diffs(
                     book_shares_1e2=0,
                     actual_shares_1e2=actual_1e2,
                     diff_shares_1e2=actual_1e2,
+                    actual_value_cents=val_cents,
+                    actual_cost_cents=actual_cost_cents,
                     matched=False,
                 )
             )
@@ -198,19 +244,30 @@ async def commit_reconcile(
             )
         ).all()
 
+        latest_nav = await db.scalar(
+            select(InvestNavHistory.nav_1e4)
+            .where(InvestNavHistory.fund_code == fund.fund_code)
+            .order_by(InvestNavHistory.nav_date.desc())
+            .limit(1)
+        )
+        nav_used = int(latest_nav) if latest_nav is not None and latest_nav > 0 else 10000
+
+        if item.actual_shares_1e2 is not None:
+            target_shares_1e2 = item.actual_shares_1e2
+        elif item.actual_value_cents is not None:
+            target_shares_1e2 = (item.actual_value_cents * 10000 + nav_used // 2) // nav_used
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="actual_shares_1e2 或 actual_value_cents 至少填一项",
+            )
+
         book_1e2 = sum(lt.remaining_shares_1e2 for lt in confirmed_lots)
-        diff = item.actual_shares_1e2 - book_1e2
+        diff = target_shares_1e2 - book_1e2
         if diff == 0:
             continue
 
         if diff > 0:
-            latest_nav = await db.scalar(
-                select(InvestNavHistory.nav_1e4)
-                .where(InvestNavHistory.fund_code == fund.fund_code)
-                .order_by(InvestNavHistory.nav_date.desc())
-                .limit(1)
-            )
-            nav_used = int(latest_nav) if latest_nav is not None and latest_nav > 0 else 10000
             lot_cost_cents = (
                 item.actual_cost_cents
                 if item.actual_cost_cents is not None

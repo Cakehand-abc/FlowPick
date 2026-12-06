@@ -56,9 +56,13 @@ const evaluating = ref(false)
 // Screenshot / manual reconcile
 const showReconcileSheet = ref(false)
 const reconciling = ref(false)
+const reconcileMode = ref<'amount' | 'shares'>('amount')
 const reconcileDiffs = ref<ReconcileDiffItem[]>([])
+const unmatchedReconcileNames = ref<string[]>([])
 const manualSharesMap = ref<Record<number, string>>({})
 const manualCostMap = ref<Record<number, string>>({})
+const manualAmountMap = ref<Record<number, string>>({})
+const manualProfitMap = ref<Record<number, string>>({})
 
 // Cash bucket modal
 const showBucketSheet = ref(false)
@@ -291,12 +295,19 @@ async function loadAll(): Promise<void> {
     }
     const map: Record<number, string> = {}
     const costMap: Record<number, string> = {}
+    const amountMap: Record<number, string> = {}
+    const profitMap: Record<number, string> = {}
     for (const f of ov.funds) {
       map[f.id] = (f.confirmed_shares_1e2 / 100).toFixed(2)
       costMap[f.id] = ''
+      amountMap[f.id] = (f.effective_value_cents / 100).toFixed(2)
+      profitMap[f.id] =
+        f.cost_cents > 0 ? (f.unrealized_pnl_cents / 100).toFixed(2) : ''
     }
     manualSharesMap.value = map
     manualCostMap.value = costMap
+    manualAmountMap.value = amountMap
+    manualProfitMap.value = profitMap
     void notifyStrategyAlerts(ov.strategy_rules)
     void loadMilestones()
   } catch (err) {
@@ -405,17 +416,34 @@ function handleCloseEvalPlan(): void {
 
 async function runReconcileFile(file: File): Promise<void> {
   reconciling.value = true
+  unmatchedReconcileNames.value = []
   try {
     const res = await reconcileScreenshot(file)
     reconcileDiffs.value = res.diffs
+    const unmatched: string[] = []
     for (const d of res.diffs) {
       if (d.fund_id !== null) {
         manualSharesMap.value[d.fund_id] = (d.actual_shares_1e2 / 100).toFixed(2)
+        if (d.actual_value_cents !== null && d.actual_value_cents !== undefined) {
+          manualAmountMap.value[d.fund_id] = (d.actual_value_cents / 100).toFixed(2)
+        }
+        if (d.actual_cost_cents !== null && d.actual_cost_cents !== undefined) {
+          manualCostMap.value[d.fund_id] = (d.actual_cost_cents / 100).toFixed(2)
+          if (d.actual_value_cents !== null && d.actual_value_cents !== undefined) {
+            manualProfitMap.value[d.fund_id] = (
+              (d.actual_value_cents - d.actual_cost_cents) /
+              100
+            ).toFixed(2)
+          }
+        }
+      } else if (d.fund_name) {
+        unmatched.push(d.fund_name)
       }
     }
-    showSuccessToast('截图识别完成，请核对份额后提交')
+    unmatchedReconcileNames.value = unmatched
+    showSuccessToast('截图识别完成，请核对后提交')
   } catch (err) {
-    showFailToast(err instanceof Error ? err.message : '截图识别失败，可直接手动输入份额')
+    showFailToast(err instanceof Error ? err.message : '截图识别失败，可直接手动输入金额')
   } finally {
     reconciling.value = false
   }
@@ -463,34 +491,64 @@ async function tryAutoReconcileShared(): Promise<void> {
 
 async function handleCommitReconcile(): Promise<void> {
   if (!overview.value) return
-  const items: { fund_id: number; actual_shares_1e2: number; actual_cost_cents?: number | null }[] = []
+  const items: {
+    fund_id: number
+    actual_shares_1e2?: number | null
+    actual_value_cents?: number | null
+    actual_cost_cents?: number | null
+  }[] = []
   for (const f of overview.value.funds) {
-    const val = Number(manualSharesMap.value[f.id] ?? '')
-    if (!Number.isFinite(val) || val < 0) {
-      showFailToast(`${f.fund_name} 份额无效`)
-      return
-    }
-    const costText = (manualCostMap.value[f.id] ?? '').trim()
-    let actualCostCents: number | null = null
-    if (costText !== '') {
-      const costVal = Number(costText)
-      if (!Number.isFinite(costVal) || costVal < 0) {
-        showFailToast(`${f.fund_name} 持仓成本无效`)
+    if (reconcileMode.value === 'amount') {
+      const amountVal = Number(manualAmountMap.value[f.id] ?? '')
+      if (!Number.isFinite(amountVal) || amountVal < 0) {
+        showFailToast(`${f.fund_name} 持仓金额无效`)
         return
       }
-      actualCostCents = Math.round(costVal * 100)
+      const actualValueCents = Math.round(amountVal * 100)
+      const profitText = (manualProfitMap.value[f.id] ?? '').trim()
+      let actualCostCents: number | null = null
+      if (profitText !== '') {
+        const profitVal = Number(profitText)
+        if (!Number.isFinite(profitVal)) {
+          showFailToast(`${f.fund_name} 持仓收益无效`)
+          return
+        }
+        actualCostCents = Math.max(0, actualValueCents - Math.round(profitVal * 100))
+      }
+      items.push({
+        fund_id: f.id,
+        actual_value_cents: actualValueCents,
+        actual_cost_cents: actualCostCents,
+      })
+    } else {
+      const val = Number(manualSharesMap.value[f.id] ?? '')
+      if (!Number.isFinite(val) || val < 0) {
+        showFailToast(`${f.fund_name} 份额无效`)
+        return
+      }
+      const costText = (manualCostMap.value[f.id] ?? '').trim()
+      let actualCostCents: number | null = null
+      if (costText !== '') {
+        const costVal = Number(costText)
+        if (!Number.isFinite(costVal) || costVal < 0) {
+          showFailToast(`${f.fund_name} 持仓成本无效`)
+          return
+        }
+        actualCostCents = Math.round(costVal * 100)
+      }
+      items.push({
+        fund_id: f.id,
+        actual_shares_1e2: Math.round(val * 100),
+        actual_cost_cents: actualCostCents,
+      })
     }
-    items.push({
-      fund_id: f.id,
-      actual_shares_1e2: Math.round(val * 100),
-      actual_cost_cents: actualCostCents,
-    })
   }
   try {
     const res = await commitReconcile(items)
     showSuccessToast(`校准完成，已调整 ${res.adjusted_count} 只基金`)
     showReconcileSheet.value = false
     reconcileDiffs.value = []
+    unmatchedReconcileNames.value = []
     await loadAll()
   } catch {
     showFailToast('校准提交失败')
@@ -1247,37 +1305,64 @@ onMounted(async () => {
     <!-- 截图/手动校准弹窗 -->
     <van-dialog
       v-model:show="showReconcileSheet"
-      title="招行持仓校准"
+      title="持仓校准"
       show-cancel-button
       confirm-button-text="提交校准"
       @confirm="handleCommitReconcile"
     >
       <div class="dialog-pad">
-        <input type="file" accept="image/*" @change="handleScreenshotChange" />
-        <div v-if="reconciling" class="muted small">正在识别截图...</div>
+        <div class="muted small mb-8" style="line-height: 1.45">
+          支持招行、支付宝、天天基金等任意平台截图，或直接照抄首页金额与收益（无需找份额）
+        </div>
+        <input type="file" accept="image/*" class="mb-8" @change="handleScreenshotChange" />
+        <van-radio-group v-model="reconcileMode" direction="horizontal" class="mb-8">
+          <van-radio name="amount" style="font-size: 12px">按金额+收益（推荐，免找份额）</van-radio>
+          <van-radio name="shares" style="font-size: 12px">按份额+成本（精确）</van-radio>
+        </van-radio-group>
+        <div v-if="reconciling" class="muted small mb-8">正在识别截图...</div>
+        <div v-if="unmatchedReconcileNames.length > 0" class="note-item small mb-8">
+          截图中有未添加基金：{{ unmatchedReconcileNames.join('、') }}，请先点「+ 新增基金」再校准。
+        </div>
         <div v-if="overview" class="reconcile-list">
           <div v-for="f in overview.funds" :key="f.id" class="reconcile-item">
             <div class="small">
               <strong>{{ f.fund_name }}</strong> ({{ f.fund_code }}) · 账面
               {{ (f.confirmed_shares_1e2 / 100).toFixed(2) }} 份
               <span v-if="diffByFundId[f.id]" class="diff-tag">
-                · 差异
+                · 识别差异
                 {{ diffByFundId[f.id].diff_shares_1e2 >= 0 ? '+' : '' }}
                 {{ (diffByFundId[f.id].diff_shares_1e2 / 100).toFixed(2) }} 份
               </span>
             </div>
-            <van-field
-              v-model="manualSharesMap[f.id]"
-              type="number"
-              label="实际份额"
-              placeholder="0.00"
-            />
-            <van-field
-              v-model="manualCostMap[f.id]"
-              type="number"
-              label="持仓成本(元)"
-              placeholder="留空按最新净值自动估算"
-            />
+            <template v-if="reconcileMode === 'amount'">
+              <van-field
+                v-model="manualAmountMap[f.id]"
+                type="number"
+                label="持仓金额(元)"
+                placeholder="0.00"
+              />
+              <van-field
+                v-model="manualProfitMap[f.id]"
+                type="text"
+                inputmode="decimal"
+                label="持仓收益(元)"
+                placeholder="可正可负，留空按净值估算"
+              />
+            </template>
+            <template v-else>
+              <van-field
+                v-model="manualSharesMap[f.id]"
+                type="number"
+                label="实际份额"
+                placeholder="0.00"
+              />
+              <van-field
+                v-model="manualCostMap[f.id]"
+                type="number"
+                label="持仓成本(元)"
+                placeholder="留空按最新净值自动估算"
+              />
+            </template>
           </div>
         </div>
       </div>

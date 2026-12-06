@@ -186,6 +186,8 @@ export interface ReconcileDiffItem {
   book_shares_1e2: number
   actual_shares_1e2: number
   diff_shares_1e2: number
+  actual_value_cents?: number | null
+  actual_cost_cents?: number | null
   matched: boolean
 }
 
@@ -273,7 +275,12 @@ export async function reconcileScreenshot(file: File): Promise<{ diffs: Reconcil
 }
 
 export async function commitReconcile(
-  items: { fund_id: number; actual_shares_1e2: number; actual_cost_cents?: number | null }[],
+  items: {
+    fund_id: number
+    actual_shares_1e2?: number | null
+    actual_value_cents?: number | null
+    actual_cost_cents?: number | null
+  }[],
 ): Promise<{ adjusted_count: number }> {
   const { data } = await http.post<{ adjusted_count: number }>(
     '/api/v1/invest/reconcile/commit',
