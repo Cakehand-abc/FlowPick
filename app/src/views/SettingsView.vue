@@ -62,6 +62,27 @@ async function handleRequestBatteryOptimization(): Promise<void> {
   }
 }
 
+async function handleRequestAllRuntime(): Promise<void> {
+  const res = await paymentBridge.requestAllRuntimePermissions()
+  await refreshNotifyPermission()
+  if (res.notifications && res.sms && res.microphone) {
+    showToast('通知、短信、麦克风常规权限已全部开启')
+  } else {
+    showToast('请点击允许弹出框中的各项权限')
+  }
+}
+
+async function handleOpenAppLaunch(): Promise<void> {
+  const res = await paymentBridge.openAppLaunchManagement()
+  if (res.opened === 'startup_mgr') {
+    showToast('找到 FlowPick → 关掉「自动管理」，勾选全部允许')
+  } else if (res.opened === 'app_details') {
+    showToast('请进入「应用启动管理」或「耗电管理」设为允许后台运行')
+  } else {
+    showToast('请在手机系统设置 → 应用启动管理中设置 FlowPick')
+  }
+}
+
 async function handleTestBudgetAlert(): Promise<void> {
   const sentNative = await notifyBudgetAlerts([
     {
@@ -217,6 +238,18 @@ async function handleUploadClientLogs(): Promise<void> {
       <van-cell
         title="运行环境"
         :value="paymentBridge.isNativeAndroid() ? 'Android App' : 'Web 浏览器调试'"
+      />
+      <van-cell
+        title="⚡ 一键授权常规权限（通知 + 短信 + 麦克风）"
+        label="重装 App 后点一次，连续弹出系统「始终允许」弹窗"
+        is-link
+        @click="handleRequestAllRuntime"
+      />
+      <van-cell
+        title="🛡️ 直达荣耀「应用启动管理」（关闭自动管理）"
+        label="保活必设：关闭自动管理并允许自启动/后台活动（系统安全页需手动点一次）"
+        is-link
+        @click="handleOpenAppLaunch"
       />
       <van-cell
         title="1. 支付成功页只读捕获（无障碍 · 主通道）"

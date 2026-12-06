@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.models.category import Category
 from app.models.merchant_rule import MerchantCategoryRule
-from app.services.email_parser import normalize_merchant, suggest_category_name
+from app.services.email_parser import is_generic_merchant, normalize_merchant, suggest_category_name
 
 logger = logging.getLogger(__name__)
 
@@ -325,6 +325,44 @@ async def _classify_with_llm_inner(
     return None
 
 
+async def upsert_learned_merchant_rule(
+    db: AsyncSession,
+    user_id: int,
+    tx_type: str,
+    merchant: str,
+    category_id: int,
+) -> None:
+    """Persist an exact merchant -> category rule so future matches bypass the LLM."""
+    if tx_type not in {"expense", "income"}:
+        return
+    norm = normalize_merchant(merchant)
+    if not norm or is_generic_merchant(norm):
+        return
+    existing = await db.scalar(
+        select(MerchantCategoryRule).where(
+            MerchantCategoryRule.user_id == user_id,
+            MerchantCategoryRule.tx_type == tx_type,
+            MerchantCategoryRule.pattern == norm,
+        )
+    )
+    if existing is not None:
+        existing.category_id = category_id
+        existing.hit_count += 1
+        existing.last_used_at = datetime.now(UTC)
+    else:
+        db.add(
+            MerchantCategoryRule(
+                user_id=user_id,
+                tx_type=tx_type,
+                pattern=norm,
+                match_type="exact",
+                category_id=category_id,
+                source="user_confirmed",
+            )
+        )
+    await db.flush()
+
+
 async def classify_transaction(
     db: AsyncSession,
     user_id: int,
@@ -352,6 +390,15 @@ async def classify_transaction(
             tx_type, norm_merchant, raw_subject, raw_text, amount_cents, cats_by_name
         )
         if llm_res is not None:
+            if (
+                llm_res.category_id is not None
+                and not llm_res.suggested_new_category_name
+                and active_by_id.get(llm_res.category_id) is not None
+                and active_by_id[llm_res.category_id].name not in {"其他支出", "其他收入"}
+            ):
+                await upsert_learned_merchant_rule(
+                    db, user_id, tx_type, norm_merchant, llm_res.category_id
+                )
             return llm_res
         tier2 = _match_builtin_keyword(tx_type, combined_text, cats_by_name)
         if tier2 is not None:
@@ -364,6 +411,15 @@ async def classify_transaction(
             tx_type, norm_merchant, raw_subject, raw_text, amount_cents, cats_by_name
         )
         if llm_res is not None:
+            if (
+                llm_res.category_id is not None
+                and not llm_res.suggested_new_category_name
+                and active_by_id.get(llm_res.category_id) is not None
+                and active_by_id[llm_res.category_id].name not in {"其他支出", "其他收入"}
+            ):
+                await upsert_learned_merchant_rule(
+                    db, user_id, tx_type, norm_merchant, llm_res.category_id
+                )
             return llm_res
 
     fallback_name = "其他收入" if tx_type == "income" else "其他支出"

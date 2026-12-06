@@ -587,4 +587,65 @@ public class PaymentNotificationPlugin extends Plugin {
         ret.put("durationMs", durationMs);
         call.resolve(ret);
     }
+
+    @PluginMethod
+    public void requestAllRuntimePermissions(PluginCall call) {
+        if (hasPostNotificationPermission() && hasSmsPermission() && hasMicrophonePermission()) {
+            JSObject ret = new JSObject();
+            ret.put("notifications", true);
+            ret.put("sms", true);
+            ret.put("microphone", true);
+            call.resolve(ret);
+            return;
+        }
+        String[] aliases = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+            ? new String[] { "notifications", "sms", "microphone" }
+            : new String[] { "sms", "microphone" };
+        requestPermissionForAliases(aliases, call, "allRuntimePermCallback");
+    }
+
+    @PermissionCallback
+    private void allRuntimePermCallback(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("notifications", hasPostNotificationPermission());
+        ret.put("sms", hasSmsPermission());
+        ret.put("microphone", hasMicrophonePermission());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void openAppLaunchManagement(PluginCall call) {
+        Context ctx = getContext();
+        String pkg = ctx.getPackageName();
+        String[][] targets = new String[][] {
+            { "com.hihonor.systemmanager", "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity" },
+            { "com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity" }
+        };
+        for (String[] target : targets) {
+            try {
+                Intent intent = new Intent();
+                intent.setComponent(new ComponentName(target[0], target[1]));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(intent);
+                JSObject ret = new JSObject();
+                ret.put("opened", "startup_mgr");
+                call.resolve(ret);
+                return;
+            } catch (Exception ignored) {
+            }
+        }
+        try {
+            Intent details = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            details.setData(Uri.parse("package:" + pkg));
+            details.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(details);
+            JSObject ret = new JSObject();
+            ret.put("opened", "app_details");
+            call.resolve(ret);
+        } catch (Exception ignored) {
+            JSObject ret = new JSObject();
+            ret.put("opened", "failed");
+            call.resolve(ret);
+        }
+    }
 }

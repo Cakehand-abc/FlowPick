@@ -38,6 +38,7 @@ from app.services.category_classifier import (
     _load_active_categories,
     _match_builtin_keyword,
     _match_user_rule,
+    upsert_learned_merchant_rule,
 )
 from app.services.email_parser import normalize_merchant
 
@@ -1015,6 +1016,18 @@ async def commit_bill_import(
                     source=cls_res.source,
                     confidence=cls_res.confidence,
                     reason=cls_res.reason,
+                )
+
+        if (
+            cls_res.source in {"llm_tool", "llm_escalated"}
+            and cls_res.category_id is not None
+            and norm_merchant
+        ):
+            target_cat_map = inc_cats_by_id if item.type == "income" else exp_cats_by_id
+            cat_obj = target_cat_map.get(cls_res.category_id)
+            if cat_obj is not None and cat_obj.name not in {"其他支出", "其他收入"}:
+                await upsert_learned_merchant_rule(
+                    db, user_id, item.type, norm_merchant, cls_res.category_id
                 )
 
         acc_id = (

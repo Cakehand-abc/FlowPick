@@ -50,6 +50,8 @@ export interface PaymentNotificationPlugin {
   getRecentLogs(options?: { maxLines?: number }): Promise<{ lines: string[] }>
   checkMicrophonePermission(): Promise<{ granted: boolean }>
   requestMicrophonePermission(): Promise<{ granted: boolean }>
+  requestAllRuntimePermissions(): Promise<{ notifications: boolean; sms: boolean; microphone: boolean }>
+  openAppLaunchManagement(): Promise<{ opened: string }>
   startVoiceRecording(): Promise<void>
   stopVoiceRecording(): Promise<{ base64: string; mimeType: string; durationMs: number }>
   addListener(
@@ -214,6 +216,24 @@ export const paymentBridge = {
     if (!this.isNativeAndroid()) return true
     const res = await NativePaymentBridge.requestMicrophonePermission()
     return res.granted
+  },
+
+  async requestAllRuntimePermissions(): Promise<{
+    notifications: boolean
+    sms: boolean
+    microphone: boolean
+  }> {
+    if (!this.isNativeAndroid()) {
+      return { notifications: true, sms: true, microphone: true }
+    }
+    return NativePaymentBridge.requestAllRuntimePermissions()
+  },
+
+  async openAppLaunchManagement(): Promise<{ opened: string }> {
+    if (!this.isNativeAndroid()) {
+      return { opened: 'web' }
+    }
+    return NativePaymentBridge.openAppLaunchManagement()
   },
 
   async startVoiceRecording(): Promise<void> {

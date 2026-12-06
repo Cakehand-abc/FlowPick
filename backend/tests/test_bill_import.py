@@ -679,6 +679,28 @@ async def test_bill_import_auto_creates_concrete_category_via_llm(
     assert len(tx_rows) == 2
     assert all(tx.category_id == new_cats[0].id for tx in tx_rows)
 
+    # Verify merchant rule was persisted and future classification bypasses LLM
+    from app.models.merchant_rule import MerchantCategoryRule
+    from app.services.category_classifier import classify_transaction
+
+    learned_rules = (
+        await db_session.scalars(
+            select(MerchantCategoryRule).where(
+                MerchantCategoryRule.user_id == user.id,
+                MerchantCategoryRule.pattern == "阿里云计算有限公司",
+            )
+        )
+    ).all()
+    assert len(learned_rules) == 1
+    assert learned_rules[0].category_id == new_cats[0].id
+
+    monkeypatch.setattr(bill_import_service.settings, "LLM_API_KEY", "")
+    cls_again = await classify_transaction(
+        db_session, user.id, "expense", "阿里云计算有限公司", "支付宝", "消费", 3500
+    )
+    assert cls_again.source == "user_rule"
+    assert cls_again.category_id == new_cats[0].id
+
 
 @pytest.mark.asyncio
 async def test_ai_actions_transcribe_endpoint(
