@@ -253,6 +253,9 @@ onMounted(async () => {
       <van-button v-if="isDev" size="small" plain type="primary" round @click="showMockPopup = true">
         模拟银行邮件测试
       </van-button>
+      <van-button size="small" plain type="primary" round to="/import/bills">
+        导入微信/支付宝账单
+      </van-button>
     </div>
 
     <div v-if="syncStatus" class="sync-hint">

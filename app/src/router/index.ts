@@ -4,6 +4,7 @@ import { createRouter, createWebHashHistory } from 'vue-router'
 import { registerUnauthorizedHandler } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import AccountsManageView from '@/views/AccountsManageView.vue'
+import BillImportView from '@/views/BillImportView.vue'
 import BudgetsManageView from '@/views/BudgetsManageView.vue'
 import CategoriesManageView from '@/views/CategoriesManageView.vue'
 import HomeView from '@/views/HomeView.vue'
@@ -46,6 +47,12 @@ export const router = createRouter({
       path: '/pending',
       name: 'pending-inbox',
       component: PendingInboxView,
+      meta: { hideTabbar: true },
+    },
+    {
+      path: '/import/bills',
+      name: 'bill-import',
+      component: BillImportView,
       meta: { hideTabbar: true },
     },
   ],

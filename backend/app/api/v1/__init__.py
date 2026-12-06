@@ -3,6 +3,7 @@ from fastapi import APIRouter
 from app.api.v1.accounts import router as accounts_router
 from app.api.v1.ai_actions import router as ai_actions_router
 from app.api.v1.auth import router as auth_router
+from app.api.v1.bill_import import router as bill_import_router
 from app.api.v1.budgets import router as budgets_router
 from app.api.v1.categories import router as categories_router
 from app.api.v1.diagnostics import router as diagnostics_router
@@ -28,3 +29,4 @@ api_router.include_router(email_sync_router, prefix="/email-sync", tags=["email-
 api_router.include_router(invest_router)
 api_router.include_router(diagnostics_router, prefix="/diagnostics", tags=["diagnostics"])
 api_router.include_router(ai_actions_router, prefix="/ai-actions", tags=["ai-actions"])
+api_router.include_router(bill_import_router, prefix="/bill-import", tags=["bill-import"])
