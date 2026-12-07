@@ -96,6 +96,9 @@ class InvestFundOut(BaseModel):
     cost_cents: int = 0
     unrealized_pnl_cents: int = 0
     unrealized_pnl_bp: int = 0
+    daily_pnl_cents: int | None = None
+    daily_return_bp: int | None = None
+    prev_nav_date: date | None = None
 
 
 class StrategyRuleCreate(BaseModel):
@@ -281,6 +284,7 @@ class InvestOverviewOut(BaseModel):
     legacy_ignored_aum_cents: int
     total_cost_cents: int = 0
     total_unrealized_pnl_cents: int = 0
+    total_daily_pnl_cents: int = 0
     ai_penetration_bp: int
     recent_failed_dca_count: int
     l1_metrics: list[L1MetricOut]

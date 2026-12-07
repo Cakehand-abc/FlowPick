@@ -53,6 +53,9 @@ export interface InvestFundItem {
   cost_cents: number
   unrealized_pnl_cents: number
   unrealized_pnl_bp: number
+  daily_pnl_cents?: number | null
+  daily_return_bp?: number | null
+  prev_nav_date?: string | null
 }
 
 export interface StrategyRuleItem {
@@ -169,6 +172,7 @@ export interface InvestOverview {
   legacy_ignored_aum_cents: number
   total_cost_cents: number
   total_unrealized_pnl_cents: number
+  total_daily_pnl_cents?: number
   ai_penetration_bp: number
   recent_failed_dca_count: number
   l1_metrics: L1Metric[]
@@ -327,6 +331,21 @@ export async function createDcaSchedule(payload: {
   match_keyword?: string
 }): Promise<DcaScheduleItem> {
   const { data } = await http.post<DcaScheduleItem>('/api/v1/invest/dca-schedules', payload)
+  return data
+}
+
+export async function updateDcaSchedule(
+  id: number,
+  payload: {
+    amount_cents?: number
+    frequency?: 'TRADING_DAILY' | 'BIWEEKLY' | 'MONTHLY_DAYS'
+    anchor_date?: string | null
+    schedule_days?: number[]
+    match_keyword?: string
+    is_active?: boolean
+  },
+): Promise<DcaScheduleItem> {
+  const { data } = await http.patch<DcaScheduleItem>(`/api/v1/invest/dca-schedules/${id}`, payload)
   return data
 }
 

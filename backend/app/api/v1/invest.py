@@ -418,7 +418,7 @@ async def get_invest_overview(
     fund_val_by_id = {f.fund_id: f for g in state.groups for f in g.funds}
 
     fund_codes = list({f.fund_code for f in db_funds})
-    nav_info: dict[str, tuple[int, date | None]] = {}
+    nav_history_by_code: dict[str, list[tuple[int, date]]] = {}
     if fund_codes:
         nav_rows = (
             await db.execute(
@@ -427,13 +427,17 @@ async def get_invest_overview(
                     InvestNavHistory.nav_1e4,
                     InvestNavHistory.nav_date,
                 )
-                .distinct(InvestNavHistory.fund_code)
                 .where(InvestNavHistory.fund_code.in_(fund_codes))
                 .order_by(InvestNavHistory.fund_code, InvestNavHistory.nav_date.desc())
             )
         ).all()
         for code, nav_1e4, nav_date in nav_rows:
-            nav_info[code] = (int(nav_1e4), nav_date)
+            bucket = nav_history_by_code.setdefault(code, [])
+            if len(bucket) < 2 and nav_1e4 and nav_1e4 > 0:
+                bucket.append((int(nav_1e4), nav_date))
+    nav_info: dict[str, tuple[int, date | None]] = {
+        code: (rows[0][0], rows[0][1]) for code, rows in nav_history_by_code.items() if rows
+    }
 
     lots = (
         await db.scalars(select(InvestLot).where(InvestLot.user_id == current_user.id))
@@ -443,6 +447,7 @@ async def get_invest_overview(
     ai_weighted_sum = 0
     total_cost_cents = 0
     total_pnl_cents = 0
+    total_daily_pnl_cents = 0
     pnl_bp_by_fund: dict[int, tuple[int, int]] = {}
     for f in db_funds:
         f_lots = [lt for lt in lots if lt.fund_id == f.id]
@@ -470,9 +475,19 @@ async def get_invest_overview(
             free_val = 0
         pnl_cents = eff_val - cost_cents
         pnl_bp = (pnl_cents * 10000) // cost_cents if cost_cents > 0 else 0
+        hist_pairs = nav_history_by_code.get(f.fund_code, [])
+        daily_pnl_cents: int | None = None
+        daily_return_bp: int | None = None
+        prev_nav_date: date | None = None
+        if len(hist_pairs) >= 2 and hist_pairs[1][0] > 0:
+            prev_nav_1e4, prev_nav_date = hist_pairs[1]
+            daily_return_bp = ((nav_1e4 - prev_nav_1e4) * 10000) // prev_nav_1e4
+            daily_pnl_cents = (confirmed_shares * (nav_1e4 - prev_nav_1e4)) // 10000
         if f.status == "ACTIVE":
             total_cost_cents += cost_cents
             total_pnl_cents += pnl_cents
+            if daily_pnl_cents is not None:
+                total_daily_pnl_cents += daily_pnl_cents
             ai_weighted_sum += eff_val * f.ai_exposure_bp
         pnl_bp_by_fund[f.id] = (cost_cents, pnl_bp)
 
@@ -500,6 +515,9 @@ async def get_invest_overview(
                 cost_cents=cost_cents,
                 unrealized_pnl_cents=pnl_cents,
                 unrealized_pnl_bp=pnl_bp,
+                daily_pnl_cents=daily_pnl_cents,
+                daily_return_bp=daily_return_bp,
+                prev_nav_date=prev_nav_date,
             )
         )
 
@@ -560,6 +578,7 @@ async def get_invest_overview(
         legacy_ignored_aum_cents=state.legacy_ignored_aum_cents,
         total_cost_cents=total_cost_cents,
         total_unrealized_pnl_cents=total_pnl_cents,
+        total_daily_pnl_cents=total_daily_pnl_cents,
         ai_penetration_bp=ai_penetration_bp,
         recent_failed_dca_count=int(recent_failed or 0),
         l1_metrics=l1_metrics,

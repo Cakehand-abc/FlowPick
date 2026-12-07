@@ -26,6 +26,7 @@ import {
   simulateMilestones,
   syncInvestNav,
   updateCashBucket,
+  updateDcaSchedule,
   updateFund,
   type CashBucketItem,
   type DcaImportCommitItem,
@@ -82,6 +83,7 @@ const editingBucketYuan = ref('')
 
 // DCA schedule modal
 const showDcaSheet = ref(false)
+const editingDcaId = ref<number | null>(null)
 const dcaFundId = ref<number | null>(null)
 const dcaAmountYuan = ref('10')
 const dcaFrequency = ref<'TRADING_DAILY' | 'BIWEEKLY' | 'MONTHLY_DAYS'>('TRADING_DAILY')
@@ -384,11 +386,23 @@ function applyMilestonePreset(pctText: string): void {
 }
 
 function openNewDcaSheet(fund?: InvestFundItem): void {
+  editingDcaId.value = null
   const target = fund ?? overview.value?.funds[0] ?? null
   if (target) {
     dcaFundId.value = target.id
     dcaKeyword.value = target.fund_name.slice(0, 6)
   }
+  showDcaSheet.value = true
+}
+
+function openEditDcaSheet(d: DcaScheduleItem): void {
+  editingDcaId.value = d.id
+  dcaFundId.value = d.fund_id
+  dcaAmountYuan.value = (d.amount_cents / 100).toFixed(2).replace(/\.00$/, '')
+  dcaFrequency.value = d.frequency
+  dcaAnchorDate.value = d.anchor_date ?? defaultTodayIso()
+  dcaDaysText.value = d.schedule_days.length > 0 ? d.schedule_days.join(',') : '17'
+  dcaKeyword.value = d.match_keyword ?? ''
   showDcaSheet.value = true
 }
 
@@ -789,18 +803,32 @@ async function handleCreateDca(): Promise<void> {
     return
   }
   try {
-    await createDcaSchedule({
-      fund_id: dcaFundId.value,
-      amount_cents: Math.round(Number(dcaAmountYuan.value || '10') * 100),
-      frequency: dcaFrequency.value,
-      anchor_date: dcaFrequency.value === 'BIWEEKLY' ? dcaAnchorDate.value.trim() : null,
-      schedule_days: days,
-      match_keyword: dcaKeyword.value.trim(),
-    })
+    const amountCents = Math.round(Number(dcaAmountYuan.value || '10') * 100)
+    if (editingDcaId.value !== null) {
+      await updateDcaSchedule(editingDcaId.value, {
+        amount_cents: amountCents,
+        frequency: dcaFrequency.value,
+        anchor_date: dcaFrequency.value === 'BIWEEKLY' ? dcaAnchorDate.value.trim() : null,
+        schedule_days: days,
+        match_keyword: dcaKeyword.value.trim(),
+      })
+      showSuccessToast('已更新定投计划')
+    } else {
+      await createDcaSchedule({
+        fund_id: dcaFundId.value,
+        amount_cents: amountCents,
+        frequency: dcaFrequency.value,
+        anchor_date: dcaFrequency.value === 'BIWEEKLY' ? dcaAnchorDate.value.trim() : null,
+        schedule_days: days,
+        match_keyword: dcaKeyword.value.trim(),
+      })
+      showSuccessToast('已保存定投计划')
+    }
+    editingDcaId.value = null
     showDcaSheet.value = false
     await loadAll()
   } catch {
-    showFailToast('新增定投计划失败')
+    showFailToast(editingDcaId.value !== null ? '更新定投计划失败' : '新增定投计划失败')
   }
 }
 
@@ -1013,24 +1041,28 @@ onBeforeUnmount(() => {
 
         <div class="cmb-hero-metrics">
           <div class="cmb-metric-cell">
+            <strong
+              class="cmb-metric-val"
+              :class="pnlClass(overview.total_daily_pnl_cents ?? 0)"
+            >
+              {{ formatSignedCents(overview.total_daily_pnl_cents ?? 0) }}
+            </strong>
+            <span class="cmb-metric-label">昨日收益</span>
+          </div>
+          <div class="cmb-metric-cell">
             <strong class="cmb-metric-val">{{ formatCents(overview.total_cost_cents) }}</strong>
             <span class="cmb-metric-label">累计成本</span>
           </div>
-          <div class="cmb-metric-cell">
+          <div class="cmb-metric-cell cmb-metric-cell--right">
             <strong class="cmb-metric-val" :class="pnlClass(overview.total_unrealized_pnl_cents)">
               {{ formatSignedCents(overview.total_unrealized_pnl_cents) }}
             </strong>
-            <span class="cmb-metric-label">持仓收益</span>
-          </div>
-          <div class="cmb-metric-cell cmb-metric-cell--right">
-            <strong class="cmb-metric-val" :class="pnlClass(overview.total_unrealized_pnl_cents)">
-              {{
-                overallReturnPct !== null
-                  ? `${Number(overallReturnPct) > 0 ? '+' : ''}${overallReturnPct}%`
-                  : '--'
-              }}
-            </strong>
-            <span class="cmb-metric-label">持仓收益率</span>
+            <span class="cmb-metric-label">
+              持仓收益
+              <span v-if="overallReturnPct !== null">
+                ({{ Number(overallReturnPct) > 0 ? '+' : '' }}{{ overallReturnPct }}%)
+              </span>
+            </span>
           </div>
         </div>
       </div>
@@ -1203,6 +1235,22 @@ onBeforeUnmount(() => {
                 </span>
               </div>
             </div>
+            <div class="fund-daily-strip">
+              <span class="muted small">
+                昨日收益{{ f.latest_nav_date ? `（${f.latest_nav_date.slice(5)}净值）` : '' }}
+              </span>
+              <span
+                v-if="f.daily_pnl_cents !== null && f.daily_pnl_cents !== undefined"
+                class="small"
+                :class="pnlClass(f.daily_pnl_cents)"
+              >
+                {{ formatSignedCents(f.daily_pnl_cents) }}
+                <template v-if="f.daily_return_bp !== null && f.daily_return_bp !== undefined">
+                  ({{ f.daily_return_bp > 0 ? '+' : '' }}{{ formatBp(f.daily_return_bp) }})
+                </template>
+              </span>
+              <span v-else class="muted small">--</span>
+            </div>
           </div>
 
           <button
@@ -1343,7 +1391,10 @@ onBeforeUnmount(() => {
             <span class="fund-title">
               {{ fundById[d.fund_id] ? fundById[d.fund_id].fund_name : `基金#${d.fund_id}` }}
             </span>
-            <button type="button" class="cmb-del-link" @click="handleDeleteDca(d.id)">删除</button>
+            <div class="dca-head-actions">
+              <button type="button" class="cmb-edit-link" @click="openEditDcaSheet(d)">编辑</button>
+              <button type="button" class="cmb-del-link" @click="handleDeleteDca(d.id)">删除</button>
+            </div>
           </div>
 
           <div class="cmb-dca-card-cols">
@@ -1789,11 +1840,13 @@ onBeforeUnmount(() => {
     <!-- 新增定投计划弹窗（底部卡片） -->
     <van-popup v-model:show="showDcaSheet" position="bottom" round closeable>
       <div class="modern-sheet">
-        <div class="modern-sheet-title">新增定投计划</div>
+        <div class="modern-sheet-title">
+          {{ editingDcaId !== null ? '编辑定投计划' : '新增定投计划' }}
+        </div>
 
         <div class="sheet-field">
           <div class="sheet-label">定投基金</div>
-          <select v-model="dcaFundId" class="sheet-select">
+          <select v-model="dcaFundId" class="sheet-select" :disabled="editingDcaId !== null">
             <option v-for="f in overview?.funds ?? []" :key="f.id" :value="f.id">
               {{ f.fund_name }} ({{ f.fund_code }})
             </option>
@@ -2396,6 +2449,30 @@ onBeforeUnmount(() => {
   color: #86909c;
   font-size: 12px;
   padding: 2px 6px;
+}
+
+.dca-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.cmb-edit-link {
+  border: none;
+  background: transparent;
+  color: #1677ff;
+  font-size: 12px;
+  padding: 2px 6px;
+}
+
+.fund-daily-strip {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed #f2f3f5;
 }
 
 .cmb-dca-card-cols {

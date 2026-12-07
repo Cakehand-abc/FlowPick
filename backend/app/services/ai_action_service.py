@@ -216,7 +216,10 @@ async def parse_natural_language_actions(
         "(批量清空指定月份或全部收支记录并同步恢复/归零余额；year_month=null "
         "表示清空全部，include_pending 始终为 true，risk_level 必须为 danger)\n\n"
         "注意：\n"
-        "- 金额一律换算成整数分（例如 18.5 元 -> 1850，100 元 -> 10000）。\n"
+        "- 金额在 params 中一律换算成整数分（例如 18.5 元 -> 1850，100 元 -> 10000）。\n"
+        "- 但在给用户看的 reply 和 summary 中严禁出现数据库 ID（如 ID 51、#51）"
+        "或“分”（如 5900分）！"
+        "请一律写成可读描述，如“删除 12-06 微信零钱 · 退款提醒 ¥59.00”。\n"
         "- 份额一律乘 100 取整（例如 100 份 -> 10000）。\n"
         "- 若无法确定或信息不足，actions 返回空数组 []，在 reply 里友好追问缺少的信息。\n"
         f"当前上下文：{json.dumps(ctx_snapshot, ensure_ascii=False)}\n"
@@ -640,8 +643,25 @@ async def execute_ai_actions(
 
             elif action.action_type == "delete_transaction":
                 tx_id = int(p.get("tx_id") or 0)
+                tx_row = (
+                    await db.execute(
+                        select(Transaction, Account.name)
+                        .join(Account, Transaction.account_id == Account.id)
+                        .where(Transaction.id == tx_id, Transaction.user_id == user_id)
+                    )
+                ).first()
                 await transaction_service.delete_transaction(db, user_id, tx_id)
-                ok, detail = True, f"已删除收支流水 #{tx_id}"
+                if tx_row is not None:
+                    tx_obj, acc_name = tx_row
+                    dt_str = tx_obj.occurred_at.astimezone(SHANGHAI_TZ).strftime("%m-%d")
+                    note_str = (tx_obj.note or "收支").strip()[:16]
+                    ok = True
+                    detail = (
+                        f"已删除 {dt_str} {acc_name} · {note_str} "
+                        f"¥{tx_obj.amount_cents / 100:.2f}"
+                    )
+                else:
+                    ok, detail = True, "已删除该笔收支流水"
 
             elif action.action_type == "clear_transactions":
                 ym = p.get("year_month")

@@ -18,7 +18,7 @@ import { useBookkeepingStore } from '@/stores/bookkeeping'
 import { useOfflineQueueStore } from '@/stores/offlineQueue'
 import { formatYearMonthTitle, getBudgetColor, toShanghaiDateKey } from '@/utils/formatters'
 import { notifyStrategyAlerts } from '@/utils/budgetAlerts'
-import { resolveAccountIcon, resolveCategoryIcon } from '@/utils/icons'
+import { resolveCategoryIcon } from '@/utils/icons'
 import { formatCents, yuanToCents } from '@/utils/money'
 
 const router = useRouter()
@@ -374,15 +374,18 @@ onBeforeUnmount(() => {
     <div class="summary-card">
       <div class="summary-top">
         <span>日常账本 · {{ authStore.me?.username ?? '离线模式' }}</span>
-        <span>总资产 ¥ {{ formatCents(store.totalBalanceCents + investAumCents + cashBucketsCents) }}</span>
+        <span>
+          本月结余 ¥ {{ formatCents(store.summary.total_income_cents - store.summary.total_expense_cents) }}
+        </span>
       </div>
       <div class="summary-expense-label">{{ isFiltered ? '筛选结果支出' : '本月支出' }}</div>
       <div class="summary-amount">¥ {{ formatCents(store.summary.total_expense_cents) }}</div>
       <div class="summary-bottom">
-        <span>基金市值 ¥ {{ formatCents(investAumCents) }}</span>
+        <span>本月收入 ¥ {{ formatCents(store.summary.total_income_cents) }}</span>
         <span>
-          基金浮盈
-          {{ investPnlCents >= 0 ? '+' : '-' }}¥{{ formatCents(Math.abs(investPnlCents)) }}
+          基金 ¥ {{ formatCents(investAumCents) }}（{{ investPnlCents >= 0 ? '+' : '-' }}¥{{
+            formatCents(Math.abs(investPnlCents))
+          }}）
         </span>
       </div>
     </div>
@@ -561,21 +564,6 @@ onBeforeUnmount(() => {
       >
         {{ opt.label }}
       </van-tag>
-    </div>
-
-    <div v-if="store.accounts.length > 0" class="account-strip">
-      <div v-for="acc in store.accounts" :key="acc.id" class="account-chip">
-        <div class="account-chip-head">
-          <van-icon
-            :name="resolveAccountIcon(acc.type).icon"
-            :color="resolveAccountIcon(acc.type).color"
-            size="16"
-          />
-          <span class="account-chip-name">{{ acc.name }}</span>
-          <span v-if="acc.card_last4" class="account-last4">*{{ acc.card_last4 }}</span>
-        </div>
-        <div class="account-chip-bal">¥ {{ formatCents(acc.balance_cents) }}</div>
-      </div>
     </div>
 
     <div v-if="dayGroups.length === 0 && !store.loading" class="empty-wrap">
