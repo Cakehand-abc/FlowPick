@@ -67,21 +67,41 @@ async def test_module_a_valuation_and_daily_pnl(
     db_session.add(legacy)
     await db_session.flush()
 
-    # NAV history: CSI300, SP500, and legacy have yesterday's NAV; Bond has stale NAV (< yesterday)
-    yesterday = datetime.now(SHANGHAI_TZ).date() - timedelta(days=1)
-    day_before = yesterday - timedelta(days=1)
+    # NAV history: CSI300 fetched yesterday; SP500 QDII fetched today; Bond fetched 3 days ago
+    now_sh = datetime.now(SHANGHAI_TZ)
+    today = now_sh.date()
+    yesterday = today - timedelta(days=1)
     stale_latest = yesterday - timedelta(days=2)
     stale_prev = yesterday - timedelta(days=3)
+    dt_today = now_sh
+    dt_yesterday = now_sh - timedelta(days=1)
+    dt_stale = now_sh - timedelta(days=3)
     db_session.add_all(
         [
-            InvestNavHistory(fund_code="000311", nav_date=day_before, nav_1e4=10000),
-            InvestNavHistory(fund_code="000311", nav_date=yesterday, nav_1e4=10200),
-            InvestNavHistory(fund_code="017641", nav_date=day_before, nav_1e4=15000),
-            InvestNavHistory(fund_code="017641", nav_date=yesterday, nav_1e4=15300),
-            InvestNavHistory(fund_code="005623", nav_date=stale_prev, nav_1e4=10000),
-            InvestNavHistory(fund_code="005623", nav_date=stale_latest, nav_1e4=10100),
-            InvestNavHistory(fund_code="999001", nav_date=day_before, nav_1e4=10000),
-            InvestNavHistory(fund_code="999001", nav_date=yesterday, nav_1e4=11000),
+            InvestNavHistory(
+                fund_code="000311", nav_date=stale_latest, nav_1e4=10000, fetched_at=dt_yesterday
+            ),
+            InvestNavHistory(
+                fund_code="000311", nav_date=yesterday, nav_1e4=10200, fetched_at=dt_yesterday
+            ),
+            InvestNavHistory(
+                fund_code="017641", nav_date=stale_prev, nav_1e4=15000, fetched_at=dt_stale
+            ),
+            InvestNavHistory(
+                fund_code="017641", nav_date=stale_latest, nav_1e4=15300, fetched_at=dt_today
+            ),
+            InvestNavHistory(
+                fund_code="005623", nav_date=stale_prev, nav_1e4=10000, fetched_at=dt_stale
+            ),
+            InvestNavHistory(
+                fund_code="005623", nav_date=stale_latest, nav_1e4=10100, fetched_at=dt_stale
+            ),
+            InvestNavHistory(
+                fund_code="999001", nav_date=stale_latest, nav_1e4=10000, fetched_at=dt_yesterday
+            ),
+            InvestNavHistory(
+                fund_code="999001", nav_date=yesterday, nav_1e4=11000, fetched_at=dt_yesterday
+            ),
         ]
     )
     await db_session.commit()
@@ -150,27 +170,31 @@ async def test_module_a_valuation_and_daily_pnl(
     ov = ov_resp.json()
     by_code = {f["fund_code"]: f for f in ov["funds"]}
 
-    # A-02: CSI300 daily return +2.00% (200 bp)
+    # A-02: CSI300 daily return +2.00% (200 bp), discovered yesterday -> 昨日收益
     csi_out = by_code["000311"]
     assert abs(csi_out["effective_value_cents"] - 29949) <= 1
     assert csi_out["daily_return_bp"] == 200
     assert csi_out["daily_pnl_cents"] > 0
+    assert csi_out["daily_pnl_is_today"] is False
     assert csi_out["latest_nav_date"] == yesterday.isoformat()
 
-    # A-03 & A-04: SP500 uses yesterday NAV, 100.00 shares * (1.5300 - 1.5000) = +3.00 (+300 cents)
+    # A-03 & A-04: SP500 QDII NAV discovered today -> 今日收益 (+300 cents)
     sp_out = by_code["017641"]
-    assert sp_out["latest_nav_date"] == yesterday.isoformat()
-    assert sp_out["prev_nav_date"] == day_before.isoformat()
+    assert sp_out["latest_nav_date"] == stale_latest.isoformat()
+    assert sp_out["prev_nav_date"] == stale_prev.isoformat()
     assert sp_out["daily_pnl_cents"] == 300
     assert sp_out["daily_return_bp"] == 200
+    assert sp_out["daily_pnl_is_today"] is True
+    assert ov["total_daily_pnl_is_today"] is True
     assert sp_out["pending_buy_cents"] == 1000
     # Confirmed cost = 15000 (pending_buy 1000 excluded): +300 / 15000 = +2.00% (200 bp)
     assert sp_out["unrealized_pnl_bp"] == 200
 
-    # A-05: Gold has no NAV -> daily_pnl_cents is None; Bond has stale NAV -> 0
+    # A-05: Gold has no NAV -> None; Bond fetched 3 days ago -> 0
     assert by_code["008701"]["daily_pnl_cents"] is None
     assert by_code["005623"]["daily_pnl_cents"] == 0
     assert by_code["005623"]["daily_return_bp"] == 0
+    assert by_code["005623"]["daily_pnl_is_today"] is False
 
     # Half-up valuation rounding check (12.31 shares * 1.6303 = 20.068993 -> 2007 cents, not 2006)
     hv = ValuationProvider.compute_fund_valuation(
@@ -295,7 +319,13 @@ async def test_module_b_dca_execution_settlement_webhook_and_edit(
     assert settle_t_minus_1.settled_buy_count == 0
 
     await sync_active_fund_navs(db_session, fetcher=_NavMock(date(2026, 12, 7), 12500))
-    settle_t = await settle_pending_lots(db_session, user_id=user.id)
+    settle_same_day = await settle_pending_lots(
+        db_session, user_id=user.id, as_of_date=date(2026, 12, 7)
+    )
+    assert settle_same_day.settled_buy_count == 0
+    settle_t = await settle_pending_lots(
+        db_session, user_id=user.id, as_of_date=date(2026, 12, 9)
+    )
     assert settle_t.settled_buy_count == 1
     lot_1207 = await db_session.scalar(
         select(InvestLot).where(

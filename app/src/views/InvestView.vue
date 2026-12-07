@@ -1075,7 +1075,11 @@ onBeforeUnmount(() => {
             >
               {{ formatSignedCents(overview.total_daily_pnl_cents ?? 0) }}
             </strong>
-            <span class="cmb-metric-label">昨日收益</span>
+            <span class="cmb-metric-label">
+              <span :class="{ 'cmb-hero-today-pill': overview.total_daily_pnl_is_today }">
+                {{ overview.total_daily_pnl_is_today ? '今日收益' : '昨日收益' }}
+              </span>
+            </span>
           </div>
           <div class="cmb-metric-cell">
             <strong class="cmb-metric-val" :class="pnlClass(overview.total_unrealized_pnl_cents)">
@@ -1250,7 +1254,9 @@ onBeforeUnmount(() => {
                 <strong class="cmb-col-amount">{{ formatCents(f.effective_value_cents) }}</strong>
               </div>
               <div class="fund-col">
-                <span class="muted small">昨日收益</span>
+                <span :class="f.daily_pnl_is_today ? 'cmb-today-tag' : 'muted small'">
+                  {{ f.daily_pnl_is_today ? '今日收益' : '昨日收益' }}
+                </span>
                 <strong
                   v-if="f.daily_pnl_cents !== null && f.daily_pnl_cents !== undefined"
                   class="cmb-col-amount"
@@ -2751,6 +2757,25 @@ onBeforeUnmount(() => {
   margin-top: 10px;
   padding-top: 10px;
   border-top: 1px solid #f2f3f5;
+}
+
+.cmb-today-tag {
+  display: inline-block;
+  width: fit-content;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #fff3e6;
+  color: #d47a1c;
+  font-size: 11px;
+  line-height: 1.3;
+}
+
+.cmb-hero-today-pill {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.22);
+  color: #fff;
 }
 
 .fund-name-wrap {

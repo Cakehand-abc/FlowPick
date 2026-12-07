@@ -55,6 +55,7 @@ export interface InvestFundItem {
   unrealized_pnl_bp: number
   daily_pnl_cents?: number | null
   daily_return_bp?: number | null
+  daily_pnl_is_today?: boolean
   prev_nav_date?: string | null
 }
 
@@ -173,6 +174,7 @@ export interface InvestOverview {
   total_cost_cents: number
   total_unrealized_pnl_cents: number
   total_daily_pnl_cents?: number
+  total_daily_pnl_is_today?: boolean
   ai_penetration_bp: number
   recent_failed_dca_count: number
   l1_metrics: L1Metric[]

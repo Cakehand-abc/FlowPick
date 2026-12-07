@@ -15,7 +15,9 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.constants import SHANGHAI_TZ
 from app.models.invest import InvestFund, InvestLot, InvestNavHistory
+from app.services.invest.calendar import next_trading_day
 
 logger = logging.getLogger(__name__)
 _FHSP_RE = re.compile(r"每份派现金\s*([0-9]+(?:\.[0-9]+)?)\s*元")
@@ -105,7 +107,7 @@ async def _upsert_nav_records(
             )
             .on_conflict_do_update(
                 index_elements=["fund_code", "nav_date"],
-                set_={"nav_1e4": rec.nav_1e4, "fetched_at": now_utc},
+                set_={"nav_1e4": rec.nav_1e4},
             )
         )
         await db.execute(stmt)
@@ -251,11 +253,20 @@ async def sync_active_fund_navs(
     return NavSyncResult(total_funds=len(codes), synced_count=synced, failed_codes=tuple(failed))
 
 
+def _add_trading_days(start: date, days: int) -> date:
+    cur = start
+    for _ in range(max(1, days)):
+        cur = next_trading_day(cur + timedelta(days=1))
+    return cur
+
+
 async def settle_pending_lots(
     db: AsyncSession,
     user_id: int | None = None,
+    as_of_date: date | None = None,
 ) -> LotSettleResult:
-    """Settle PENDING_BUY/DEDUCTED and PENDING_SELL lots once trade_date NAV is available."""
+    """Settle PENDING_BUY/DEDUCTED and PENDING_SELL lots once NAV & confirm_date arrive."""
+    effective_today = as_of_date or datetime.now(SHANGHAI_TZ).date()
     stmt = (
         select(InvestLot, InvestFund)
         .join(InvestFund, InvestLot.fund_id == InvestFund.id)
@@ -294,6 +305,9 @@ async def settle_pending_lots(
         nav_1e4 = nav_map.get((fund.fund_code, lot.trade_date))
         if nav_1e4 is None or nav_1e4 <= 0:
             continue
+        expected_confirm = _add_trading_days(lot.trade_date, fund.settle_days)
+        if effective_today < expected_confirm:
+            continue
 
         if lot.status in ("PENDING_BUY", "DEDUCTED"):
             net_cents = (lot.amount_cents * 10000) // (10000 + fund.buy_fee_bp)
@@ -301,7 +315,7 @@ async def settle_pending_lots(
             lot.shares_1e2 = shares_1e2
             lot.remaining_shares_1e2 = shares_1e2
             lot.nav_1e4 = nav_1e4
-            lot.confirm_date = lot.trade_date + timedelta(days=fund.settle_days)
+            lot.confirm_date = expected_confirm
             lot.status = "CONFIRMED"
             settled_buy += 1
         elif lot.status == "PENDING_SELL":
@@ -328,7 +342,7 @@ async def settle_pending_lots(
             lot.shares_1e2 = (lot.amount_cents * 10000) // nav_1e4
             lot.remaining_shares_1e2 = 0
             lot.nav_1e4 = nav_1e4
-            lot.confirm_date = lot.trade_date + timedelta(days=fund.settle_days)
+            lot.confirm_date = expected_confirm
             lot.status = "SETTLED_SELL"
             settled_sell += 1
 

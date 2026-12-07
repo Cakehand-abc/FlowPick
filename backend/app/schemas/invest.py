@@ -98,6 +98,7 @@ class InvestFundOut(BaseModel):
     unrealized_pnl_bp: int = 0
     daily_pnl_cents: int | None = None
     daily_return_bp: int | None = None
+    daily_pnl_is_today: bool = False
     prev_nav_date: date | None = None
 
 
@@ -285,6 +286,7 @@ class InvestOverviewOut(BaseModel):
     total_cost_cents: int = 0
     total_unrealized_pnl_cents: int = 0
     total_daily_pnl_cents: int = 0
+    total_daily_pnl_is_today: bool = False
     ai_penetration_bp: int
     recent_failed_dca_count: int
     l1_metrics: list[L1MetricOut]

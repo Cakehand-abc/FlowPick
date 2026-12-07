@@ -5,7 +5,7 @@ import inspect
 import logging
 import time
 import uuid
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
@@ -418,7 +418,7 @@ async def get_invest_overview(
     fund_val_by_id = {f.fund_id: f for g in state.groups for f in g.funds}
 
     fund_codes = list({f.fund_code for f in db_funds})
-    nav_history_by_code: dict[str, list[tuple[int, date]]] = {}
+    nav_history_by_code: dict[str, list[tuple[int, date, datetime | None]]] = {}
     if fund_codes:
         nav_rows = (
             await db.execute(
@@ -426,15 +426,16 @@ async def get_invest_overview(
                     InvestNavHistory.fund_code,
                     InvestNavHistory.nav_1e4,
                     InvestNavHistory.nav_date,
+                    InvestNavHistory.fetched_at,
                 )
                 .where(InvestNavHistory.fund_code.in_(fund_codes))
                 .order_by(InvestNavHistory.fund_code, InvestNavHistory.nav_date.desc())
             )
         ).all()
-        for code, nav_1e4, nav_date in nav_rows:
+        for code, nav_1e4, nav_date, fetched_at in nav_rows:
             bucket = nav_history_by_code.setdefault(code, [])
             if len(bucket) < 2 and nav_1e4 and nav_1e4 > 0:
-                bucket.append((int(nav_1e4), nav_date))
+                bucket.append((int(nav_1e4), nav_date, fetched_at))
     nav_info: dict[str, tuple[int, date | None]] = {
         code: (rows[0][0], rows[0][1]) for code, rows in nav_history_by_code.items() if rows
     }
@@ -448,6 +449,9 @@ async def get_invest_overview(
     total_cost_cents = 0
     total_pnl_cents = 0
     total_daily_pnl_cents = 0
+    any_today_pnl = False
+    today_sh = datetime.now(SHANGHAI_TZ).date()
+    yesterday_sh = today_sh - timedelta(days=1)
     pnl_bp_by_fund: dict[int, tuple[int, int]] = {}
     for f in db_funds:
         f_lots = [lt for lt in lots if lt.fund_id == f.id]
@@ -487,16 +491,29 @@ async def get_invest_overview(
         hist_pairs = nav_history_by_code.get(f.fund_code, [])
         daily_pnl_cents: int | None = None
         daily_return_bp: int | None = None
+        daily_pnl_is_today = False
         prev_nav_date: date | None = None
-        yesterday_sh = datetime.now(SHANGHAI_TZ).date() - timedelta(days=1)
-        if nav_date is not None and nav_date < yesterday_sh:
+        latest_fetched = hist_pairs[0][2] if hist_pairs else None
+        if latest_fetched is not None:
+            if latest_fetched.tzinfo is None:
+                latest_fetched = latest_fetched.replace(tzinfo=UTC)
+            seen_date_sh: date | None = latest_fetched.astimezone(SHANGHAI_TZ).date()
+        else:
+            seen_date_sh = nav_date
+        eligible_daily_shares = sum(
+            lt.remaining_shares_1e2
+            for lt in f_lots
+            if lt.status == "CONFIRMED" and (nav_date is None or lt.trade_date < nav_date)
+        )
+        if seen_date_sh is not None and seen_date_sh < yesterday_sh:
             daily_pnl_cents = 0
             daily_return_bp = 0
             prev_nav_date = hist_pairs[1][1] if len(hist_pairs) >= 2 else None
         elif len(hist_pairs) >= 2 and hist_pairs[1][0] > 0:
-            prev_nav_1e4, prev_nav_date = hist_pairs[1]
+            prev_nav_1e4, prev_nav_date, _ = hist_pairs[1]
+            daily_pnl_is_today = seen_date_sh == today_sh
             daily_return_bp = ((nav_1e4 - prev_nav_1e4) * 10000) // prev_nav_1e4
-            raw_daily = confirmed_shares * (nav_1e4 - prev_nav_1e4)
+            raw_daily = eligible_daily_shares * (nav_1e4 - prev_nav_1e4)
             daily_pnl_cents = (
                 (raw_daily + 5000) // 10000
                 if raw_daily >= 0
@@ -507,6 +524,8 @@ async def get_invest_overview(
             total_pnl_cents += pnl_cents
             if daily_pnl_cents is not None:
                 total_daily_pnl_cents += daily_pnl_cents
+            if daily_pnl_is_today:
+                any_today_pnl = True
             ai_weighted_sum += eff_val * f.ai_exposure_bp
         pnl_bp_by_fund[f.id] = (cost_cents, pnl_bp)
 
@@ -536,6 +555,7 @@ async def get_invest_overview(
                 unrealized_pnl_bp=pnl_bp,
                 daily_pnl_cents=daily_pnl_cents,
                 daily_return_bp=daily_return_bp,
+                daily_pnl_is_today=daily_pnl_is_today,
                 prev_nav_date=prev_nav_date,
             )
         )
@@ -598,6 +618,7 @@ async def get_invest_overview(
         total_cost_cents=total_cost_cents,
         total_unrealized_pnl_cents=total_pnl_cents,
         total_daily_pnl_cents=total_daily_pnl_cents,
+        total_daily_pnl_is_today=any_today_pnl,
         ai_penetration_bp=ai_penetration_bp,
         recent_failed_dca_count=int(recent_failed or 0),
         l1_metrics=l1_metrics,
