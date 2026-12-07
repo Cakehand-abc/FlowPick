@@ -43,6 +43,8 @@ const nextMilestoneLabel = ref('20万')
 const nextMilestonePct = ref('0.0%')
 const triggeredRulesCount = ref(0)
 
+const totalNetWorthCents = computed(() => store.totalBalanceCents + investAumCents.value)
+
 const investStatusChip = computed(() => {
   if (failedDcaCount.value > 0) return { text: '定投异常', color: '#ee0a24' }
   if (investMode.value === 'REBALANCE') return { text: '蓝灯 · 需调仓', color: '#1677ff' }
@@ -375,7 +377,7 @@ onBeforeUnmount(() => {
       <div class="summary-top">
         <span>日常账本 · {{ authStore.me?.username ?? '离线模式' }}</span>
         <span>
-          本月结余 ¥ {{ formatCents(store.summary.total_income_cents - store.summary.total_expense_cents) }}
+          总余额 ¥ {{ formatCents(totalNetWorthCents) }}
         </span>
       </div>
       <div class="summary-expense-label">{{ isFiltered ? '筛选结果支出' : '本月支出' }}</div>

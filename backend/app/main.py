@@ -31,9 +31,9 @@ async def _imap_poll_loop() -> None:
 
 
 async def _invest_cron_loop() -> None:
-    """Periodic loop: prebook DCA at 08:00 Shanghai, sync NAV & settle at 22:00 + next 08:15."""
+    """Periodic loop: prebook DCA at 08:00 Shanghai, sync NAV every 30m 19:30-23:30 + 08:15."""
     last_dca_date: date | None = None
-    last_nav_evening_date: date | None = None
+    last_nav_evening_slot: tuple[date, int, int] | None = None
     last_nav_morning_date: date | None = None
     while True:
         await asyncio.sleep(60)
@@ -50,20 +50,21 @@ async def _invest_cron_loop() -> None:
                 last_dca_date = today
             except Exception as exc:
                 logger.warning("Invest DCA prebooking cron failed: %s", exc)
-        should_sync_nav = (
-            last_nav_evening_date != today and now_sh.hour >= settings.INVEST_NAV_SYNC_HOUR
-        ) or (
+        evening_slot = (today, now_sh.hour, now_sh.minute // 30)
+        in_evening_window = (19, 30) <= (now_sh.hour, now_sh.minute) <= (23, 30)
+        should_sync_evening = in_evening_window and last_nav_evening_slot != evening_slot
+        should_sync_morning = (
             last_nav_morning_date != today
             and (now_sh.hour, now_sh.minute) >= (8, 15)
-            and now_sh.hour < settings.INVEST_NAV_SYNC_HOUR
+            and (now_sh.hour, now_sh.minute) < (19, 30)
         )
-        if should_sync_nav:
+        if should_sync_evening or should_sync_morning:
             try:
                 async with AsyncSessionLocal() as session:
                     await sync_active_fund_navs(session)
                     await settle_pending_lots(session)
-                if now_sh.hour >= settings.INVEST_NAV_SYNC_HOUR:
-                    last_nav_evening_date = today
+                if should_sync_evening:
+                    last_nav_evening_slot = evening_slot
                 else:
                     last_nav_morning_date = today
             except Exception as exc:
