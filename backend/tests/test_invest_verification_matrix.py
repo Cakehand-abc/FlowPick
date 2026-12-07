@@ -164,6 +164,8 @@ async def test_module_a_valuation_and_daily_pnl(
     assert sp_out["daily_pnl_cents"] == 300
     assert sp_out["daily_return_bp"] == 200
     assert sp_out["pending_buy_cents"] == 1000
+    # Confirmed cost = 15000 (pending_buy 1000 excluded): +300 / 15000 = +2.00% (200 bp)
+    assert sp_out["unrealized_pnl_bp"] == 200
 
     # A-05: Gold has no NAV -> daily_pnl_cents is None; Bond has stale NAV -> 0
     assert by_code["008701"]["daily_pnl_cents"] is None

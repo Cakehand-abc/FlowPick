@@ -474,7 +474,16 @@ async def get_invest_overview(
             eff_val = max(0, confirmed_cents + pending_buy - pending_sell)
             free_val = 0
         pnl_cents = eff_val - cost_cents
-        pnl_bp = (pnl_cents * 10000) // cost_cents if cost_cents > 0 else 0
+        if confirmed_cost > 0:
+            raw_bp = pnl_cents * 10000
+            half = confirmed_cost // 2
+            pnl_bp = (
+                (raw_bp + half) // confirmed_cost
+                if raw_bp >= 0
+                else -((-raw_bp + half) // confirmed_cost)
+            )
+        else:
+            pnl_bp = 0
         hist_pairs = nav_history_by_code.get(f.fund_code, [])
         daily_pnl_cents: int | None = None
         daily_return_bp: int | None = None

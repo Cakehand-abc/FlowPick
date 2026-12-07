@@ -234,10 +234,17 @@ const emergencyBucketReached = computed(() =>
 )
 
 const overallReturnPct = computed(() => {
-  if (!overview.value || overview.value.total_cost_cents <= 0) {
+  if (!overview.value) {
     return null
   }
-  return ((overview.value.total_unrealized_pnl_cents * 100) / overview.value.total_cost_cents).toFixed(2)
+  const activePendingBuy = (overview.value.funds ?? [])
+    .filter((f) => f.status === 'ACTIVE')
+    .reduce((acc, f) => acc + (f.pending_buy_cents ?? 0), 0)
+  const confirmedCost = overview.value.total_cost_cents - activePendingBuy
+  if (confirmedCost <= 0) {
+    return null
+  }
+  return ((overview.value.total_unrealized_pnl_cents * 100) / confirmedCost).toFixed(2)
 })
 
 const statusBadge = computed(() => {
