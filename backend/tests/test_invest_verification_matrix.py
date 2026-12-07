@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pytest
 from httpx import AsyncClient
@@ -28,6 +28,7 @@ from app.services.invest.nav_sync import (
     sync_active_fund_navs,
 )
 from app.services.invest.seed import seed_default_invest_portfolio
+from app.services.invest.valuation import ValuationProvider
 
 
 @pytest.mark.asyncio
@@ -66,15 +67,21 @@ async def test_module_a_valuation_and_daily_pnl(
     db_session.add(legacy)
     await db_session.flush()
 
-    # NAV history: A-share CSI300 has 12-03 -> 12-04; QDII SP500 has 12-02 -> 12-03 (T+2)
+    # NAV history: CSI300, SP500, and legacy have yesterday's NAV; Bond has stale NAV (< yesterday)
+    yesterday = datetime.now(SHANGHAI_TZ).date() - timedelta(days=1)
+    day_before = yesterday - timedelta(days=1)
+    stale_latest = yesterday - timedelta(days=2)
+    stale_prev = yesterday - timedelta(days=3)
     db_session.add_all(
         [
-            InvestNavHistory(fund_code="000311", nav_date=date(2026, 12, 3), nav_1e4=10000),
-            InvestNavHistory(fund_code="000311", nav_date=date(2026, 12, 4), nav_1e4=10200),
-            InvestNavHistory(fund_code="017641", nav_date=date(2026, 12, 2), nav_1e4=15000),
-            InvestNavHistory(fund_code="017641", nav_date=date(2026, 12, 3), nav_1e4=15300),
-            InvestNavHistory(fund_code="999001", nav_date=date(2026, 12, 3), nav_1e4=10000),
-            InvestNavHistory(fund_code="999001", nav_date=date(2026, 12, 4), nav_1e4=11000),
+            InvestNavHistory(fund_code="000311", nav_date=day_before, nav_1e4=10000),
+            InvestNavHistory(fund_code="000311", nav_date=yesterday, nav_1e4=10200),
+            InvestNavHistory(fund_code="017641", nav_date=day_before, nav_1e4=15000),
+            InvestNavHistory(fund_code="017641", nav_date=yesterday, nav_1e4=15300),
+            InvestNavHistory(fund_code="005623", nav_date=stale_prev, nav_1e4=10000),
+            InvestNavHistory(fund_code="005623", nav_date=stale_latest, nav_1e4=10100),
+            InvestNavHistory(fund_code="999001", nav_date=day_before, nav_1e4=10000),
+            InvestNavHistory(fund_code="999001", nav_date=yesterday, nav_1e4=11000),
         ]
     )
     await db_session.commit()
@@ -145,21 +152,42 @@ async def test_module_a_valuation_and_daily_pnl(
 
     # A-02: CSI300 daily return +2.00% (200 bp)
     csi_out = by_code["000311"]
-    assert abs(csi_out["effective_value_cents"] - 29949) <= 2
+    assert abs(csi_out["effective_value_cents"] - 29949) <= 1
     assert csi_out["daily_return_bp"] == 200
     assert csi_out["daily_pnl_cents"] > 0
-    assert csi_out["latest_nav_date"] == "2026-12-04"
+    assert csi_out["latest_nav_date"] == yesterday.isoformat()
 
-    # A-03 & A-04: SP500 uses 12-03 NAV, 100.00 shares * (1.5300 - 1.5000) = +3.00 (+300 cents)
+    # A-03 & A-04: SP500 uses yesterday NAV, 100.00 shares * (1.5300 - 1.5000) = +3.00 (+300 cents)
     sp_out = by_code["017641"]
-    assert sp_out["latest_nav_date"] == "2026-12-03"
-    assert sp_out["prev_nav_date"] == "2026-12-02"
+    assert sp_out["latest_nav_date"] == yesterday.isoformat()
+    assert sp_out["prev_nav_date"] == day_before.isoformat()
     assert sp_out["daily_pnl_cents"] == 300
     assert sp_out["daily_return_bp"] == 200
     assert sp_out["pending_buy_cents"] == 1000
 
-    # A-05: Gold has no NAV -> daily_pnl_cents is None
+    # A-05: Gold has no NAV -> daily_pnl_cents is None; Bond has stale NAV -> 0
     assert by_code["008701"]["daily_pnl_cents"] is None
+    assert by_code["005623"]["daily_pnl_cents"] == 0
+    assert by_code["005623"]["daily_return_bp"] == 0
+
+    # Half-up valuation rounding check (12.31 shares * 1.6303 = 20.068993 -> 2007 cents, not 2006)
+    hv = ValuationProvider.compute_fund_valuation(
+        fund_id=1,
+        group_id=1,
+        fund_code="019172",
+        fund_name="test",
+        annual_fee_bp=60,
+        daily_purchase_limit_cents=None,
+        free_redemption_days=7,
+        status="ACTIVE",
+        latest_nav_1e4=16303,
+        confirmed_shares_1e2=1231,
+        free_shares_1e2=1231,
+        pending_buy_cents=2000,
+        pending_sell_cents=0,
+    )
+    assert hv.effective_value_cents == 4007
+    assert hv.sellable_free_value_cents == 2007
 
     # A-06: Total daily PnL excludes LEGACY_HOLD (+10.00 from 999001 ignored)
     assert ov["total_daily_pnl_cents"] == csi_out["daily_pnl_cents"] + sp_out["daily_pnl_cents"]

@@ -32,9 +32,9 @@ class ValuationProvider:
         pending_buy_cents: int,
         pending_sell_cents: int,
     ) -> FundValuation:
-        confirmed_cents = (confirmed_shares_1e2 * latest_nav_1e4) // 10000
+        confirmed_cents = (confirmed_shares_1e2 * latest_nav_1e4 + 5000) // 10000
         effective_cents = max(0, confirmed_cents + pending_buy_cents - pending_sell_cents)
-        free_cents = (free_shares_1e2 * latest_nav_1e4) // 10000
+        free_cents = (free_shares_1e2 * latest_nav_1e4 + 5000) // 10000
         sellable_free_cents = max(0, free_cents - pending_sell_cents)
         return FundValuation(
             fund_id=fund_id,

@@ -120,9 +120,11 @@ const milestoneReturnPctInput = ref('7.2')
 const milestoneMonthlyYuan = ref('2000')
 const milestoneData = ref<MilestoneSimulateResponse | null>(null)
 
-// Edit fund daily limit modal
+// Edit fund fees & daily limit modal
 const showFundLimitSheet = ref(false)
 const editingFund = ref<InvestFundItem | null>(null)
+const editingFundBuyFeePct = ref('')
+const editingFundAnnualFeePct = ref('')
 const editingFundLimitYuan = ref('')
 
 // Add new fund modal
@@ -200,7 +202,7 @@ const fundActionSheetActions = computed<FundSheetAction[]>(() => {
   const f = selectedFundForSheet.value
   if (!f) return []
   return [
-    { name: '修改单日限购', key: 'limit' },
+    { name: '修改费率与限购', key: 'limit' },
     { name: f.status === 'ACTIVE' ? '切换为遗留隔离' : '恢复主仓参与', key: 'toggle' },
     { name: '为该基金新增定投', key: 'dca' },
     { name: '删除该基金', color: '#ee0a24', key: 'delete' },
@@ -868,6 +870,8 @@ async function handleDeleteFund(f: InvestFundItem): Promise<void> {
 
 function openFundLimitEdit(f: InvestFundItem): void {
   editingFund.value = f
+  editingFundBuyFeePct.value = (f.buy_fee_bp / 100).toFixed(2)
+  editingFundAnnualFeePct.value = (f.annual_fee_bp / 100).toFixed(2)
   editingFundLimitYuan.value =
     f.daily_purchase_limit_cents !== null ? (f.daily_purchase_limit_cents / 100).toFixed(0) : ''
   showFundLimitSheet.value = true
@@ -875,6 +879,18 @@ function openFundLimitEdit(f: InvestFundItem): void {
 
 async function handleSaveFundLimit(): Promise<void> {
   if (!editingFund.value) return
+  const rawBuy = editingFundBuyFeePct.value.trim()
+  const rawAnnual = editingFundAnnualFeePct.value.trim()
+  const buyFeeBp = rawBuy === '' ? 0 : Math.round(Number(rawBuy) * 100)
+  const annualFeeBp = rawAnnual === '' ? 0 : Math.round(Number(rawAnnual) * 100)
+  if (!Number.isFinite(buyFeeBp) || buyFeeBp < 0 || buyFeeBp > 1000) {
+    showFailToast('申购费率需在 0% ~ 10% 之间')
+    return
+  }
+  if (!Number.isFinite(annualFeeBp) || annualFeeBp < 0 || annualFeeBp > 1000) {
+    showFailToast('管托年费需在 0% ~ 10% 之间')
+    return
+  }
   const raw = editingFundLimitYuan.value.trim()
   const limitCents = raw === '' ? null : Math.round(Number(raw) * 100)
   if (limitCents !== null && (!Number.isFinite(limitCents) || limitCents < 100)) {
@@ -882,11 +898,16 @@ async function handleSaveFundLimit(): Promise<void> {
     return
   }
   try {
-    await updateFund(editingFund.value.id, { daily_purchase_limit_cents: limitCents })
+    await updateFund(editingFund.value.id, {
+      buy_fee_bp: buyFeeBp,
+      annual_fee_bp: annualFeeBp,
+      daily_purchase_limit_cents: limitCents,
+    })
     showFundLimitSheet.value = false
+    showSuccessToast('已更新费率与限购')
     await loadAll()
   } catch {
-    showFailToast('更新限购额失败')
+    showFailToast('更新费率或限购失败')
   }
 }
 
@@ -1050,19 +1071,19 @@ onBeforeUnmount(() => {
             <span class="cmb-metric-label">昨日收益</span>
           </div>
           <div class="cmb-metric-cell">
-            <strong class="cmb-metric-val">{{ formatCents(overview.total_cost_cents) }}</strong>
-            <span class="cmb-metric-label">累计成本</span>
-          </div>
-          <div class="cmb-metric-cell cmb-metric-cell--right">
             <strong class="cmb-metric-val" :class="pnlClass(overview.total_unrealized_pnl_cents)">
               {{ formatSignedCents(overview.total_unrealized_pnl_cents) }}
             </strong>
-            <span class="cmb-metric-label">
-              持仓收益
-              <span v-if="overallReturnPct !== null">
-                ({{ Number(overallReturnPct) > 0 ? '+' : '' }}{{ overallReturnPct }}%)
-              </span>
-            </span>
+            <span class="cmb-metric-label">持仓收益</span>
+          </div>
+          <div class="cmb-metric-cell cmb-metric-cell--right">
+            <strong
+              class="cmb-metric-val"
+              :class="pnlClass(overview.total_unrealized_pnl_cents)"
+            >
+              {{ overallReturnPct !== null ? `${Number(overallReturnPct) > 0 ? '+' : ''}${overallReturnPct}%` : '--' }}
+            </strong>
+            <span class="cmb-metric-label">持仓收益率</span>
           </div>
         </div>
       </div>
@@ -1222,8 +1243,15 @@ onBeforeUnmount(() => {
                 <strong class="cmb-col-amount">{{ formatCents(f.effective_value_cents) }}</strong>
               </div>
               <div class="fund-col">
-                <span class="muted small">持仓成本</span>
-                <span class="cmb-col-cost">{{ formatCents(f.cost_cents) }}</span>
+                <span class="muted small">昨日收益</span>
+                <strong
+                  v-if="f.daily_pnl_cents !== null && f.daily_pnl_cents !== undefined"
+                  class="cmb-col-amount"
+                  :class="pnlClass(f.daily_pnl_cents)"
+                >
+                  {{ formatSignedCents(f.daily_pnl_cents) }}
+                </strong>
+                <span v-else class="cmb-col-cost">0.00</span>
               </div>
               <div class="fund-col fund-col--right">
                 <span class="muted small">持仓收益/率</span>
@@ -1234,22 +1262,6 @@ onBeforeUnmount(() => {
                   {{ f.unrealized_pnl_bp > 0 ? '+' : '' }}{{ formatBp(f.unrealized_pnl_bp) }}
                 </span>
               </div>
-            </div>
-            <div class="fund-daily-strip">
-              <span class="muted small">
-                昨日收益{{ f.latest_nav_date ? `（${f.latest_nav_date.slice(5)}净值）` : '' }}
-              </span>
-              <span
-                v-if="f.daily_pnl_cents !== null && f.daily_pnl_cents !== undefined"
-                class="small"
-                :class="pnlClass(f.daily_pnl_cents)"
-              >
-                {{ formatSignedCents(f.daily_pnl_cents) }}
-                <template v-if="f.daily_return_bp !== null && f.daily_return_bp !== undefined">
-                  ({{ f.daily_return_bp > 0 ? '+' : '' }}{{ formatBp(f.daily_return_bp) }})
-                </template>
-              </span>
-              <span v-else class="muted small">--</span>
             </div>
           </div>
 
@@ -2056,25 +2068,44 @@ onBeforeUnmount(() => {
       </div>
     </van-dialog>
 
-    <!-- 修改基金单日限购额弹窗 -->
+    <!-- 修改基金费率与单日限购额弹窗 -->
     <van-dialog
       v-model:show="showFundLimitSheet"
-      :title="`单日限购 · ${editingFund?.fund_name ?? ''}`"
+      :title="`费率与限购 · ${editingFund?.fund_name ?? ''}`"
       show-cancel-button
       @confirm="handleSaveFundLimit"
     >
-      <van-field
-        v-model="editingFundLimitYuan"
-        type="number"
-        label="限购(元)"
-        placeholder="留空表示不限购"
-      />
+      <div class="dialog-body">
+        <van-field
+          v-model="editingFundBuyFeePct"
+          type="number"
+          label="申购费率(%)"
+          placeholder="如 0.12（即购买费率）"
+        />
+        <van-field
+          v-model="editingFundAnnualFeePct"
+          type="number"
+          label="管托年费(%)"
+          placeholder="管理+托管年费，如 0.60"
+        />
+        <van-field
+          v-model="editingFundLimitYuan"
+          type="number"
+          label="单日限购(元)"
+          placeholder="留空表示不限购"
+        />
+      </div>
     </van-dialog>
 
     <!-- 单只基金操作菜单 -->
     <van-action-sheet
       v-model:show="showFundActionSheet"
       :title="selectedFundForSheet?.fund_name"
+      :description="
+        selectedFundForSheet
+          ? `${selectedFundForSheet.fund_code} · 申购 ${(selectedFundForSheet.buy_fee_bp / 100).toFixed(2)}% · 管托 ${(selectedFundForSheet.annual_fee_bp / 100).toFixed(2)}%`
+          : ''
+      "
       :actions="fundActionSheetActions"
       cancel-text="取消"
       close-on-click-action

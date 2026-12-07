@@ -470,7 +470,7 @@ async def get_invest_overview(
             eff_val = fv.effective_value_cents
             free_val = fv.sellable_free_value_cents
         else:
-            confirmed_cents = (confirmed_shares * nav_1e4) // 10000
+            confirmed_cents = (confirmed_shares * nav_1e4 + 5000) // 10000
             eff_val = max(0, confirmed_cents + pending_buy - pending_sell)
             free_val = 0
         pnl_cents = eff_val - cost_cents
@@ -479,10 +479,20 @@ async def get_invest_overview(
         daily_pnl_cents: int | None = None
         daily_return_bp: int | None = None
         prev_nav_date: date | None = None
-        if len(hist_pairs) >= 2 and hist_pairs[1][0] > 0:
+        yesterday_sh = datetime.now(SHANGHAI_TZ).date() - timedelta(days=1)
+        if nav_date is not None and nav_date < yesterday_sh:
+            daily_pnl_cents = 0
+            daily_return_bp = 0
+            prev_nav_date = hist_pairs[1][1] if len(hist_pairs) >= 2 else None
+        elif len(hist_pairs) >= 2 and hist_pairs[1][0] > 0:
             prev_nav_1e4, prev_nav_date = hist_pairs[1]
             daily_return_bp = ((nav_1e4 - prev_nav_1e4) * 10000) // prev_nav_1e4
-            daily_pnl_cents = (confirmed_shares * (nav_1e4 - prev_nav_1e4)) // 10000
+            raw_daily = confirmed_shares * (nav_1e4 - prev_nav_1e4)
+            daily_pnl_cents = (
+                (raw_daily + 5000) // 10000
+                if raw_daily >= 0
+                else -((-raw_daily + 5000) // 10000)
+            )
         if f.status == "ACTIVE":
             total_cost_cents += cost_cents
             total_pnl_cents += pnl_cents
