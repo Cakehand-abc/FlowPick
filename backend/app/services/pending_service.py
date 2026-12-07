@@ -24,7 +24,13 @@ from app.schemas.pending import (
 from app.schemas.transaction import TransactionCreate, TransactionOut
 from app.services import transaction_service
 from app.services.category_classifier import VALID_ICON_KEYS, classify_transaction
-from app.services.email_parser import is_generic_merchant, normalize_merchant, parse_candidate
+from app.services.email_parser import (
+    detect_treasury_transfer,
+    extract_internal_transfer_signal,
+    is_generic_merchant,
+    normalize_merchant,
+    parse_candidate,
+)
 
 _BANK_EXT_PREFIXES = (
     "cmb.pb",
@@ -54,6 +60,7 @@ def _infer_account_type_from_source(
     if (
         source == "email_imap"
         or ext.startswith("sms:")
+        or ext.startswith("a11y:ccb:")
         or any(pkg in ext for pkg in _BANK_EXT_PREFIXES)
     ):
         return "bank"
@@ -182,20 +189,185 @@ async def ingest_candidate(
             )
             return await _to_pending_out(db, existing_ext), "skipped"
 
-    prefer_llm = bool(payload.external_id and payload.external_id.startswith("a11y:"))
+    ledger_id = await transaction_service._resolve_ledger_id(db, user_id, None)
+    last4_rows = (
+        await db.scalars(
+            select(Account.card_last4).where(
+                Account.user_id == user_id,
+                Account.is_archived.is_(False),
+                Account.card_last4.is_not(None),
+            )
+        )
+    ).all()
+    owned_card_last4s = {str(x) for x in last4_rows if x}
+
+    prefer_llm = bool(
+        payload.external_id
+        and (
+            payload.external_id.startswith("a11y:wechat:")
+            or payload.external_id.startswith("a11y:alipay:")
+        )
+    )
     parsed = await parse_candidate(
         payload.raw_subject,
         payload.raw_text,
         payload.occurred_at,
         prefer_llm=prefer_llm,
+        owned_card_last4s=owned_card_last4s,
     )
     if parsed is None:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Could not parse transaction amount from content",
+        signal = extract_internal_transfer_signal(
+            payload.raw_subject,
+            payload.raw_text,
+            payload.occurred_at,
+            owned_card_last4s=owned_card_last4s,
         )
+        if signal is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Could not parse transaction amount from content",
+            )
+        win_start = signal.occurred_at - timedelta(minutes=5)
+        win_end = signal.occurred_at + timedelta(minutes=5)
+        anchor_fp = _build_fingerprint(
+            user_id, "transfer", signal.amount_cents, signal.occurred_at.isoformat()
+        )
+        anchor = PendingTransaction(
+            user_id=user_id,
+            ledger_id=ledger_id,
+            source=payload.source,
+            external_id=payload.external_id,
+            fingerprint=anchor_fp,
+            status="ignored",
+            type="transfer",
+            amount_cents=signal.amount_cents,
+            occurred_at=signal.occurred_at,
+            card_last4=signal.card_last4,
+            matched_account_id=None,
+            suggested_category_id=None,
+            merchant=signal.merchant or "内部互转",
+            raw_subject=payload.raw_subject[:255],
+            raw_excerpt=payload.raw_text[:500],
+            classification_source="rule",
+            classification_confidence=10000,
+            classification_reason="self_transfer_anchor",
+        )
+        db.add(anchor)
+        raced = await _commit_or_return_existing(db, user_id, payload.source, payload.external_id)
+        if raced is not None:
+            return await _to_pending_out(db, raced), "skipped"
+        await db.refresh(anchor)
 
-    ledger_id = await transaction_service._resolve_ledger_id(db, user_id, None)
+        stale_pendings = (
+            await db.scalars(
+                select(PendingTransaction).where(
+                    PendingTransaction.user_id == user_id,
+                    PendingTransaction.status == "pending",
+                    PendingTransaction.amount_cents == signal.amount_cents,
+                    PendingTransaction.occurred_at >= win_start,
+                    PendingTransaction.occurred_at <= win_end,
+                )
+            )
+        ).all()
+        for sp in stale_pendings:
+            sp.status = "ignored"
+            sp.merged_into_id = anchor.id
+            sp.classification_reason = "已匹配为本人内部互转/理财划转，自动忽略"
+
+        treasury_info = detect_treasury_transfer(payload.raw_subject, payload.raw_text)
+        if treasury_info is not None:
+            product_name, direction = treasury_info
+            treasury_acc_id = await db.scalar(
+                select(Account.id)
+                .where(
+                    Account.user_id == user_id,
+                    Account.name == product_name,
+                    Account.is_archived.is_(False),
+                )
+                .order_by(Account.sort_order.asc(), Account.id.asc())
+                .limit(1)
+            )
+            bank_acc_id: int | None = None
+            if signal.card_last4 and treasury_acc_id is not None:
+                bank_acc_id = await db.scalar(
+                    select(Account.id)
+                    .where(
+                        Account.user_id == user_id,
+                        Account.card_last4 == signal.card_last4,
+                        Account.is_archived.is_(False),
+                        Account.id != treasury_acc_id,
+                    )
+                    .limit(1)
+                )
+            if bank_acc_id is None and treasury_acc_id is not None:
+                bank_acc_id = await db.scalar(
+                    select(Account.id)
+                    .where(
+                        Account.user_id == user_id,
+                        Account.type == "bank",
+                        Account.is_archived.is_(False),
+                        Account.id != treasury_acc_id,
+                    )
+                    .order_by(Account.sort_order.asc(), Account.id.asc())
+                    .limit(1)
+                )
+            if treasury_acc_id is not None and bank_acc_id is not None:
+                src_id, dst_id = (
+                    (bank_acc_id, treasury_acc_id)
+                    if direction == "in"
+                    else (treasury_acc_id, bank_acc_id)
+                )
+                existing_tx = await db.scalar(
+                    select(Transaction)
+                    .where(
+                        Transaction.user_id == user_id,
+                        Transaction.is_deleted.is_(False),
+                        Transaction.type == "transfer",
+                        Transaction.amount_cents == signal.amount_cents,
+                        Transaction.account_id == src_id,
+                        Transaction.target_account_id == dst_id,
+                        Transaction.occurred_at >= win_start,
+                        Transaction.occurred_at <= win_end,
+                    )
+                    .limit(1)
+                )
+                if existing_tx is None:
+                    tx_out, _ = await transaction_service.create_transaction(
+                        db,
+                        user_id,
+                        TransactionCreate(
+                            client_tx_id=uuid.uuid4(),
+                            ledger_id=ledger_id,
+                            type="transfer",
+                            amount_cents=signal.amount_cents,
+                            account_id=src_id,
+                            target_account_id=dst_id,
+                            category_id=None,
+                            occurred_at=signal.occurred_at,
+                            note=(
+                                f"自动划转：{product_name}"
+                                f"{'转入' if direction == 'in' else '转出'}"
+                            ),
+                        ),
+                        auto_commit=False,
+                    )
+                    anchor.confirmed_tx_id = tx_out.id
+                else:
+                    anchor.confirmed_tx_id = existing_tx.id
+                anchor.matched_account_id = src_id
+
+        if stale_pendings or anchor.confirmed_tx_id is not None:
+            await db.commit()
+        log_event(
+            "pending",
+            "ingest",
+            outcome="self_transfer_anchor",
+            source=payload.source,
+            external_id=payload.external_id,
+            amount_cents=signal.amount_cents,
+            offset_count=len(stale_pendings),
+        )
+        return await _to_pending_out(db, anchor), "skipped"
 
     matched_account_id: int | None = None
     if parsed.card_last4:
@@ -214,6 +386,118 @@ async def ingest_candidate(
     fingerprint = _build_fingerprint(
         user_id, parsed.type, parsed.amount_cents, parsed.occurred_at.isoformat()
     )
+
+    # 0a. Match against a silent self-transfer anchor in ±5 min
+    anchor_hit = await db.scalar(
+        select(PendingTransaction)
+        .where(
+            PendingTransaction.user_id == user_id,
+            PendingTransaction.status == "ignored",
+            PendingTransaction.classification_reason == "self_transfer_anchor",
+            PendingTransaction.amount_cents == parsed.amount_cents,
+            PendingTransaction.occurred_at >= window_start,
+            PendingTransaction.occurred_at <= window_end,
+        )
+        .order_by(PendingTransaction.id.asc())
+        .limit(1)
+    )
+    if anchor_hit is not None:
+        ignored_row = PendingTransaction(
+            user_id=user_id,
+            ledger_id=ledger_id,
+            source=payload.source,
+            external_id=payload.external_id,
+            fingerprint=fingerprint,
+            status="ignored",
+            type=parsed.type,
+            amount_cents=parsed.amount_cents,
+            occurred_at=parsed.occurred_at,
+            card_last4=parsed.card_last4,
+            matched_account_id=matched_account_id,
+            suggested_category_id=None,
+            merchant=parsed.merchant,
+            raw_subject=payload.raw_subject[:255],
+            raw_excerpt=payload.raw_text[:500],
+            merged_into_id=anchor_hit.id,
+            classification_source="rule",
+            classification_confidence=10000,
+            classification_reason="已匹配为本人内部互转/理财划转，自动忽略",
+        )
+        db.add(ignored_row)
+        raced = await _commit_or_return_existing(db, user_id, payload.source, payload.external_id)
+        if raced is not None:
+            return await _to_pending_out(db, raced), "skipped"
+        await db.refresh(ignored_row)
+        log_event(
+            "pending",
+            "ingest",
+            outcome="ignored_by_self_transfer_anchor",
+            source=payload.source,
+            external_id=payload.external_id,
+            amount_cents=parsed.amount_cents,
+            anchor_id=anchor_hit.id,
+        )
+        return await _to_pending_out(db, ignored_row), "skipped"
+
+    # 0b. Cross-account opposite-direction offset in ±5 min (e.g. CCB out + ICBC/CMB in)
+    opposite_type = "income" if parsed.type == "expense" else "expense"
+    opposite_pending = await db.scalar(
+        select(PendingTransaction)
+        .where(
+            PendingTransaction.user_id == user_id,
+            PendingTransaction.status == "pending",
+            PendingTransaction.type == opposite_type,
+            PendingTransaction.amount_cents == parsed.amount_cents,
+            PendingTransaction.occurred_at >= window_start,
+            PendingTransaction.occurred_at <= window_end,
+        )
+        .order_by(PendingTransaction.id.asc())
+        .limit(1)
+    )
+    if opposite_pending is not None and (
+        opposite_pending.card_last4 != parsed.card_last4
+        or opposite_pending.source != payload.source
+        or payload.source == "email_imap"
+        or opposite_pending.source == "email_imap"
+    ):
+        opposite_pending.status = "ignored"
+        opposite_pending.classification_reason = "同金额跨账户反向互转，自动抵消忽略"
+        ignored_row = PendingTransaction(
+            user_id=user_id,
+            ledger_id=ledger_id,
+            source=payload.source,
+            external_id=payload.external_id,
+            fingerprint=fingerprint,
+            status="ignored",
+            type=parsed.type,
+            amount_cents=parsed.amount_cents,
+            occurred_at=parsed.occurred_at,
+            card_last4=parsed.card_last4,
+            matched_account_id=matched_account_id,
+            suggested_category_id=None,
+            merchant=parsed.merchant,
+            raw_subject=payload.raw_subject[:255],
+            raw_excerpt=payload.raw_text[:500],
+            merged_into_id=opposite_pending.id,
+            classification_source="rule",
+            classification_confidence=10000,
+            classification_reason="同金额跨账户反向互转，自动抵消忽略",
+        )
+        db.add(ignored_row)
+        raced = await _commit_or_return_existing(db, user_id, payload.source, payload.external_id)
+        if raced is not None:
+            return await _to_pending_out(db, raced), "skipped"
+        await db.refresh(ignored_row)
+        log_event(
+            "pending",
+            "ingest",
+            outcome="ignored_by_opposite_offset",
+            source=payload.source,
+            external_id=payload.external_id,
+            amount_cents=parsed.amount_cents,
+            opposite_id=opposite_pending.id,
+        )
+        return await _to_pending_out(db, ignored_row), "skipped"
 
     # 1. Check if already recorded as a confirmed/manual Transaction in ±5 min (skip LLM!)
     existing_tx_id = await db.scalar(

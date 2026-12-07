@@ -20,14 +20,14 @@ import java.util.regex.Pattern;
  */
 public class PaymentAccessibilityService extends AccessibilityService {
     private static final List<String> RECEIPT_MARKERS = Arrays.asList(
-        "支付成功", "付款成功", "向商家付款", "交易成功", "扣款成功", "付款完成"
+        "支付成功", "付款成功", "向商家付款", "交易成功", "扣款成功", "付款完成", "转账成功"
     );
     private static final List<String> IGNORE_MARKERS = Arrays.asList(
         "输入支付密码", "立即支付", "确认付款", "付款码", "扫一扫",
         "昨日", "昨天", "上周", "上月", "账单汇总", "消费汇总"
     );
     private static final Pattern YEN_AMOUNT_RE = Pattern.compile("(?:¥|￥)\\s*(\\d+(?:\\.\\d{1,2})?)");
-    private static final Pattern YUAN_AMOUNT_RE = Pattern.compile("(\\d+\\.\\d{2})\\s*元");
+    private static final Pattern YUAN_AMOUNT_RE = Pattern.compile("(\\d+(?:\\.\\d{1,2})?)\\s*元");
 
     private final Map<String, Long> recentDedup = new ConcurrentHashMap<>();
 
@@ -37,7 +37,9 @@ public class PaymentAccessibilityService extends AccessibilityService {
             return;
         }
         String pkg = event.getPackageName().toString();
-        if (!"com.tencent.mm".equals(pkg) && !"com.eg.android.AlipayGphone".equals(pkg)) {
+        if (!"com.tencent.mm".equals(pkg)
+            && !"com.eg.android.AlipayGphone".equals(pkg)
+            && !"com.chinamworld.main".equals(pkg)) {
             return;
         }
 
@@ -76,10 +78,22 @@ public class PaymentAccessibilityService extends AccessibilityService {
         }
         recentDedup.put(dedupKey, nowMs);
 
-        String sourceApp = "com.tencent.mm".equals(pkg) ? "wechat" : "alipay";
-        String rawTitle = "wechat".equals(sourceApp) ? "微信支付成功页" : "支付宝付款成功页";
+        String sourceApp = "wechat";
+        String rawTitle = "微信支付成功页";
+        String rawPrefix = "已支付 ";
+        String extTag = "wechat";
+        if ("com.eg.android.AlipayGphone".equals(pkg)) {
+            sourceApp = "alipay";
+            rawTitle = "支付宝付款成功页";
+            extTag = "alipay";
+        } else if ("com.chinamworld.main".equals(pkg)) {
+            sourceApp = "bank";
+            rawTitle = "建行转账成功页";
+            rawPrefix = "转账成功 ";
+            extTag = "ccb";
+        }
         String summary = joined.length() > 1200 ? joined.substring(0, 1200) : joined;
-        String externalId = "a11y:" + sourceApp + ":" + (nowMs / 30_000L) + ":" + amount;
+        String externalId = "a11y:" + extTag + ":" + (nowMs / 30_000L) + ":" + amount;
 
         AppFileLogger.log(this, "A11Y", "capture source=" + sourceApp + " amount=" + amount + " ext=" + externalId + " len=" + joined.length());
 
@@ -88,7 +102,7 @@ public class PaymentAccessibilityService extends AccessibilityService {
             obj.put("externalId", externalId);
             obj.put("sourceApp", sourceApp);
             obj.put("rawTitle", rawTitle);
-            obj.put("rawText", "已支付 " + amount + " 元\n" + summary);
+            obj.put("rawText", rawPrefix + amount + " 元\n" + summary);
             obj.put("capturedAt", BackendSyncHelper.toIsoUtc(nowMs));
 
             PaymentCaptureStore.enqueueEvent(this, obj);

@@ -569,3 +569,194 @@ async def test_self_transfer_bonus_income_and_reimbursed_cross_channel_dedup(
     # Should stay auto-merged against the confirmed import rather than adding a new pending row
     pend_list = (await async_client.get("/api/v1/pending?status=pending", headers=headers)).json()
     assert pend_list["pending_count"] == 0
+
+
+async def test_internal_transfer_cmb_treasures_and_ccb_a11y(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CMB three-treasures two-way transfers and CCB self-transfer pages yield transfer anchors."""
+    from app.services import email_parser
+
+    monkeypatch.setattr(settings, "OWNER_REAL_NAME", "胡吉涵")
+    monkeypatch.setattr(settings, "LLM_API_KEY", "")
+
+    # 1. CMB three treasures (in / out / redeem / maturity) -> parse_candidate=None, signal=transfer
+    treasure_samples = [
+        (
+            "一卡通账户变动通知",
+            "您尾号0453的账户于12月07日发起朝朝宝转入，交易金额：人民币6.33元。",
+        ),
+        (
+            "一卡通账户变动通知",
+            "您尾号0453的账户于12月07日发起朝朝宝转出，交易金额：人民币500.00元。",
+        ),
+        ("一卡通账户变动通知", "您的账户0453朝朝宝快速赎回到账人民币200.00元。"),
+        ("招商银行通知", "您尾号0453账户周周宝申购人民币1000.00元。"),
+        ("招商银行通知", "您尾号0453账户周周宝赎回人民币1000.00元。"),
+        ("招商银行通知", "您尾号0453账户多月宝申购人民币2000.00元。"),
+        ("招商银行通知", "您尾号0453账户多月宝到期兑付人民币2015.40元。"),
+    ]
+    for subj, body in treasure_samples:
+        assert await email_parser.parse_candidate(subj, body) is None
+        sig = email_parser.extract_internal_transfer_signal(subj, body)
+        assert sig is not None
+        assert sig.type == "transfer"
+        assert sig.amount_cents > 0
+
+    # 2. CCB accessibility receipt matching owner name -> transfer anchor (6.33 -> 633 cents)
+    ccb_self_text = (
+        "转账成功 6.33 元\n"
+        "完成\n转账成功\n预计10秒内到账，实际时间取决于收款银行。\n"
+        "转账金额\n6.33元\n收款账户\n胡吉涵 6214***0453"
+    )
+    assert await email_parser.parse_candidate("建行转账成功页", ccb_self_text) is None
+    sig_name = email_parser.extract_internal_transfer_signal("建行转账成功页", ccb_self_text)
+    assert sig_name is not None
+    assert sig_name.type == "transfer"
+    assert sig_name.amount_cents == 633
+
+    # 3. Even if OWNER_REAL_NAME is unset, matching owned_card_last4s still detects self transfer
+    monkeypatch.setattr(settings, "OWNER_REAL_NAME", "")
+    assert (
+        await email_parser.parse_candidate(
+            "建行转账成功页", ccb_self_text, owned_card_last4s={"0453", "2665"}
+        )
+        is None
+    )
+    sig_card = email_parser.extract_internal_transfer_signal(
+        "建行转账成功页", ccb_self_text, owned_card_last4s={"0453", "2665"}
+    )
+    assert sig_card is not None
+    assert sig_card.type == "transfer"
+    assert sig_card.amount_cents == 633
+
+    # 4. Transfer to someone else (neither owner name nor owned card) stays a normal expense
+    monkeypatch.setattr(settings, "OWNER_REAL_NAME", "胡吉涵")
+    ccb_other_text = (
+        "转账成功 88.00 元\n转账成功\n转账金额\n88.00元\n收款账户\n张三 6222***9999"
+    )
+    assert (
+        email_parser.extract_internal_transfer_signal(
+            "建行转账成功页", ccb_other_text, owned_card_last4s={"0453", "2665"}
+        )
+        is None
+    )
+    parsed_other = await email_parser.parse_candidate(
+        "建行转账成功页", ccb_other_text, owned_card_last4s={"0453", "2665"}
+    )
+    assert parsed_other is not None
+    assert parsed_other.type == "expense"
+    assert parsed_other.amount_cents == 8800
+
+
+@pytest.mark.asyncio
+async def test_treasury_auto_transfer_updates_balances_idempotently(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CMB 朝朝宝 transfer-in/out auto-books a transfer tx and updates balances idempotently."""
+    from datetime import datetime
+
+    from sqlalchemy import select
+
+    from app.core.constants import SHANGHAI_TZ
+    from app.models.account import Account
+    from app.models.ledger import Ledger
+    from app.models.transaction import Transaction
+    from app.schemas.pending import PendingIngestRequest
+    from app.services.pending_service import ingest_candidate
+
+    monkeypatch.setattr(settings, "LLM_API_KEY", "")
+
+    user = User(username="treasury_u", password_hash="hashed", display_name="TU")
+    db_session.add(user)
+    await db_session.flush()
+    ledger = Ledger(owner_id=user.id, name="默认账本", is_default=True)
+    db_session.add(ledger)
+    bank = Account(
+        user_id=user.id,
+        name="储蓄卡",
+        type="bank",
+        card_last4="0453",
+        balance_cents=10000,
+    )
+    zhao = Account(
+        user_id=user.id,
+        name="朝朝宝",
+        type="other",
+        balance_cents=248816,
+    )
+    db_session.add_all([bank, zhao])
+    await db_session.commit()
+
+    ts_in = datetime(2026, 12, 7, 16, 30, tzinfo=SHANGHAI_TZ)
+    out_in, action_in = await ingest_candidate(
+        db_session,
+        user.id,
+        PendingIngestRequest(
+            source="email_imap",
+            external_id="mail-zhao-in-1",
+            raw_subject="一卡通账户变动通知",
+            raw_text="您尾号0453的账户于12月07日发起朝朝宝转入，交易金额：人民币6.33元。",
+            occurred_at=ts_in,
+        ),
+    )
+    assert action_in == "skipped"
+    assert out_in.status == "ignored"
+    assert out_in.confirmed_tx_id is not None
+
+    await db_session.refresh(bank)
+    await db_session.refresh(zhao)
+    assert bank.balance_cents == 10000 - 633
+    assert zhao.balance_cents == 248816 + 633
+
+    # Duplicate notification within +-5 min must NOT create another transfer
+    out_dup, action_dup = await ingest_candidate(
+        db_session,
+        user.id,
+        PendingIngestRequest(
+            source="android_notify",
+            external_id="a11y-zhao-in-dup",
+            raw_subject="招商银行",
+            raw_text="尾号0453 朝朝宝转入 6.33元",
+            occurred_at=ts_in,
+        ),
+    )
+    assert action_dup == "skipped"
+    assert out_dup.confirmed_tx_id == out_in.confirmed_tx_id
+
+    await db_session.refresh(bank)
+    await db_session.refresh(zhao)
+    assert bank.balance_cents == 10000 - 633
+    assert zhao.balance_cents == 248816 + 633
+
+    # Fast redeem out: 朝朝宝 -200, 储蓄卡 +200
+    ts_out = datetime(2026, 12, 7, 17, 0, tzinfo=SHANGHAI_TZ)
+    out_redeem, action_redeem = await ingest_candidate(
+        db_session,
+        user.id,
+        PendingIngestRequest(
+            source="email_imap",
+            external_id="mail-zhao-out-1",
+            raw_subject="一卡通账户变动通知",
+            raw_text="您的账户0453朝朝宝快速赎回到账人民币2.00元。",
+            occurred_at=ts_out,
+        ),
+    )
+    assert action_redeem == "skipped"
+    assert out_redeem.confirmed_tx_id is not None
+
+    await db_session.refresh(bank)
+    await db_session.refresh(zhao)
+    assert bank.balance_cents == 10000 - 633 + 200
+    assert zhao.balance_cents == 248816 + 633 - 200
+
+    tx_count = (
+        await db_session.scalars(
+            select(Transaction).where(
+                Transaction.user_id == user.id,
+                Transaction.type == "transfer",
+            )
+        )
+    ).all()
+    assert len(tx_count) == 2

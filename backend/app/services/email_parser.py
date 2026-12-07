@@ -89,15 +89,53 @@ _SELF_TRANSFER_MARKERS = (
     "转账汇款",
     "跨行转出",
     "跨行转入",
+    "转账成功",
+    "收款账户",
+    "建行转账成功页",
 )
+_TREASURY_TRANSFER_KEYWORDS = (
+    "朝朝宝转入",
+    "朝朝宝转出",
+    "朝朝宝赎回",
+    "朝朝宝快速赎回",
+    "周周宝转入",
+    "周周宝转出",
+    "周周宝申购",
+    "周周宝赎回",
+    "周周宝到期",
+    "多月宝转入",
+    "多月宝转出",
+    "多月宝申购",
+    "多月宝赎回",
+    "多月宝到期",
+    "基金赎回",
+    "理财赎回",
+    "理财到期",
+)
+_TREASURY_PRODUCTS = ("朝朝宝", "多月宝", "周周宝")
+_TREASURY_IN_VERBS = ("转入", "申购")
+_TREASURY_OUT_VERBS = ("转出", "快速赎回", "赎回", "到期")
+
+
+def detect_treasury_transfer(raw_subject: str, raw_text: str) -> tuple[str, str] | None:
+    """Return (product_name, 'in' | 'out') when text describes a CMB treasury transfer."""
+    combined = f"{raw_subject}\n{raw_text}"
+    for product in _TREASURY_PRODUCTS:
+        if product not in combined:
+            continue
+        for verb in _TREASURY_IN_VERBS:
+            if f"{product}{verb}" in combined:
+                return product, "in"
+        for verb in _TREASURY_OUT_VERBS:
+            if f"{product}{verb}" in combined:
+                return product, "out"
+    return None
 _INVEST_EXCLUDE_KEYWORDS = (
     "基金申购",
     "基金定投",
     "定投扣款",
     "基金买入",
-    "朝朝宝转入",
-    "周周宝申购",
-    "多月宝申购",
+    *_TREASURY_TRANSFER_KEYWORDS,
     "理财产品认购",
     "理财申购",
     "申购确认",
@@ -248,13 +286,52 @@ def normalize_merchant(raw: str) -> str:
     return cleaned[:128]
 
 
-def _is_self_transfer(combined: str) -> bool:
-    owner_name = settings.OWNER_REAL_NAME.strip()
-    if not owner_name:
-        return False
+def _is_self_transfer(
+    combined: str,
+    owned_card_last4s: set[str] | None = None,
+) -> bool:
     if not any(marker in combined for marker in _SELF_TRANSFER_MARKERS):
         return False
-    return bool(re.search(rf"(?:收款人|付方|付款人)[：:\s]*{re.escape(owner_name)}", combined))
+    owner_name = settings.OWNER_REAL_NAME.strip()
+    if owner_name and re.search(
+        rf"(?:收款人|收款账户|付方|付款人)[：:\s]*{re.escape(owner_name)}",
+        combined,
+    ):
+        return True
+    if owned_card_last4s:
+        m = re.search(r"收款账户[\s\S]{0,40}?\*{2,}(\d{4})", combined)
+        if m and m.group(1) in owned_card_last4s:
+            return True
+    return False
+
+
+def extract_internal_transfer_signal(
+    raw_subject: str,
+    raw_text: str,
+    fallback_occurred_at: datetime | None = None,
+    *,
+    owned_card_last4s: set[str] | None = None,
+) -> ParsedCandidate | None:
+    """Detect CMB treasury/fund/self-card internal transfers and return a transfer anchor."""
+    combined = f"{raw_subject}\n{raw_text}"
+    is_internal = (
+        any(kw in combined for kw in _TREASURY_TRANSFER_KEYWORDS)
+        or any(kw in combined for kw in _INTERNAL_TRANSFER_EXCLUDE_KEYWORDS)
+        or _is_self_transfer(combined, owned_card_last4s)
+    )
+    if not is_internal:
+        return None
+    parsed = parse_by_regex(raw_subject, raw_text, fallback_occurred_at)
+    if parsed is None:
+        return None
+    return ParsedCandidate(
+        type="transfer",
+        amount_cents=parsed.amount_cents,
+        occurred_at=parsed.occurred_at,
+        card_last4=parsed.card_last4,
+        merchant=parsed.merchant,
+        suggested_category_name="",
+    )
 
 
 def is_generic_merchant(name: str) -> bool:
@@ -482,13 +559,14 @@ async def parse_candidate(
     fallback_occurred_at: datetime | None = None,
     *,
     prefer_llm: bool = False,
+    owned_card_last4s: set[str] | None = None,
 ) -> ParsedCandidate | None:
     combined = f"{raw_subject} {raw_text}"
     if (
         any(kw in combined for kw in _RECAP_EXCLUDE_KEYWORDS)
         or any(kw in combined for kw in _INVEST_EXCLUDE_KEYWORDS)
         or any(kw in combined for kw in _INTERNAL_TRANSFER_EXCLUDE_KEYWORDS)
-        or _is_self_transfer(combined)
+        or _is_self_transfer(combined, owned_card_last4s)
     ):
         log_event(
             "parser",
