@@ -449,3 +449,122 @@ async def test_module_d_self_transfer_and_readable_ai_delete(
     assert "微信零钱" in detail
     assert "¥59.00" in detail
     assert f"#{tx.id}" not in detail
+
+
+@pytest.mark.asyncio
+async def test_dividend_reinvestment_and_ai_1500_cutoff_and_fees(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    """Dividend FHSP adds reinvested shares; AI 15:00 cutoff rolls trade_date; AI sets fees."""
+    user = User(username="div_cut_u", password_hash="hashed", display_name="DC")
+    db_session.add(user)
+    await db_session.flush()
+    await seed_default_invest_portfolio(db_session, user.id)
+
+    bond = await db_session.scalar(
+        select(InvestFund).where(InvestFund.user_id == user.id, InvestFund.fund_code == "005623")
+    )
+    assert bond is not None
+    db_session.add(
+        InvestLot(
+            user_id=user.id,
+            fund_id=bond.id,
+            source="CALIBRATION",
+            trade_date=date(2026, 12, 1),
+            confirm_date=date(2026, 12, 2),
+            amount_cents=10000,
+            shares_1e2=10000,
+            remaining_shares_1e2=10000,
+            nav_1e4=10000,
+            status="CONFIRMED",
+        )
+    )
+    await db_session.commit()
+
+    # 1. Dividend reinvestment via FHSP -> 100.00 shares * 0.05 = 5.00 / 1.0000 = +5.00 shares
+    class _DivFetcher(NavFetcher):
+        async def fetch_recent(self, fund_code: str, page_size: int = 10) -> list[NavRecord]:
+            if fund_code == "005623":
+                return [
+                    NavRecord(
+                        fund_code="005623",
+                        nav_date=date(2026, 12, 4),
+                        nav_1e4=10000,
+                        dividend_per_share_1e4=500,
+                    )
+                ]
+            return []
+
+    await sync_active_fund_navs(db_session, fetcher=_DivFetcher())
+    await sync_active_fund_navs(db_session, fetcher=_DivFetcher())  # idempotent repeat
+    lots_after_div = (
+        await db_session.scalars(
+            select(InvestLot)
+            .where(InvestLot.fund_id == bond.id)
+            .order_by(InvestLot.id.asc())
+        )
+    ).all()
+    assert len(lots_after_div) == 2
+    assert lots_after_div[1].amount_cents == 0
+    assert lots_after_div[1].shares_1e2 == 500
+
+    # 2. AI update_fund fees & create_manual_fund_trade before/after 15:00
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+    exec_resp = await async_client.post(
+        "/api/v1/ai-actions/execute",
+        headers=headers,
+        json={
+            "actions": [
+                {
+                    "action_type": "update_fund",
+                    "summary": "设置农发债申购费0.08%、年管理费0.25%",
+                    "risk_level": "normal",
+                    "params": {
+                        "fund_name": "广发中债1-3年农发债A",
+                        "buy_fee_bp": 8,
+                        "annual_fee_bp": 25,
+                    },
+                },
+                {
+                    "action_type": "create_manual_fund_trade",
+                    "summary": "14:30买入广发中债1-3年农发债A 100元",
+                    "risk_level": "normal",
+                    "params": {
+                        "fund_name": "广发中债1-3年农发债A",
+                        "action": "BUY",
+                        "amount_cents": 10000,
+                        "order_time": "2026-12-07T14:30:00+08:00",
+                    },
+                },
+                {
+                    "action_type": "create_manual_fund_trade",
+                    "summary": "周五15:05买入广发中债1-3年农发债A 100元",
+                    "risk_level": "normal",
+                    "params": {
+                        "fund_name": "广发中债1-3年农发债A",
+                        "action": "BUY",
+                        "amount_cents": 10000,
+                        "order_time": "2026-12-11T15:05:00+08:00",
+                    },
+                },
+            ]
+        },
+    )
+    assert exec_resp.status_code == 200
+    assert exec_resp.json()["executed_count"] == 3
+
+    await db_session.refresh(bond)
+    assert bond.buy_fee_bp == 8
+    assert bond.annual_fee_bp == 25
+
+    manual_lots = (
+        await db_session.scalars(
+            select(InvestLot)
+            .where(InvestLot.fund_id == bond.id, InvestLot.source == "MANUAL")
+            .order_by(InvestLot.id.asc())
+        )
+    ).all()
+    assert len(manual_lots) == 2
+    assert manual_lots[0].trade_date == date(2026, 12, 7)
+    assert manual_lots[1].trade_date == date(2026, 12, 14)  # Fri >15:00 rolls to Monday

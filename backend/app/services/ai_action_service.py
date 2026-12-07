@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -18,7 +18,13 @@ from app.core.constants import MAX_AMOUNT_CENTS, SHANGHAI_TZ
 from app.core.logging_config import log_event
 from app.models.account import Account
 from app.models.category import Category
-from app.models.invest import InvestDcaSchedule, InvestFund, InvestStrategyRule
+from app.models.invest import (
+    InvestDcaSchedule,
+    InvestFund,
+    InvestGroup,
+    InvestLot,
+    InvestStrategyRule,
+)
 from app.models.pending_transaction import PendingTransaction
 from app.models.transaction import Transaction
 from app.schemas.ai_actions import (
@@ -32,6 +38,8 @@ from app.schemas.budget import BudgetAlertOut
 from app.schemas.invest import ReconcileCommitItem
 from app.schemas.transaction import OffsetReimbursementRequest, TransactionCreate
 from app.services import transaction_service
+from app.services.invest.calendar import next_qdii_us_trading_day, next_trading_day
+from app.services.invest.dca_sync import _is_us_qdii_fund
 from app.services.invest.reconcile import commit_reconcile, resolve_or_create_fund
 from app.services.invest.seed import seed_default_invest_portfolio
 
@@ -54,7 +62,39 @@ _VALID_ACTIONS = {
     "upsert_strategy_rule",
     "delete_strategy_rule",
     "offset_reimbursement",
+    "create_manual_fund_trade",
 }
+
+
+async def _resolve_action_fund(
+    db: AsyncSession,
+    user_id: int,
+    p: dict[str, Any],
+    *,
+    auto_create: bool = False,
+) -> InvestFund | None:
+    fund_id_raw = p.get("fund_id")
+    if fund_id_raw is not None:
+        fund = await db.scalar(
+            select(InvestFund).where(
+                InvestFund.id == int(fund_id_raw),
+                InvestFund.user_id == user_id,
+            )
+        )
+        if fund is not None:
+            return fund
+    fname_hint = str(p.get("fund_name") or p.get("match_keyword") or "").strip()
+    fcode_hint = str(p.get("fund_code") or "").strip() or None
+    if fname_hint or fcode_hint:
+        fund, _ = await resolve_or_create_fund(
+            db,
+            user_id,
+            fund_code=fcode_hint,
+            fund_name=fname_hint or fcode_hint,
+            auto_create=auto_create,
+        )
+        return fund
+    return None
 
 
 async def parse_natural_language_actions(
@@ -189,9 +229,14 @@ async def parse_natural_language_actions(
         '"amount_cents":正整数分,"account_id":整数,"target_account_id":整数或null,'
         '"category_id":整数或null,"occurred_at":"ISO8601时间或null","note":"商户或备注"}\n'
         '2. "delete_fund": {"fund_id":整数} (risk_level 必须为 danger)\n'
-        '3. "update_fund": {"fund_id":整数,"status":"ACTIVE"|"LEGACY_HOLD"|null,'
-        '"daily_purchase_limit_cents":正整数分或null,"clear_limit":布尔值}\n'
-        '4. "adjust_fund_holding": {"fund_id":整数,"actual_shares_1e2":份额乘100整数或null,'
+        '3. "update_fund": {"fund_id":整数或null,"fund_name":"基金名称(可替代fund_id)",'
+        '"status":"ACTIVE"|"LEGACY_HOLD"|null,'
+        '"daily_purchase_limit_cents":正整数分或null,"clear_limit":布尔值,'
+        '"buy_fee_bp":申购费率基点(如0.12%填12, 0.10%填10)或null,'
+        '"annual_fee_bp":年管理费+托管费基点(如0.50%填50)或null,'
+        '"free_redemption_days":免赎回费持有天数或null,"settle_days":确认天数或null}\n'
+        '4. "adjust_fund_holding": {"fund_id":整数或null,"fund_name":"基金名称",'
+        '"actual_shares_1e2":份额乘100整数或null,'
         '"actual_value_cents":金额乘100整数或null,"actual_cost_cents":成本乘100整数或null}\n'
         '5. "upsert_dca_schedule": {"fund_id":整数或null,'
         '"fund_name":"基金名称(若funds里没有也可填，将自动建档)",'
@@ -214,7 +259,10 @@ async def parse_natural_language_actions(
         '11. "clear_transactions": {"year_month":"YYYY-MM"或null,'
         '"include_pending":true} '
         "(批量清空指定月份或全部收支记录并同步恢复/归零余额；year_month=null "
-        "表示清空全部，include_pending 始终为 true，risk_level 必须为 danger)\n\n"
+        "表示清空全部，include_pending 始终为 true，risk_level 必须为 danger)\n"
+        '12. "create_manual_fund_trade": {"fund_id":整数或null,"fund_name":"基金名称",'
+        '"action":"BUY"|"SELL","amount_cents":正整数分,"order_time":"ISO8601时间或null"} '
+        "(记录临时手动买入或赎回基金，系统自动按15:00前后与休市日历推算净值确认日)\n\n"
         "注意：\n"
         "- 金额在 params 中一律换算成整数分（例如 18.5 元 -> 1850，100 元 -> 10000）。\n"
         "- 但在给用户看的 reply 和 summary 中严禁出现数据库 ID（如 ID 51、#51）"
@@ -412,13 +460,7 @@ async def execute_ai_actions(
                     ok, detail = True, f"已删除基金「{name}」"
 
             elif action.action_type == "update_fund":
-                fund_id = int(p.get("fund_id") or 0)
-                fund = await db.scalar(
-                    select(InvestFund).where(
-                        InvestFund.id == fund_id,
-                        InvestFund.user_id == user_id,
-                    )
-                )
+                fund = await _resolve_action_fund(db, user_id, p, auto_create=False)
                 if fund is None:
                     detail = "未找到该基金"
                 else:
@@ -430,61 +472,107 @@ async def execute_ai_actions(
                         fund.daily_purchase_limit_cents = max(
                             100, int(p["daily_purchase_limit_cents"])
                         )
+                    if p.get("buy_fee_bp") is not None:
+                        fund.buy_fee_bp = max(0, min(500, int(p["buy_fee_bp"])))
+                    if p.get("annual_fee_bp") is not None:
+                        fund.annual_fee_bp = max(0, min(500, int(p["annual_fee_bp"])))
+                    if p.get("free_redemption_days") is not None:
+                        fund.free_redemption_days = max(0, int(p["free_redemption_days"]))
+                    if p.get("settle_days") is not None:
+                        fund.settle_days = max(0, int(p["settle_days"]))
                     await db.commit()
                     ok, detail = True, f"已更新「{fund.fund_name}」参数"
 
             elif action.action_type == "adjust_fund_holding":
-                fund_id = int(p.get("fund_id") or 0)
-                shares_1e2 = (
-                    max(0, int(p["actual_shares_1e2"]))
-                    if p.get("actual_shares_1e2") is not None
-                    else None
-                )
-                val_cents = (
-                    max(0, int(p["actual_value_cents"]))
-                    if p.get("actual_value_cents") is not None
-                    else None
-                )
-                cost_cents = (
-                    max(0, int(p["actual_cost_cents"]))
-                    if p.get("actual_cost_cents") is not None
-                    else None
-                )
-                adj = await commit_reconcile(
-                    db,
-                    user_id,
-                    [
-                        ReconcileCommitItem(
-                            fund_id=fund_id,
-                            actual_shares_1e2=shares_1e2,
-                            actual_value_cents=val_cents,
-                            actual_cost_cents=cost_cents,
-                        )
-                    ],
-                )
-                ok, detail = True, f"持仓校准已写入（变更 {adj} 项）"
+                fund = await _resolve_action_fund(db, user_id, p, auto_create=True)
+                if fund is None:
+                    detail = "未找到对应基金"
+                else:
+                    shares_1e2 = (
+                        max(0, int(p["actual_shares_1e2"]))
+                        if p.get("actual_shares_1e2") is not None
+                        else None
+                    )
+                    val_cents = (
+                        max(0, int(p["actual_value_cents"]))
+                        if p.get("actual_value_cents") is not None
+                        else None
+                    )
+                    cost_cents = (
+                        max(0, int(p["actual_cost_cents"]))
+                        if p.get("actual_cost_cents") is not None
+                        else None
+                    )
+                    adj = await commit_reconcile(
+                        db,
+                        user_id,
+                        [
+                            ReconcileCommitItem(
+                                fund_id=fund.id,
+                                actual_shares_1e2=shares_1e2,
+                                actual_value_cents=val_cents,
+                                actual_cost_cents=cost_cents,
+                            )
+                        ],
+                    )
+                    ok, detail = True, f"「{fund.fund_name}」持仓校准已写入（变更 {adj} 项）"
 
-            elif action.action_type == "upsert_dca_schedule":
-                fund_id_raw = p.get("fund_id")
-                fund = None
-                if fund_id_raw is not None:
-                    fund = await db.scalar(
-                        select(InvestFund).where(
-                            InvestFund.id == int(fund_id_raw),
-                            InvestFund.user_id == user_id,
+            elif action.action_type == "create_manual_fund_trade":
+                fund = await _resolve_action_fund(db, user_id, p, auto_create=True)
+                if fund is None:
+                    detail = "未找到对应基金"
+                else:
+                    act = "SELL" if str(p.get("action") or "").upper() == "SELL" else "BUY"
+                    amt_cents = max(100, min(MAX_AMOUNT_CENTS, int(p.get("amount_cents") or 10000)))
+                    raw_ot = p.get("order_time")
+                    if raw_ot:
+                        dt_parsed = datetime.fromisoformat(str(raw_ot))
+                        order_dt = (
+                            dt_parsed.replace(tzinfo=SHANGHAI_TZ)
+                            if dt_parsed.tzinfo is None
+                            else dt_parsed.astimezone(SHANGHAI_TZ)
+                        )
+                    else:
+                        order_dt = datetime.now(SHANGHAI_TZ)
+                    after_cutoff = (order_dt.hour, order_dt.minute) >= (15, 0)
+                    base_d = (
+                        order_dt.date() + timedelta(days=1) if after_cutoff else order_dt.date()
+                    )
+                    group_code = None
+                    if fund.group_id is not None:
+                        group_code = await db.scalar(
+                            select(InvestGroup.code).where(InvestGroup.id == fund.group_id)
+                        )
+                    is_us = _is_us_qdii_fund(fund, group_code)
+                    trade_d = (
+                        next_qdii_us_trading_day(base_d) if is_us else next_trading_day(base_d)
+                    )
+                    confirm_est = trade_d + timedelta(days=fund.settle_days)
+                    db.add(
+                        InvestLot(
+                            user_id=user_id,
+                            fund_id=fund.id,
+                            source="MANUAL",
+                            trade_date=trade_d,
+                            amount_cents=amt_cents,
+                            shares_1e2=0,
+                            remaining_shares_1e2=0,
+                            nav_1e4=None,
+                            status="PENDING_BUY" if act == "BUY" else "PENDING_SELL",
                         )
                     )
-                if fund is None:
-                    fname_hint = str(p.get("fund_name") or p.get("match_keyword") or "").strip()
-                    fcode_hint = str(p.get("fund_code") or "").strip() or None
-                    if fname_hint or fcode_hint:
-                        fund, _ = await resolve_or_create_fund(
-                            db,
-                            user_id,
-                            fund_code=fcode_hint,
-                            fund_name=fname_hint or fcode_hint,
-                            auto_create=True,
-                        )
+                    await db.commit()
+                    cutoff_label = "15:00后顺延" if after_cutoff else "15:00前当日"
+                    act_label = "买入" if act == "BUY" else "赎回"
+                    ok = True
+                    detail = (
+                        f"已记入「{fund.fund_name}」{act_label} ¥{amt_cents / 100:.2f}"
+                        f"（{cutoff_label}，按 {trade_d.isoformat()} 净值确认，"
+                        f"预计 {confirm_est.isoformat()} 确认份额）"
+                    )
+
+            elif action.action_type == "upsert_dca_schedule":
+                fund = await _resolve_action_fund(db, user_id, p, auto_create=True)
                 if fund is None:
                     detail = "未找到对应定投基金"
                 else:

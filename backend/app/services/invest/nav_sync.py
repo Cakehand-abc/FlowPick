@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -17,6 +18,7 @@ from app.core.config import settings
 from app.models.invest import InvestFund, InvestLot, InvestNavHistory
 
 logger = logging.getLogger(__name__)
+_FHSP_RE = re.compile(r"每份派现金\s*([0-9]+(?:\.[0-9]+)?)\s*元")
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +26,7 @@ class NavRecord:
     fund_code: str
     nav_date: date
     nav_1e4: int
+    dividend_per_share_1e4: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,8 +68,20 @@ class NavFetcher:
                 continue
             nav_date = date.fromisoformat(str(fsrq))
             nav_1e4 = int((Decimal(str(dwjz)) * Decimal(10000)).to_integral_value())
+            fhsp_raw = str(item.get("FHSP") or "")
+            div_1e4 = 0
+            m_div = _FHSP_RE.search(fhsp_raw)
+            if m_div:
+                div_1e4 = int((Decimal(m_div.group(1)) * Decimal(10000)).to_integral_value())
             if nav_1e4 > 0:
-                records.append(NavRecord(fund_code=fund_code, nav_date=nav_date, nav_1e4=nav_1e4))
+                records.append(
+                    NavRecord(
+                        fund_code=fund_code,
+                        nav_date=nav_date,
+                        nav_1e4=nav_1e4,
+                        dividend_per_share_1e4=div_1e4,
+                    )
+                )
         return records
 
     async def fetch_latest(self, fund_code: str) -> NavRecord | None:
@@ -96,6 +111,75 @@ async def _upsert_nav_records(
         await db.execute(stmt)
 
 
+async def apply_reinvested_dividends(
+    db: AsyncSession,
+    recs: list[NavRecord],
+) -> int:
+    """Idempotently credit reinvested dividend shares when Eastmoney FHSP reports cash dividend."""
+    div_recs = [r for r in recs if r.dividend_per_share_1e4 > 0 and r.nav_1e4 > 0]
+    if not div_recs:
+        return 0
+    codes = list({r.fund_code for r in div_recs})
+    funds = list(
+        (await db.scalars(select(InvestFund).where(InvestFund.fund_code.in_(codes)))).all()
+    )
+    if not funds:
+        return 0
+    funds_by_code: dict[str, list[InvestFund]] = {}
+    for f in funds:
+        funds_by_code.setdefault(f.fund_code, []).append(f)
+
+    added = 0
+    for rec in div_recs:
+        for f in funds_by_code.get(rec.fund_code, []):
+            existing = await db.scalar(
+                select(InvestLot.id).where(
+                    InvestLot.user_id == f.user_id,
+                    InvestLot.fund_id == f.id,
+                    InvestLot.source == "CALIBRATION",
+                    InvestLot.trade_date == rec.nav_date,
+                    InvestLot.amount_cents == 0,
+                    InvestLot.shares_1e2 > 0,
+                )
+            )
+            if existing is not None:
+                continue
+            lots = (
+                await db.scalars(
+                    select(InvestLot).where(
+                        InvestLot.user_id == f.user_id,
+                        InvestLot.fund_id == f.id,
+                        InvestLot.status == "CONFIRMED",
+                        InvestLot.trade_date < rec.nav_date,
+                        InvestLot.remaining_shares_1e2 > 0,
+                    )
+                )
+            ).all()
+            eligible_shares_1e2 = sum(lt.remaining_shares_1e2 for lt in lots)
+            if eligible_shares_1e2 <= 0:
+                continue
+            div_cents = (eligible_shares_1e2 * rec.dividend_per_share_1e4) // 10000
+            bonus_shares_1e2 = (div_cents * 10000) // rec.nav_1e4
+            if bonus_shares_1e2 <= 0:
+                continue
+            db.add(
+                InvestLot(
+                    user_id=f.user_id,
+                    fund_id=f.id,
+                    source="CALIBRATION",
+                    trade_date=rec.nav_date,
+                    confirm_date=rec.nav_date,
+                    amount_cents=0,
+                    shares_1e2=bonus_shares_1e2,
+                    remaining_shares_1e2=bonus_shares_1e2,
+                    nav_1e4=rec.nav_1e4,
+                    status="CONFIRMED",
+                )
+            )
+            added += 1
+    return added
+
+
 async def sync_single_fund_nav(
     db: AsyncSession,
     fund_code: str,
@@ -110,6 +194,7 @@ async def sync_single_fund_nav(
     if not recs:
         return 0
     await _upsert_nav_records(db, recs, datetime.now(UTC))
+    await apply_reinvested_dividends(db, recs)
     await db.commit()
     return len(recs)
 
@@ -149,13 +234,17 @@ async def sync_active_fund_navs(
     synced = 0
     failed: list[str] = []
 
+    all_recs: list[NavRecord] = []
     for code, recs in results:
         if not recs:
             failed.append(code)
             continue
         await _upsert_nav_records(db, recs, now_utc)
+        all_recs.extend(recs)
         synced += 1
 
+    if all_recs:
+        await apply_reinvested_dividends(db, all_recs)
     if synced > 0:
         await db.commit()
 
