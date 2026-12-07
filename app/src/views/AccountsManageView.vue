@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { showToast } from 'vant'
 
-import { createAccountApi, updateAccountApi } from '@/api/analytics'
+import { calibrateAccountApi, createAccountApi, updateAccountApi } from '@/api/analytics'
 import { fetchAccountsApi, type AccountItem, type AccountType } from '@/api/bookkeeping'
 import { useBookkeepingStore } from '@/stores/bookkeeping'
 import { resolveAccountIcon } from '@/utils/icons'
@@ -20,6 +20,22 @@ const formType = ref<AccountType>('bank')
 const formBalance = ref('0')
 const formCardLast4 = ref('')
 const saving = ref(false)
+
+const showCalibrate = ref(false)
+const calibratingAcc = ref<AccountItem | null>(null)
+const calibrateBalance = ref('')
+const calibrateNote = ref('')
+const calibrating = ref(false)
+
+const calibrateDiffCents = computed(() => {
+  if (!calibratingAcc.value || !calibrateBalance.value.trim()) return null
+  try {
+    const actual = signedYuanToCents(calibrateBalance.value.trim())
+    return actual - calibratingAcc.value.balance_cents
+  } catch {
+    return null
+  }
+})
 
 const accountTypes: { value: AccountType; label: string }[] = [
   { value: 'wechat', label: '微信' },
@@ -112,6 +128,43 @@ async function toggleArchive(acc: AccountItem): Promise<void> {
   }
 }
 
+function openCalibrate(acc: AccountItem): void {
+  calibratingAcc.value = acc
+  calibrateBalance.value = (acc.balance_cents / 100).toFixed(2)
+  calibrateNote.value = ''
+  showCalibrate.value = true
+}
+
+async function handleCalibrate(): Promise<void> {
+  if (!calibratingAcc.value) return
+  let actualCents = 0
+  try {
+    actualCents = signedYuanToCents(calibrateBalance.value.trim())
+  } catch {
+    showToast('实际余额格式无效或超出范围')
+    return
+  }
+  calibrating.value = true
+  try {
+    const res = await calibrateAccountApi(calibratingAcc.value.id, {
+      actual_balance_cents: actualCents,
+      note: calibrateNote.value.trim() || undefined,
+    })
+    showCalibrate.value = false
+    if (res.diff_cents === 0) {
+      showToast('账面与实际一致，无需调整')
+    } else {
+      const sign = res.diff_cents > 0 ? '+' : '-'
+      showToast(`已校准（差额 ${sign}¥${formatCents(Math.abs(res.diff_cents))}）`)
+    }
+    await Promise.all([loadList(), store.loadAccounts(), store.loadTransactions()])
+  } catch {
+    showToast('校准失败，请稍后重试')
+  } finally {
+    calibrating.value = false
+  }
+}
+
 onMounted(() => {
   void loadList()
 })
@@ -139,14 +192,25 @@ onMounted(() => {
           />
         </template>
         <template #right-icon>
-          <van-button
-            size="mini"
-            plain
-            :type="acc.is_archived ? 'primary' : 'warning'"
-            @click.stop="toggleArchive(acc)"
-          >
-            {{ acc.is_archived ? '恢复' : '归档' }}
-          </van-button>
+          <div style="display: flex; gap: 6px; align-items: center">
+            <van-button
+              v-if="!acc.is_archived"
+              size="mini"
+              plain
+              type="primary"
+              @click.stop="openCalibrate(acc)"
+            >
+              校准余额
+            </van-button>
+            <van-button
+              size="mini"
+              plain
+              :type="acc.is_archived ? 'primary' : 'warning'"
+              @click.stop="toggleArchive(acc)"
+            >
+              {{ acc.is_archived ? '恢复' : '归档' }}
+            </van-button>
+          </div>
         </template>
       </van-cell>
     </van-cell-group>
@@ -188,6 +252,42 @@ onMounted(() => {
         <div style="padding: 16px">
           <van-button type="primary" block round :loading="saving" @click="handleSave">
             保存
+          </van-button>
+        </div>
+      </div>
+    </van-popup>
+
+    <van-popup v-model:show="showCalibrate" position="bottom" round>
+      <div class="form-sheet">
+        <div class="form-title">校准余额 · {{ calibratingAcc?.name ?? '' }}</div>
+        <van-cell-group inset>
+          <van-cell
+            title="当前账面余额"
+            :value="`¥ ${formatCents(calibratingAcc?.balance_cents ?? 0)}`"
+          />
+          <van-field
+            v-model="calibrateBalance"
+            label="实际余额(元)"
+            placeholder="如：2501.83"
+          />
+          <van-cell
+            v-if="calibrateDiffCents !== null"
+            title="自动记账差额"
+            :value="
+              calibrateDiffCents === 0
+                ? '¥ 0.00（无变化）'
+                : `${calibrateDiffCents > 0 ? '+' : '-'}¥ ${formatCents(Math.abs(calibrateDiffCents))}（${calibrateDiffCents > 0 ? '理财收益' : '差额扣减'}）`
+            "
+          />
+          <van-field
+            v-model="calibrateNote"
+            label="备注"
+            placeholder="可选，如：12月朝朝宝收益结算"
+          />
+        </van-cell-group>
+        <div style="padding: 16px">
+          <van-button type="primary" block round :loading="calibrating" @click="handleCalibrate">
+            确认校准
           </van-button>
         </div>
       </div>

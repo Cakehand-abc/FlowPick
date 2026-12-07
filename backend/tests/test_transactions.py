@@ -694,3 +694,53 @@ async def test_patch_explicit_null_and_archived_category_edit(
     assert edit_after_arch.status_code == 200
     assert edit_after_arch.json()["amount_cents"] == 1200
     assert edit_after_arch.json()["note"] == "after archive"
+
+
+async def test_calibrate_account_balance_creates_income_or_expense(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    """Calibrating an account balance books the diff as income/expense and updates balance."""
+    headers = await _auth_headers(async_client, db_session)
+
+    zhao = (
+        await async_client.post(
+            "/api/v1/accounts",
+            headers=headers,
+            json={"name": "朝朝宝", "type": "other", "balance_cents": 249449},
+        )
+    ).json()
+
+    # Positive diff -> +734 cents income
+    pos = await async_client.post(
+        f"/api/v1/accounts/{zhao['id']}/calibrate",
+        headers=headers,
+        json={"actual_balance_cents": 250183},
+    )
+    assert pos.status_code == 200
+    pos_body = pos.json()
+    assert pos_body["diff_cents"] == 734
+    assert pos_body["transaction_id"] is not None
+    assert pos_body["account"]["balance_cents"] == 250183
+
+    # Zero diff -> no-op
+    noop = await async_client.post(
+        f"/api/v1/accounts/{zhao['id']}/calibrate",
+        headers=headers,
+        json={"actual_balance_cents": 250183},
+    )
+    assert noop.status_code == 200
+    assert noop.json()["diff_cents"] == 0
+    assert noop.json()["transaction_id"] is None
+
+    # Negative diff -> -183 cents expense
+    neg = await async_client.post(
+        f"/api/v1/accounts/{zhao['id']}/calibrate",
+        headers=headers,
+        json={"actual_balance_cents": 250000, "note": "人工扣减"},
+    )
+    assert neg.status_code == 200
+    neg_body = neg.json()
+    assert neg_body["diff_cents"] == -183
+    assert neg_body["transaction_id"] is not None
+    assert neg_body["account"]["balance_cents"] == 250000

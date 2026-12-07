@@ -39,11 +39,16 @@ const investPnlCents = ref(0)
 const cashBucketsCents = ref(0)
 const investMode = ref('NO_OP')
 const failedDcaCount = ref(0)
-const nextMilestoneLabel = ref('20万')
-const nextMilestonePct = ref('0.0%')
+const nextMilestoneTargetCents = ref(20000000)
 const triggeredRulesCount = ref(0)
 
 const totalNetWorthCents = computed(() => store.totalBalanceCents + investAumCents.value)
+const nextMilestoneLabel = computed(() => `${(nextMilestoneTargetCents.value / 1000000).toFixed(0)}万`)
+const nextMilestonePct = computed(() => {
+  if (nextMilestoneTargetCents.value <= 0) return '0.0%'
+  const pct = Math.min(100, Math.max(0, (totalNetWorthCents.value * 100) / nextMilestoneTargetCents.value))
+  return `${pct.toFixed(1)}%`
+})
 
 const investStatusChip = computed(() => {
   if (failedDcaCount.value > 0) return { text: '定投异常', color: '#ee0a24' }
@@ -67,10 +72,11 @@ async function loadInvestSummary(): Promise<void> {
         annual_return_bp: 720,
         monthly_contribution_cents: 200000,
       })
-      const target = ms.items.find((i) => !i.reached) ?? ms.items[0]
+      const target =
+        ms.items.find((i) => i.target_cents > totalNetWorthCents.value) ??
+        ms.items[ms.items.length - 1]
       if (target) {
-        nextMilestoneLabel.value = `${(target.target_cents / 1000000).toFixed(0)}万`
-        nextMilestonePct.value = `${(target.progress_bp / 100).toFixed(1)}%`
+        nextMilestoneTargetCents.value = target.target_cents
       }
     } catch {
       // keep default milestone display

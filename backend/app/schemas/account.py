@@ -89,3 +89,14 @@ class AccountOut(BaseModel):
 class AccountListResponse(BaseModel):
     total_balance_cents: int
     items: list[AccountOut]
+
+
+class AccountCalibrateRequest(BaseModel):
+    actual_balance_cents: int = Field(ge=-MAX_AMOUNT_CENTS, le=MAX_AMOUNT_CENTS)
+    note: str = Field(default="", max_length=200)
+
+
+class AccountCalibrateResponse(BaseModel):
+    account: AccountOut
+    diff_cents: int
+    transaction_id: int | None = None

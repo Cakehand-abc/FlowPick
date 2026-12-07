@@ -123,6 +123,21 @@ export async function updateAccountApi(
   return data
 }
 
+export async function calibrateAccountApi(
+  accountId: number,
+  payload: {
+    actual_balance_cents: number
+    note?: string
+  },
+): Promise<{ account: AccountItem; diff_cents: number; transaction_id: number | null }> {
+  const { data } = await apiClient.post<{
+    account: AccountItem
+    diff_cents: number
+    transaction_id: number | null
+  }>(`/api/v1/accounts/${accountId}/calibrate`, payload)
+  return data
+}
+
 export async function createCategoryApi(payload: {
   type: CategoryType
   name: string
