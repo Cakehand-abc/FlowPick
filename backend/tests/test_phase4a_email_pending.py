@@ -760,3 +760,116 @@ async def test_treasury_auto_transfer_updates_balances_idempotently(
         )
     ).all()
     assert len(tx_count) == 2
+
+
+@pytest.mark.asyncio
+async def test_merged_real_merchant_reclassifies_even_after_llm_generic(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Generic 交易提醒 classified by LLM must re-classify when real merchant merges in."""
+    from datetime import datetime
+
+    from app.core.constants import SHANGHAI_TZ
+    from app.models.account import Account
+    from app.models.category import Category
+    from app.models.ledger import Ledger
+    from app.schemas.pending import PendingIngestRequest
+    from app.services import pending_service
+    from app.services.category_classifier import ClassificationResult
+    from app.services.email_parser import ParsedCandidate
+
+    monkeypatch.setattr(settings, "AUTO_CONFIRM_PENDING_ENABLED", True)
+    monkeypatch.setattr(settings, "AUTO_CONFIRM_MIN_CONFIDENCE", 8500)
+
+    user = User(username="merge_reclass_u", password_hash="hashed", display_name="MR")
+    db_session.add(user)
+    await db_session.flush()
+    ledger = Ledger(owner_id=user.id, name="默认账本", is_default=True)
+    acc = Account(user_id=user.id, name="工行卡", type="bank", card_last4="2152", balance_cents=0)
+    cat_other = Category(
+        user_id=user.id, type="expense", name="其他支出", icon="other", sort_order=9
+    )
+    cat_food = Category(user_id=user.id, type="expense", name="餐饮", icon="food", sort_order=1)
+    db_session.add_all([ledger, acc, cat_other, cat_food])
+    await db_session.commit()
+
+    async def _fake_classify(
+        db,
+        user_id: int,
+        tx_type: str,
+        merchant: str,
+        raw_subject: str,
+        raw_text: str,
+        amount_cents: int,
+    ) -> ClassificationResult:
+        if "库迪" in merchant:
+            return ClassificationResult(
+                category_id=cat_food.id,
+                source="llm",
+                confidence=9200,
+                reason="库迪咖啡属于餐饮消费",
+            )
+        return ClassificationResult(
+            category_id=cat_other.id,
+            source="llm",
+            confidence=4000,
+            reason="仅有交易提醒，归入其他支出",
+        )
+
+    monkeypatch.setattr(pending_service, "classify_transaction", _fake_classify)
+
+    ts = datetime(2026, 12, 8, 9, 25, tzinfo=SHANGHAI_TZ)
+
+    async def _fake_parse(raw_subject, raw_text, occurred_at=None, **_kwargs):
+        if "付款成功" in raw_subject:
+            return ParsedCandidate(
+                type="expense",
+                amount_cents=640,
+                occurred_at=ts,
+                card_last4="2152",
+                merchant="库迪咖啡",
+                suggested_category_name="餐饮",
+            )
+        return ParsedCandidate(
+            type="expense",
+            amount_cents=640,
+            occurred_at=ts,
+            card_last4=None,
+            merchant="交易提醒",
+            suggested_category_name="其他支出",
+        )
+
+    monkeypatch.setattr(pending_service, "parse_candidate", _fake_parse)
+    first_out, first_act = await pending_service.ingest_candidate(
+        db_session,
+        user.id,
+        PendingIngestRequest(
+            source="android_notify",
+            external_id="notify-generic-1",
+            raw_subject="交易提醒",
+            raw_text="你有一笔6.40元的支出，点击领取10个支付宝积分。",
+            occurred_at=ts,
+        ),
+    )
+    assert first_act == "created"
+    assert first_out.status == "pending"
+    assert first_out.suggested_category_id == cat_other.id
+
+    merged_out, merged_act = await pending_service.ingest_candidate(
+        db_session,
+        user.id,
+        PendingIngestRequest(
+            source="android_notify",
+            external_id="a11y:alipay:1:6.40",
+            raw_subject="支付宝付款成功页",
+            raw_text="收款方：库迪咖啡\n尾号2152工商银行储蓄卡\n金额：6.40元",
+            occurred_at=ts,
+        ),
+    )
+    assert merged_act == "merged"
+    assert merged_out.merchant == "库迪咖啡"
+    assert merged_out.suggested_category_id == cat_food.id
+    assert merged_out.status == "confirmed"
+    assert merged_out.confirmed_tx_id is not None
+    assert merged_out.matched_account_id == acc.id

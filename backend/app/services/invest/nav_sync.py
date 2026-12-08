@@ -310,8 +310,9 @@ async def settle_pending_lots(
             continue
 
         if lot.status in ("PENDING_BUY", "DEDUCTED"):
-            net_cents = (lot.amount_cents * 10000) // (10000 + fund.buy_fee_bp)
-            shares_1e2 = (net_cents * 10000) // nav_1e4
+            denom = 10000 + fund.buy_fee_bp
+            net_cents = (lot.amount_cents * 10000 + denom // 2) // denom
+            shares_1e2 = (net_cents * 10000 + nav_1e4 // 2) // nav_1e4
             lot.shares_1e2 = shares_1e2
             lot.remaining_shares_1e2 = shares_1e2
             lot.nav_1e4 = nav_1e4

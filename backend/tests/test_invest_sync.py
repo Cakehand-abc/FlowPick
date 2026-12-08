@@ -188,9 +188,10 @@ async def test_nav_sync_and_integer_exact_settlement_with_fifo_sell(db_session) 
 
     await db_session.refresh(pending_buy)
     await db_session.refresh(confirmed_lot)
-    # net_cents = (1000 * 10000) // 10012 = 998; shares_1e2 = (998 * 10000) // 12345 = 808
+    # denom=10012; net_cents = (1000*10000 + 5006)//10012 = 999
+    # shares_1e2 = (999*10000 + 6172)//12345 = 809
     assert pending_buy.status == "CONFIRMED"
-    assert pending_buy.shares_1e2 == 808
+    assert pending_buy.shares_1e2 == 809
     assert pending_buy.nav_1e4 == 12345
 
     # sell_shares_1e2 = (5000 * 10000) // 12345 = 4050 -> remaining = 10000 - 4050 = 5950

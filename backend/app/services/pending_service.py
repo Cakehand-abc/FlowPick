@@ -631,22 +631,23 @@ async def ingest_candidate(
         )
         if old_is_generic and new_is_meaningful:
             existing_pending.merchant = parsed.merchant
-            if existing_pending.classification_source == "fallback":
-                cls_res = await classify_transaction(
-                    db,
-                    user_id,
-                    parsed.type,
-                    parsed.merchant,
-                    payload.raw_subject,
-                    payload.raw_text,
-                    parsed.amount_cents,
-                )
-                existing_pending.suggested_category_id = cls_res.category_id
-                existing_pending.classification_source = cls_res.source
-                existing_pending.classification_confidence = cls_res.confidence
-                existing_pending.classification_reason = cls_res.reason
-                existing_pending.suggested_new_category_name = cls_res.suggested_new_category_name
-                existing_pending.suggested_new_category_icon = cls_res.suggested_new_category_icon
+            existing_pending.raw_subject = payload.raw_subject[:255]
+            existing_pending.raw_excerpt = payload.raw_text[:500]
+            cls_res = await classify_transaction(
+                db,
+                user_id,
+                parsed.type,
+                parsed.merchant,
+                payload.raw_subject,
+                payload.raw_text,
+                parsed.amount_cents,
+            )
+            existing_pending.suggested_category_id = cls_res.category_id
+            existing_pending.classification_source = cls_res.source
+            existing_pending.classification_confidence = cls_res.confidence
+            existing_pending.classification_reason = cls_res.reason
+            existing_pending.suggested_new_category_name = cls_res.suggested_new_category_name
+            existing_pending.suggested_new_category_icon = cls_res.suggested_new_category_icon
 
         merged_row = PendingTransaction(
             user_id=user_id,
@@ -674,6 +675,51 @@ async def ingest_candidate(
         if raced is not None:
             return await _to_pending_out(db, raced), "skipped"
         await db.refresh(existing_pending)
+        if (
+            old_is_generic
+            and new_is_meaningful
+            and settings.AUTO_CONFIRM_PENDING_ENABLED
+            and existing_pending.status == "pending"
+            and existing_pending.type in ("expense", "income")
+            and existing_pending.suggested_category_id is not None
+            and not existing_pending.suggested_new_category_name
+            and existing_pending.classification_confidence >= settings.AUTO_CONFIRM_MIN_CONFIDENCE
+        ):
+            acc_id = existing_pending.matched_account_id
+            if acc_id is None:
+                combined_text = f"{payload.raw_subject} {payload.raw_text}"
+                inferred_type = _infer_account_type_from_source(
+                    payload.source, payload.external_id, combined_text
+                )
+                if inferred_type is not None:
+                    acc_id = await db.scalar(
+                        select(Account.id)
+                        .where(
+                            Account.user_id == user_id,
+                            Account.type == inferred_type,
+                            Account.is_archived.is_(False),
+                        )
+                        .order_by(Account.sort_order.asc(), Account.id.asc())
+                        .limit(1)
+                    )
+                if acc_id is None:
+                    acc_id = await db.scalar(
+                        select(Account.id)
+                        .where(Account.user_id == user_id, Account.is_archived.is_(False))
+                        .order_by(Account.sort_order.asc(), Account.id.asc())
+                        .limit(1)
+                    )
+            if acc_id is not None:
+                await confirm_pending(
+                    db,
+                    user_id,
+                    existing_pending.id,
+                    PendingConfirmRequest(
+                        account_id=acc_id,
+                        category_id=existing_pending.suggested_category_id,
+                    ),
+                )
+                await db.refresh(existing_pending)
         log_event(
             "pending",
             "ingest",

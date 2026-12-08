@@ -336,8 +336,9 @@ async def test_module_b_dca_execution_settlement_webhook_and_edit(
     )
     assert lot_1207 is not None
     assert lot_1207.status == "CONFIRMED"
-    net_cents = (1000 * 10000) // (10000 + sp500.buy_fee_bp)
-    assert lot_1207.shares_1e2 == (net_cents * 10000) // 12500
+    denom = 10000 + sp500.buy_fee_bp
+    net_cents = (1000 * 10000 + denom // 2) // denom
+    assert lot_1207.shares_1e2 == (net_cents * 10000 + 6250) // 12500
 
     # B-06: Failed DCA webhook updates PENDING_BUY -> FAILED
     wh_res = await handle_dca_webhook(
