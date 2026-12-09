@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, status
 from pydantic import ValidationError
-from sqlalchemy import func, or_, select
+from sqlalchemy import exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -317,20 +317,26 @@ async def ingest_candidate(
                     if direction == "in"
                     else (treasury_acc_id, bank_acc_id)
                 )
-                existing_tx = await db.scalar(
-                    select(Transaction)
-                    .where(
-                        Transaction.user_id == user_id,
-                        Transaction.is_deleted.is_(False),
-                        Transaction.type == "transfer",
-                        Transaction.amount_cents == signal.amount_cents,
-                        Transaction.account_id == src_id,
-                        Transaction.target_account_id == dst_id,
-                        Transaction.occurred_at >= win_start,
-                        Transaction.occurred_at <= win_end,
+                tx_filters = [
+                    Transaction.user_id == user_id,
+                    Transaction.is_deleted.is_(False),
+                    Transaction.type == "transfer",
+                    Transaction.amount_cents == signal.amount_cents,
+                    Transaction.account_id == src_id,
+                    Transaction.target_account_id == dst_id,
+                    Transaction.occurred_at >= win_start,
+                    Transaction.occurred_at <= win_end,
+                ]
+                if payload.source == "email_imap":
+                    tx_filters.append(
+                        ~exists(
+                            select(1).where(
+                                PendingTransaction.confirmed_tx_id == Transaction.id,
+                                PendingTransaction.source == "email_imap",
+                            )
+                        )
                     )
-                    .limit(1)
-                )
+                existing_tx = await db.scalar(select(Transaction).where(*tx_filters).limit(1))
                 if existing_tx is None:
                     tx_out, _ = await transaction_service.create_transaction(
                         db,
@@ -388,16 +394,27 @@ async def ingest_candidate(
     )
 
     # 0a. Match against a silent self-transfer anchor in ±5 min
+    anchor_filters = [
+        PendingTransaction.user_id == user_id,
+        PendingTransaction.status == "ignored",
+        PendingTransaction.classification_reason == "self_transfer_anchor",
+        PendingTransaction.amount_cents == parsed.amount_cents,
+        PendingTransaction.occurred_at >= window_start,
+        PendingTransaction.occurred_at <= window_end,
+    ]
+    if payload.source == "email_imap":
+        if parsed.card_last4:
+            anchor_filters.append(
+                or_(
+                    PendingTransaction.source != "email_imap",
+                    PendingTransaction.card_last4 != parsed.card_last4,
+                )
+            )
+        else:
+            anchor_filters.append(PendingTransaction.source != "email_imap")
     anchor_hit = await db.scalar(
         select(PendingTransaction)
-        .where(
-            PendingTransaction.user_id == user_id,
-            PendingTransaction.status == "ignored",
-            PendingTransaction.classification_reason == "self_transfer_anchor",
-            PendingTransaction.amount_cents == parsed.amount_cents,
-            PendingTransaction.occurred_at >= window_start,
-            PendingTransaction.occurred_at <= window_end,
-        )
+        .where(*anchor_filters)
         .order_by(PendingTransaction.id.asc())
         .limit(1)
     )
@@ -500,18 +517,24 @@ async def ingest_candidate(
         return await _to_pending_out(db, ignored_row), "skipped"
 
     # 1. Check if already recorded as a confirmed/manual Transaction in ±5 min (skip LLM!)
-    existing_tx_id = await db.scalar(
-        select(Transaction.id)
-        .where(
-            Transaction.user_id == user_id,
-            Transaction.is_deleted.is_(False),
-            Transaction.type == parsed.type,
-            Transaction.amount_cents == parsed.amount_cents,
-            Transaction.occurred_at >= window_start,
-            Transaction.occurred_at <= window_end,
+    tx_dedup_filters = [
+        Transaction.user_id == user_id,
+        Transaction.is_deleted.is_(False),
+        Transaction.type == parsed.type,
+        Transaction.amount_cents == parsed.amount_cents,
+        Transaction.occurred_at >= window_start,
+        Transaction.occurred_at <= window_end,
+    ]
+    if payload.source == "email_imap":
+        tx_dedup_filters.append(
+            ~exists(
+                select(1).where(
+                    PendingTransaction.confirmed_tx_id == Transaction.id,
+                    PendingTransaction.source == "email_imap",
+                )
+            )
         )
-        .limit(1)
-    )
+    existing_tx_id = await db.scalar(select(Transaction.id).where(*tx_dedup_filters).limit(1))
     if existing_tx_id is not None:
         merged_row = PendingTransaction(
             user_id=user_id,
@@ -552,16 +575,19 @@ async def ingest_candidate(
         return await _to_pending_out(db, merged_row), "merged"
 
     # 1b. Check if already recorded as a confirmed PendingTransaction (e.g. imported & later offset)
+    confirmed_pending_filters = [
+        PendingTransaction.user_id == user_id,
+        PendingTransaction.status == "confirmed",
+        PendingTransaction.type == parsed.type,
+        PendingTransaction.amount_cents == parsed.amount_cents,
+        PendingTransaction.occurred_at >= window_start,
+        PendingTransaction.occurred_at <= window_end,
+    ]
+    if payload.source == "email_imap":
+        confirmed_pending_filters.append(PendingTransaction.source != "email_imap")
     existing_confirmed_pending = await db.scalar(
         select(PendingTransaction)
-        .where(
-            PendingTransaction.user_id == user_id,
-            PendingTransaction.status == "confirmed",
-            PendingTransaction.type == parsed.type,
-            PendingTransaction.amount_cents == parsed.amount_cents,
-            PendingTransaction.occurred_at >= window_start,
-            PendingTransaction.occurred_at <= window_end,
-        )
+        .where(*confirmed_pending_filters)
         .order_by(PendingTransaction.id.asc())
         .limit(1)
     )
@@ -606,16 +632,19 @@ async def ingest_candidate(
         return await _to_pending_out(db, existing_confirmed_pending), "merged"
 
     # 2. Check if an active pending_transaction exists in ±5 min
+    active_pending_filters = [
+        PendingTransaction.user_id == user_id,
+        PendingTransaction.status == "pending",
+        PendingTransaction.type == parsed.type,
+        PendingTransaction.amount_cents == parsed.amount_cents,
+        PendingTransaction.occurred_at >= window_start,
+        PendingTransaction.occurred_at <= window_end,
+    ]
+    if payload.source == "email_imap":
+        active_pending_filters.append(PendingTransaction.source != "email_imap")
     existing_pending = await db.scalar(
         select(PendingTransaction)
-        .where(
-            PendingTransaction.user_id == user_id,
-            PendingTransaction.status == "pending",
-            PendingTransaction.type == parsed.type,
-            PendingTransaction.amount_cents == parsed.amount_cents,
-            PendingTransaction.occurred_at >= window_start,
-            PendingTransaction.occurred_at <= window_end,
-        )
+        .where(*active_pending_filters)
         .order_by(PendingTransaction.id.asc())
         .limit(1)
     )

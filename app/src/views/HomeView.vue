@@ -216,6 +216,7 @@ function formatDayLabel(dateKey: string): string {
 const dayGroups = computed<DayGroup[]>(() => {
   const map = new Map<string, DayGroup>()
   for (const tx of store.transactions) {
+    if (tx.type === 'transfer') continue
     const dateKey = toShanghaiDateKey(tx.occurred_at)
     let group = map.get(dateKey)
     if (!group) {

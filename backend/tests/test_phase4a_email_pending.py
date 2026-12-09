@@ -873,3 +873,108 @@ async def test_merged_real_merchant_reclassifies_even_after_llm_generic(
     assert merged_out.status == "confirmed"
     assert merged_out.confirmed_tx_id is not None
     assert merged_out.matched_account_id == acc.id
+
+
+@pytest.mark.asyncio
+async def test_rapid_multiple_same_amount_email_imap_not_collapsed(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Three rapid email_imap 0.10 cashouts + 0.10 treasury transfers must all book separately."""
+    from datetime import datetime, timedelta
+
+    from sqlalchemy import select
+
+    from app.core.constants import SHANGHAI_TZ
+    from app.models.account import Account
+    from app.models.category import Category
+    from app.models.ledger import Ledger
+    from app.models.transaction import Transaction
+    from app.schemas.pending import PendingIngestRequest
+    from app.services.pending_service import ingest_candidate
+
+    monkeypatch.setattr(settings, "LLM_API_KEY", "")
+    monkeypatch.setattr(settings, "AUTO_CONFIRM_PENDING_ENABLED", True)
+    monkeypatch.setattr(settings, "AUTO_CONFIRM_MIN_CONFIDENCE", 8500)
+
+    user = User(username="rapid_imap_u", password_hash="hashed", display_name="RI")
+    db_session.add(user)
+    await db_session.flush()
+    ledger = Ledger(owner_id=user.id, name="默认账本", is_default=True)
+    bank = Account(
+        user_id=user.id, name="储蓄卡", type="bank", card_last4="0453", balance_cents=0
+    )
+    zhao = Account(user_id=user.id, name="朝朝宝", type="other", balance_cents=0)
+    cat_bonus = Category(
+        user_id=user.id, type="income", name="奖金", icon="bonus", sort_order=1
+    )
+    db_session.add_all([ledger, bank, zhao, cat_bonus])
+    await db_session.commit()
+
+    base = datetime(2026, 12, 9, 8, 54, tzinfo=SHANGHAI_TZ)
+    for idx in range(3):
+        t_in = base + timedelta(seconds=idx * 30)
+        out_inc, act_inc = await ingest_candidate(
+            db_session,
+            user.id,
+            PendingIngestRequest(
+                source="email_imap",
+                external_id=f"<cashout-{idx}@cmb>",
+                raw_subject="一卡通账户变动通知",
+                raw_text=(
+                    "您的账户0453已于12月09日完成活动现金红包提现，人民币0.10元。"
+                ),
+                occurred_at=t_in,
+            ),
+        )
+        assert act_inc == "created"
+        assert out_inc.status == "confirmed"
+
+        t_tr = t_in + timedelta(seconds=15)
+        out_tr, act_tr = await ingest_candidate(
+            db_session,
+            user.id,
+            PendingIngestRequest(
+                source="email_imap",
+                external_id=f"<zhao-{idx}@cmb>",
+                raw_subject="一卡通账户变动通知",
+                raw_text="您尾号0453的账户于12月09日发起朝朝宝转入，交易金额：人民币0.10元。",
+                occurred_at=t_tr,
+            ),
+        )
+        assert act_tr == "skipped"
+        assert out_tr.confirmed_tx_id is not None
+
+    # Cross-channel android_notify duplicate must still merge/dedup without double booking
+    _, dup_act = await ingest_candidate(
+        db_session,
+        user.id,
+        PendingIngestRequest(
+            source="android_notify",
+            external_id="notify-dup-010",
+            raw_subject="招商银行",
+            raw_text="您账户0453完成活动现金红包提现人民币0.10元",
+            occurred_at=base + timedelta(seconds=10),
+        ),
+    )
+    assert dup_act in ("merged", "skipped")
+
+    await db_session.refresh(bank)
+    await db_session.refresh(zhao)
+    assert bank.balance_cents == 0
+    assert zhao.balance_cents == 30
+
+    incomes = (
+        await db_session.scalars(
+            select(Transaction).where(Transaction.user_id == user.id, Transaction.type == "income")
+        )
+    ).all()
+    transfers = (
+        await db_session.scalars(
+            select(Transaction).where(
+                Transaction.user_id == user.id, Transaction.type == "transfer"
+            )
+        )
+    ).all()
+    assert len(incomes) == 3
+    assert len(transfers) == 3
