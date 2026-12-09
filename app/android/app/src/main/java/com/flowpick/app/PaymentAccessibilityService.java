@@ -20,11 +20,13 @@ import java.util.regex.Pattern;
  */
 public class PaymentAccessibilityService extends AccessibilityService {
     private static final List<String> RECEIPT_MARKERS = Arrays.asList(
-        "支付成功", "付款成功", "向商家付款", "交易成功", "扣款成功", "付款完成", "转账成功"
+        "支付成功", "付款成功", "向商家付款", "交易成功", "扣款成功",
+        "付款完成", "转账成功", "支付完成", "充值成功", "使用零钱支付",
+        "微信支付凭证", "实付", "付款方式"
     );
     private static final List<String> IGNORE_MARKERS = Arrays.asList(
         "输入支付密码", "立即支付", "确认付款", "付款码", "扫一扫",
-        "昨日", "昨天", "上周", "上月", "账单汇总", "消费汇总"
+        "昨日支出", "昨日入账", "记账日报", "上周", "上月", "账单汇总", "消费汇总"
     );
     private static final Pattern YEN_AMOUNT_RE = Pattern.compile("(?:¥|￥)\\s*(\\d+(?:\\.\\d{1,2})?)");
     private static final Pattern YUAN_AMOUNT_RE = Pattern.compile("(\\d+(?:\\.\\d{1,2})?)\\s*元");
@@ -122,7 +124,7 @@ public class PaymentAccessibilityService extends AccessibilityService {
     }
 
     private static void collectTexts(AccessibilityNodeInfo node, List<String> out, int depth) {
-        if (node == null || depth > 12 || out.size() >= 100) {
+        if (node == null || depth > 28 || out.size() >= 250) {
             return;
         }
         CharSequence txt = node.getText();
@@ -141,7 +143,7 @@ public class PaymentAccessibilityService extends AccessibilityService {
             }
         }
         int childCount = node.getChildCount();
-        for (int i = 0; i < childCount && out.size() < 100; i++) {
+        for (int i = 0; i < childCount && out.size() < 250; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
                 collectTexts(child, out, depth + 1);

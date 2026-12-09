@@ -978,3 +978,17 @@ async def test_rapid_multiple_same_amount_email_imap_not_collapsed(
     ).all()
     assert len(incomes) == 3
     assert len(transfers) == 3
+
+
+@pytest.mark.asyncio
+async def test_promo_push_notifications_excluded_from_parsing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Marketing promo notifications like 年终福利限时享！ must never parse as expenses."""
+    from app.services import email_parser
+
+    monkeypatch.setattr(settings, "LLM_API_KEY", "")
+    subj = "年终福利限时享！"
+    body = "至高抽100元微信立减金，缴费、看电影、日常消费都能省，速戳>>"
+    assert await email_parser.parse_candidate(subj, body) is None
+    assert email_parser.extract_internal_transfer_signal(subj, body) is None

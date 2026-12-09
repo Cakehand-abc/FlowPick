@@ -158,6 +158,30 @@ _RECAP_EXCLUDE_KEYWORDS = (
     "共消费",
     "共支出",
 )
+_PROMO_EXCLUDE_KEYWORDS = (
+    "年终福利",
+    "福利限时",
+    "限时享",
+    "微信立减金",
+    "立减金",
+    "至高抽",
+    "最高抽",
+    "至高领",
+    "最高领",
+    "至高减",
+    "最高减",
+    "抽奖",
+    "速戳",
+    "领券",
+    "优惠券",
+    "满减券",
+    "红包雨",
+    "限时福利",
+    "限时特惠",
+    "免息分期",
+    "邀您参加",
+    "点击领取福利",
+)
 
 _CATEGORY_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
     (
@@ -564,6 +588,7 @@ async def parse_candidate(
     combined = f"{raw_subject} {raw_text}"
     if (
         any(kw in combined for kw in _RECAP_EXCLUDE_KEYWORDS)
+        or any(kw in combined for kw in _PROMO_EXCLUDE_KEYWORDS)
         or any(kw in combined for kw in _INVEST_EXCLUDE_KEYWORDS)
         or any(kw in combined for kw in _INTERNAL_TRANSFER_EXCLUDE_KEYWORDS)
         or _is_self_transfer(combined, owned_card_last4s)
