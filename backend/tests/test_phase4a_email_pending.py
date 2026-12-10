@@ -992,3 +992,11 @@ async def test_promo_push_notifications_excluded_from_parsing(
     body = "至高抽100元微信立减金，缴费、看电影、日常消费都能省，速戳>>"
     assert await email_parser.parse_candidate(subj, body) is None
     assert email_parser.extract_internal_transfer_signal(subj, body) is None
+
+    assert (
+        await email_parser.parse_candidate(
+            "支付宝卡包",
+            "你有淘宝闪购无门槛14元红包今晚失效",
+        )
+        is None
+    )

@@ -181,6 +181,13 @@ _PROMO_EXCLUDE_KEYWORDS = (
     "免息分期",
     "邀您参加",
     "点击领取福利",
+    "支付宝卡包",
+    "无门槛",
+    "今晚失效",
+    "即将失效",
+    "即将过期",
+    "红包过期",
+    "优惠过期",
 )
 
 _CATEGORY_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (

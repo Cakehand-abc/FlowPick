@@ -436,6 +436,10 @@ def _filter_and_net_expenses(rows: list[_BillRow]) -> _FilteredBillResult:
     for r in rows:
         combined_hint = f"{r.tx_type_col} {r.status_text} {r.goods}"
         if r.direction == "收入":
+            if "小荷包" in r.counterparty or "小荷包" in r.goods or r.tx_type_col == "账户存取":
+                result.skipped_neutral_count += 1
+                _add_sample(r, r.amount_cents, "中性/内部流转，不计入收支")
+                continue
             if any(kw in combined_hint for kw in _REFUND_ROW_KEYWORDS):
                 result.skipped_refund_count += 1
                 refund_rows.append(r)
@@ -457,10 +461,18 @@ def _filter_and_net_expenses(rows: list[_BillRow]) -> _FilteredBillResult:
                 result.skipped_refund_count += 1
                 refund_rows.append(r)
                 _add_sample(r, r.amount_cents, "退款/退还入账，用于抵消对应支出")
-            else:
+                continue
+            is_xhh_expense = (
+                "小荷包" in r.payment_method
+                and r.tx_type_col not in ("投资理财", "账户存取", "信用借还", "转账红包", "退款")
+                and "小荷包" not in r.counterparty
+                and "转入" not in r.goods
+                and "转出" not in r.goods
+            )
+            if not is_xhh_expense:
                 result.skipped_neutral_count += 1
                 _add_sample(r, r.amount_cents, "中性/内部流转，不计入收支")
-            continue
+                continue
 
         # Check partial refund encoded directly on the expense row first
         partial_match = _PARTIAL_REFUND_STATUS_RE.search(r.status_text)

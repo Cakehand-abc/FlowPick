@@ -479,3 +479,60 @@ async def test_qdii_us_holiday_skip_and_rollover(db_session) -> None:
     assert len(lots_all) == 2
     assert lots_all[1].fund_id == sp500.id
     assert lots_all[1].trade_date == date(2026, 11, 27)
+
+
+@pytest.mark.asyncio
+async def test_dca_prebook_deducts_and_failed_webhook_refunds_zhaozhaobao(db_session) -> None:
+    """DCA prebooking deducts 朝朝宝 once idempotently, and DCA_FAILED refunds it."""
+    from datetime import UTC, datetime
+
+    from app.models.account import Account
+
+    user = User(username="dca_bal_u", password_hash="hashed", display_name="DCA Balance")
+    db_session.add(user)
+    await db_session.flush()
+    await seed_default_invest_portfolio(db_session, user.id)
+
+    zzb = Account(user_id=user.id, name="朝朝宝", type="other", balance_cents=50_000)
+    db_session.add(zzb)
+    sp500 = await db_session.scalar(
+        select(InvestFund).where(InvestFund.user_id == user.id, InvestFund.fund_code == "017641")
+    )
+    assert sp500 is not None
+    sched = InvestDcaSchedule(
+        user_id=user.id,
+        fund_id=sp500.id,
+        amount_cents=1_000,
+        frequency="TRADING_DAILY",
+        schedule_days=[],
+        match_keyword="标普500",
+        is_active=True,
+    )
+    db_session.add(sched)
+    await db_session.commit()
+
+    # Prebook once -> deducts 1000 cents (10.00)
+    res1 = await run_dca_prebooking(db_session, date(2026, 12, 10), user_id=user.id)
+    assert res1.created_count == 1
+    await db_session.refresh(zzb)
+    assert zzb.balance_cents == 49_000
+
+    # Repeat prebooking same day -> idempotent, no second deduction
+    res2 = await run_dca_prebooking(db_session, date(2026, 12, 10), user_id=user.id)
+    assert res2.created_count == 0
+    await db_session.refresh(zzb)
+    assert zzb.balance_cents == 49_000
+
+    # Webhook DCA_FAILED -> refunds 1000 cents back to 朝朝宝
+    wh = await handle_dca_webhook(
+        db_session,
+        user_id=user.id,
+        event_type="DCA_FAILED",
+        raw_text="摩根标普500 定投扣款失败",
+        occurred_at=datetime(2026, 12, 10, 8, 0, tzinfo=UTC),
+        fund_code="017641",
+    )
+    assert wh.matched is True
+    assert wh.new_status == "FAILED"
+    await db_session.refresh(zzb)
+    assert zzb.balance_cents == 50_000

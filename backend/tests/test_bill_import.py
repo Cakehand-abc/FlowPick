@@ -977,3 +977,49 @@ async def test_transfer_income_category_and_express_icon(
     assert express_cat is not None
     assert express_cat.icon == "express"
     assert txs[1].category_id == express_cat.id
+
+
+@pytest.mark.asyncio
+async def test_alipay_xhh_expense_included_and_transfer_to_balance_skipped(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    """Alipay 小荷包 merchant spending is parsed as expense, while 转出到余额 is skipped."""
+    user = User(username="xhh_u", password_hash="hashed", display_name="XHH")
+    db_session.add(user)
+    await db_session.flush()
+    db_session.add(Ledger(owner_id=user.id, name="默认账本"))
+    await db_session.commit()
+
+    row1 = (
+        "2026-12-06 21:54:49,账户存取,支付宝小荷包(胡吉涵的小荷包),/,"
+        "支付宝小荷包-转出到余额,收入,0.80,账户余额,交易成功,ALI_XHH_OUT\t,/,"
+    )
+    row2 = (
+        "2026-12-02 21:33:41,日用百货,七沃省钱超市大峰景店,/,"
+        "1-大峰景店,不计收支,1.80,支付宝小荷包(胡吉涵的小荷包),交易成功,ALI_XHH_SPEND\t,/,"
+    )
+    csv_text = "\n".join(
+        [
+            "支付宝交易明细",
+            "交易时间,交易分类,交易对方,对方账号,商品说明,收/支,金额,收/付款方式,交易状态,交易订单号,商家订单号,备注",
+            row1,
+            row2,
+        ]
+    )
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+    resp = await async_client.post(
+        "/api/v1/bill-import/preview",
+        headers=headers,
+        files={"file": ("alipay.csv", csv_text.encode("gb18030"), "text/csv")},
+        data={"use_llm": "false", "include_income": "true"},
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["expense_count"] == 1
+    assert data["income_count"] == 0
+    assert data["skipped_neutral_count"] == 1
+    assert len(data["items"]) == 1
+    assert data["items"][0]["type"] == "expense"
+    assert data["items"][0]["amount_cents"] == 180
+    assert data["items"][0]["merchant"] == "七沃省钱超市大峰景店"

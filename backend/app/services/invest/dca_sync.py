@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.constants import SHANGHAI_TZ
 from app.core.logging_config import log_event
+from app.models.account import Account
 from app.models.invest import InvestDcaSchedule, InvestFund, InvestGroup, InvestLot
 from app.services.invest.calendar import (
     is_cn_trading_day,
@@ -38,6 +39,31 @@ class DcaWebhookResult:
     new_status: str | None
     alert_title: str | None = None
     alert_body: str | None = None
+
+
+async def _adjust_dca_funding_account(
+    db: AsyncSession,
+    user_id: int,
+    delta_cents: int,
+) -> None:
+    """Adjust 朝朝宝 (fallback 储蓄卡) balance when a DCA lot is booked or fails."""
+    if delta_cents == 0:
+        return
+    acct = await db.scalar(
+        select(Account)
+        .where(Account.user_id == user_id, Account.name == "朝朝宝")
+        .order_by(Account.id.asc())
+        .limit(1)
+    )
+    if acct is None:
+        acct = await db.scalar(
+            select(Account)
+            .where(Account.user_id == user_id, Account.name == "储蓄卡")
+            .order_by(Account.id.asc())
+            .limit(1)
+        )
+    if acct is not None:
+        acct.balance_cents += delta_cents
 
 
 def _is_us_qdii_fund(fund: InvestFund, group_code: str | None) -> bool:
@@ -187,6 +213,7 @@ async def run_dca_prebooking(
             skipped_existing += 1
         else:
             created += 1
+            await _adjust_dca_funding_account(db, sched.user_id, -sched.amount_cents)
 
     if created > 0:
         await db.commit()
@@ -302,8 +329,13 @@ async def handle_dca_webhook(
         )
         return DcaWebhookResult(matched=False, lot_id=None, fund_code=None, new_status=None)
 
-    if matched_lot.status != target_status:
+    prev_status = matched_lot.status
+    if prev_status != target_status:
         matched_lot.status = target_status
+        if prev_status in ("PENDING_BUY", "DEDUCTED") and target_status == "FAILED":
+            await _adjust_dca_funding_account(db, user_id, matched_lot.amount_cents)
+        elif prev_status == "FAILED" and target_status == "DEDUCTED":
+            await _adjust_dca_funding_account(db, user_id, -matched_lot.amount_cents)
         await db.commit()
 
     alert_title: str | None = None
