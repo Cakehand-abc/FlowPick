@@ -1,6 +1,7 @@
 package com.flowpick.app;
 
 import android.accessibilityservice.AccessibilityService;
+import android.content.Intent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
@@ -24,14 +25,45 @@ public class PaymentAccessibilityService extends AccessibilityService {
         "付款完成", "转账成功", "支付完成", "充值成功", "使用零钱支付",
         "微信支付凭证", "实付", "付款方式"
     );
-    private static final List<String> IGNORE_MARKERS = Arrays.asList(
-        "输入支付密码", "立即支付", "确认付款", "付款码", "扫一扫",
+    private static final List<String> PRE_PAY_IGNORE_MARKERS = Arrays.asList(
+        "输入支付密码", "立即支付", "确认付款", "付款码", "扫一扫"
+    );
+    private static final List<String> RECAP_IGNORE_MARKERS = Arrays.asList(
         "昨日支出", "昨日入账", "记账日报", "上周", "上月", "账单汇总", "消费汇总"
+    );
+    private static final List<String> STRONG_RECEIPT_MARKERS = Arrays.asList(
+        "使用零钱支付", "微信支付凭证", "支付成功", "付款成功", "支付完成", "付款完成"
     );
     private static final Pattern YEN_AMOUNT_RE = Pattern.compile("(?:¥|￥)\\s*(\\d+(?:\\.\\d{1,2})?)");
     private static final Pattern YUAN_AMOUNT_RE = Pattern.compile("(\\d+(?:\\.\\d{1,2})?)\\s*元");
+    private static volatile boolean serviceRunning = false;
 
     private final Map<String, Long> recentDedup = new ConcurrentHashMap<>();
+
+    public static boolean isServiceRunning() {
+        return serviceRunning;
+    }
+
+    @Override
+    protected void onServiceConnected() {
+        super.onServiceConnected();
+        serviceRunning = true;
+        AppFileLogger.log(this, "A11Y", "service_connected");
+    }
+
+    @Override
+    public boolean onUnbind(Intent intent) {
+        serviceRunning = false;
+        AppFileLogger.log(this, "A11Y", "service_unbound");
+        return super.onUnbind(intent);
+    }
+
+    @Override
+    public void onDestroy() {
+        serviceRunning = false;
+        AppFileLogger.log(this, "A11Y", "service_destroyed");
+        super.onDestroy();
+    }
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
@@ -46,12 +78,29 @@ public class PaymentAccessibilityService extends AccessibilityService {
         }
 
         AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) {
-            return;
-        }
-
         List<String> texts = new ArrayList<>();
-        collectTexts(root, texts, 0);
+        if (root != null) {
+            collectTexts(root, texts, 0);
+        }
+        if (texts.isEmpty() || !containsAny(String.join("\n", texts), RECEIPT_MARKERS)) {
+            AccessibilityNodeInfo src = event.getSource();
+            if (src != null) {
+                AccessibilityNodeInfo top = src;
+                for (int i = 0; i < 20; i++) {
+                    AccessibilityNodeInfo p = top.getParent();
+                    if (p == null) {
+                        break;
+                    }
+                    top = p;
+                }
+                List<String> fallbackTexts = new ArrayList<>();
+                collectTexts(top, fallbackTexts, 0);
+                if (!fallbackTexts.isEmpty()
+                    && (texts.isEmpty() || containsAny(String.join("\n", fallbackTexts), RECEIPT_MARKERS))) {
+                    texts = fallbackTexts;
+                }
+            }
+        }
         if (texts.isEmpty()) {
             return;
         }
@@ -60,14 +109,32 @@ public class PaymentAccessibilityService extends AccessibilityService {
         if (!containsAny(joined, RECEIPT_MARKERS)) {
             return;
         }
-        if (containsAny(joined, IGNORE_MARKERS)) {
-            AppFileLogger.log(this, "A11Y", "skip=ignore_marker pkg=" + pkg);
+        if (containsAny(joined, PRE_PAY_IGNORE_MARKERS)) {
+            AppFileLogger.log(this, "A11Y", "skip=prepay_ignore_marker pkg=" + pkg);
             return;
         }
 
-        String amount = extractAmount(joined);
+        String effectiveText = joined;
+        if (containsAny(joined, RECAP_IGNORE_MARKERS)) {
+            int lastStrongIdx = -1;
+            for (int i = texts.size() - 1; i >= 0; i--) {
+                if (containsAny(texts.get(i), STRONG_RECEIPT_MARKERS)) {
+                    lastStrongIdx = i;
+                    break;
+                }
+            }
+            if (lastStrongIdx < 0) {
+                AppFileLogger.log(this, "A11Y", "skip=ignore_marker pkg=" + pkg);
+                return;
+            }
+            int fromIdx = Math.max(0, lastStrongIdx - 5);
+            int toIdx = Math.min(texts.size(), lastStrongIdx + 8);
+            effectiveText = String.join("\n", texts.subList(fromIdx, toIdx));
+        }
+
+        String amount = extractAmount(effectiveText);
         if (amount == null) {
-            AppFileLogger.log(this, "A11Y", "skip=no_amount pkg=" + pkg + " snippet=" + joined.replace('\n', ' ').substring(0, Math.min(120, joined.length())));
+            AppFileLogger.log(this, "A11Y", "skip=no_amount pkg=" + pkg + " snippet=" + effectiveText.replace('\n', ' ').substring(0, Math.min(120, effectiveText.length())));
             return;
         }
 
@@ -94,10 +161,10 @@ public class PaymentAccessibilityService extends AccessibilityService {
             rawPrefix = "转账成功 ";
             extTag = "ccb";
         }
-        String summary = joined.length() > 1200 ? joined.substring(0, 1200) : joined;
+        String summary = effectiveText.length() > 1200 ? effectiveText.substring(0, 1200) : effectiveText;
         String externalId = "a11y:" + extTag + ":" + (nowMs / 30_000L) + ":" + amount;
 
-        AppFileLogger.log(this, "A11Y", "capture source=" + sourceApp + " amount=" + amount + " ext=" + externalId + " len=" + joined.length());
+        AppFileLogger.log(this, "A11Y", "capture source=" + sourceApp + " amount=" + amount + " ext=" + externalId + " len=" + effectiveText.length());
 
         try {
             JSONObject obj = new JSONObject();
@@ -109,8 +176,7 @@ public class PaymentAccessibilityService extends AccessibilityService {
 
             PaymentCaptureStore.enqueueEvent(this, obj);
             PaymentNotificationPlugin.emitEventIfActive(obj);
-            if (!PaymentNotificationPlugin.isActive()
-                && PaymentCaptureStore.isBackgroundUploadEnabled(this)) {
+            if (PaymentCaptureStore.isBackgroundUploadEnabled(this)) {
                 BackendSyncHelper.uploadPaymentEventAsync(this, obj);
             }
         } catch (Exception exc) {

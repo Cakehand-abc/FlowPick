@@ -118,8 +118,7 @@ public class SmsBroadcastReceiver extends BroadcastReceiver {
 
                 PaymentCaptureStore.enqueueEvent(context, event);
                 PaymentNotificationPlugin.emitEventIfActive(event);
-                if (!PaymentNotificationPlugin.isActive()
-                    && PaymentCaptureStore.isBackgroundUploadEnabled(context)) {
+                if (PaymentCaptureStore.isBackgroundUploadEnabled(context)) {
                     BackendSyncHelper.uploadPaymentEventAsync(context, event);
                 }
             } catch (Exception ignored) {

@@ -382,6 +382,7 @@ public class PaymentNotificationPlugin extends Plugin {
         }
         JSObject ret = new JSObject();
         ret.put("granted", granted);
+        ret.put("running", PaymentAccessibilityService.isServiceRunning());
         call.resolve(ret);
     }
 

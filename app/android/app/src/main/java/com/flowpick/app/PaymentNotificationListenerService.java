@@ -202,8 +202,7 @@ public class PaymentNotificationListenerService extends NotificationListenerServ
             PaymentCaptureStore.enqueueEvent(this, event);
             PaymentNotificationPlugin.emitEventIfActive(event);
 
-            if (!PaymentNotificationPlugin.isActive()
-                && PaymentCaptureStore.isBackgroundUploadEnabled(this)) {
+            if (PaymentCaptureStore.isBackgroundUploadEnabled(this)) {
                 BackendSyncHelper.uploadPaymentEventAsync(this, event);
             }
         } catch (Exception exc) {
