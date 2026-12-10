@@ -1,10 +1,10 @@
 package com.flowpick.app;
 
 import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.content.Intent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
-import android.view.accessibility.AccessibilityWindowInfo;
 
 import org.json.JSONObject;
 
@@ -51,7 +51,10 @@ public class PaymentAccessibilityService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         serviceRunning = true;
-        AppFileLogger.log(this, "A11Y", "service_connected");
+        AccessibilityServiceInfo info = getServiceInfo();
+        String pkgs = (info != null && info.packageNames != null) ? Arrays.toString(info.packageNames) : "null";
+        int flags = info != null ? info.flags : -1;
+        AppFileLogger.log(this, "A11Y", "service_connected flags=" + flags + " pkgs=" + pkgs);
     }
 
     @Override
@@ -75,8 +78,7 @@ public class PaymentAccessibilityService extends AccessibilityService {
         }
         String pkg = event.getPackageName().toString();
         if (!"com.tencent.mm".equals(pkg)
-            && !"com.eg.android.AlipayGphone".equals(pkg)
-            && !"com.chinamworld.main".equals(pkg)) {
+            && !"com.eg.android.AlipayGphone".equals(pkg)) {
             return;
         }
 
@@ -104,40 +106,6 @@ public class PaymentAccessibilityService extends AccessibilityService {
                 }
             }
         }
-        int winCount = 0;
-        if (texts.isEmpty() || !containsAny(String.join("\n", texts), RECEIPT_MARKERS)) {
-            List<AccessibilityWindowInfo> windows = getWindows();
-            if (windows != null) {
-                winCount = windows.size();
-                List<String> winTexts = new ArrayList<>(texts);
-                for (AccessibilityWindowInfo w : windows) {
-                    if (w == null) {
-                        continue;
-                    }
-                    AccessibilityNodeInfo wRoot = w.getRoot();
-                    if (wRoot == null) {
-                        continue;
-                    }
-                    CharSequence wPkg = wRoot.getPackageName();
-                    if (wPkg != null && pkg.equals(wPkg.toString())) {
-                        List<String> part = new ArrayList<>();
-                        collectTexts(wRoot, part, 0);
-                        for (String s : part) {
-                            if (winTexts.size() >= 250) {
-                                break;
-                            }
-                            if (!winTexts.contains(s)) {
-                                winTexts.add(s);
-                            }
-                        }
-                    }
-                }
-                if (!winTexts.isEmpty()
-                    && (texts.isEmpty() || containsAny(String.join("\n", winTexts), RECEIPT_MARKERS))) {
-                    texts = winTexts;
-                }
-            }
-        }
         String joined = String.join("\n", texts);
         if (texts.isEmpty() || !containsAny(joined, RECEIPT_MARKERS)) {
             long probeNow = System.currentTimeMillis();
@@ -149,7 +117,7 @@ public class PaymentAccessibilityService extends AccessibilityService {
                 AppFileLogger.log(
                     this,
                     "A11Y",
-                    "probe pkg=" + pkg + " win=" + winCount + " texts=" + texts.size() + " sample=" + sample
+                    "probe pkg=" + pkg + " texts=" + texts.size() + " sample=" + sample
                 );
             }
             return;
