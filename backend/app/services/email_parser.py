@@ -3,6 +3,7 @@ import logging
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import httpx
 
@@ -663,3 +664,93 @@ async def parse_candidate(
         merchant=fallback_parsed.merchant if fallback_parsed else None,
     )
     return fallback_parsed
+
+
+async def parse_payment_screenshot_by_vlm(
+    image_base64: str,
+    mime_type: str,
+    source_app: str,
+) -> dict[str, Any] | None:
+    """Use VLM to extract payment receipt details from a screenshot."""
+    vlm_key = (settings.VLM_API_KEY or settings.LLM_API_KEY).strip()
+    vlm_base = (settings.VLM_API_BASE_URL or settings.LLM_API_BASE_URL).strip()
+    vlm_model = (settings.VLM_MODEL or settings.LLM_MODEL).strip()
+    if not vlm_key or not vlm_base or not vlm_model:
+        return None
+
+    prompt = (
+        f"你是个人记账视觉解析助手。请识别这张来自「{source_app}」的手机截图，"
+        "严格返回一个 JSON 对象（不要输出任何 markdown 之外的多余解释）：\n"
+        '{"is_payment_receipt": true/false, "reject_reason": "", '
+        '"type": "expense"或"income", "amount_yuan": 数字, '
+        '"merchant": "商户名称", "goods": "商品说明或空串", '
+        '"payment_method": "付款方式如微信零钱/建设银行储蓄卡/工商银行信用卡/支付宝余额等", '
+        '"card_last4": "4位卡号或null", '
+        '"occurred_at": "YYYY-MM-DD HH:MM:SS 或 null"}\n\n'
+        "判定规则：\n"
+        "1. 仅当截图是【已完成支付的收据/支付成功页/账单详情页/微信支付聊天中最新一笔消费卡片】"
+        "时，is_payment_receipt 设为 true；\n"
+        "2. 若截图只是普通聊天、输入支付密码、付款码/收款码、广告弹窗、"
+        "仅有「记账日报/昨日支出/月度汇总」"
+        "而无单笔支付卡片，或为「小荷包/零钱通/余额宝/朝朝宝/转账给自己」等内部资金流转，"
+        "一律设 is_payment_receipt=false 并说明 reject_reason；\n"
+        "3. 若「微信支付」聊天列表上方有「记账日报」、下方有最新单笔消费卡片，"
+        "请忽略日报，只提取最下方最新一笔单笔消费卡片。"
+    )
+    data_url = f"data:{mime_type};base64,{image_base64}"
+    payload = {
+        "model": vlm_model,
+        "temperature": 0,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                ],
+            }
+        ],
+    }
+    headers = {
+        "Authorization": f"Bearer {vlm_key}",
+        "Content-Type": "application/json",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=35.0) as client:
+            resp = await client.post(
+                f"{vlm_base.rstrip('/')}/chat/completions",
+                json=payload,
+                headers=headers,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        raw_content = data["choices"][0]["message"]["content"]
+        if isinstance(raw_content, list):
+            raw_content = "".join(
+                str(part.get("text", "")) for part in raw_content if isinstance(part, dict)
+            )
+        text = str(raw_content).strip()
+        if "```" in text:
+            m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
+            if m:
+                text = m.group(1)
+        else:
+            m = re.search(r"\{.*\}", text, re.S)
+            if m:
+                text = m.group(0)
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            return None
+        log_event(
+            "parser",
+            "vlm_screenshot",
+            source_app=source_app,
+            is_receipt=bool(parsed.get("is_payment_receipt")),
+            amount=parsed.get("amount_yuan"),
+            merchant=str(parsed.get("merchant") or "")[:40],
+        )
+        return parsed
+    except Exception as exc:
+        logger.warning("VLM screenshot parse failed: %s", exc)
+        log_event("parser", "vlm_screenshot_error", source_app=source_app, error=str(exc)[:200])
+        return None

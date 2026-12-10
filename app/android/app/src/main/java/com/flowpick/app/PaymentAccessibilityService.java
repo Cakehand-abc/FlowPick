@@ -3,16 +3,26 @@ package com.flowpick.app;
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.content.Intent;
+import android.graphics.Bitmap;
+import android.hardware.HardwareBuffer;
+import android.os.Build;
+import android.util.Base64;
+import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
+import androidx.annotation.NonNull;
+
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -42,6 +52,8 @@ public class PaymentAccessibilityService extends AccessibilityService {
 
     private final Map<String, Long> recentDedup = new ConcurrentHashMap<>();
     private final Map<String, Long> lastProbeLogMs = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastScreenshotMs = new ConcurrentHashMap<>();
+    private final AtomicBoolean screenshotInFlight = new AtomicBoolean(false);
 
     public static boolean isServiceRunning() {
         return serviceRunning;
@@ -81,6 +93,7 @@ public class PaymentAccessibilityService extends AccessibilityService {
             && !"com.eg.android.AlipayGphone".equals(pkg)) {
             return;
         }
+        String className = event.getClassName() != null ? event.getClassName().toString() : "";
 
         AccessibilityNodeInfo root = getRootInActiveWindow();
         List<String> texts = new ArrayList<>();
@@ -122,8 +135,12 @@ public class PaymentAccessibilityService extends AccessibilityService {
                         + " rootNull=" + (root == null)
                         + " srcNull=" + (src == null)
                         + " texts=" + texts.size()
+                        + " cls=" + className
                         + " sample=" + sample
                 );
+            }
+            if (texts.isEmpty() || isLikelyPaymentClass(className)) {
+                maybeCaptureScreenshotFallback(pkg, className);
             }
             return;
         }
@@ -153,6 +170,9 @@ public class PaymentAccessibilityService extends AccessibilityService {
         String amount = extractAmount(effectiveText);
         if (amount == null) {
             AppFileLogger.log(this, "A11Y", "skip=no_amount pkg=" + pkg + " snippet=" + effectiveText.replace('\n', ' ').substring(0, Math.min(120, effectiveText.length())));
+            if (isLikelyPaymentClass(className)) {
+                maybeCaptureScreenshotFallback(pkg, className);
+            }
             return;
         }
 
@@ -258,5 +278,118 @@ public class PaymentAccessibilityService extends AccessibilityService {
             return m3.group(1);
         }
         return null;
+    }
+
+    private static boolean isLikelyPaymentClass(String cls) {
+        if (cls == null || cls.isEmpty()) {
+            return false;
+        }
+        String lower = cls.toLowerCase(Locale.US);
+        if (lower.contains("pwd")
+            || lower.contains("password")
+            || lower.contains("paycode")
+            || lower.contains("qrcode")
+            || lower.contains("scan")) {
+            return false;
+        }
+        return lower.contains("wallet")
+            || lower.contains("pay")
+            || lower.contains("order")
+            || lower.contains("remittance")
+            || lower.contains("bill")
+            || lower.contains("receipt");
+    }
+
+    private void maybeCaptureScreenshotFallback(String pkg, String className) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return;
+        }
+        if (!PaymentCaptureStore.isBackgroundUploadEnabled(this)) {
+            return;
+        }
+        long nowMs = System.currentTimeMillis();
+        Long prev = lastScreenshotMs.get(pkg);
+        if (prev != null && (nowMs - prev) < 12_000L) {
+            return;
+        }
+        if (!screenshotInFlight.compareAndSet(false, true)) {
+            return;
+        }
+        lastScreenshotMs.put(pkg, nowMs);
+        final String sourceApp = "com.eg.android.AlipayGphone".equals(pkg) ? "alipay" : "wechat";
+        final String extId = "vlm:" + sourceApp + ":" + (nowMs / 12_000L);
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                getMainExecutor(),
+                new TakeScreenshotCallback() {
+                    @Override
+                    public void onSuccess(@NonNull ScreenshotResult screenshot) {
+                        Bitmap wrapped = null;
+                        Bitmap soft = null;
+                        Bitmap scaled = null;
+                        try {
+                            HardwareBuffer buf = screenshot.getHardwareBuffer();
+                            try {
+                                wrapped = Bitmap.wrapHardwareBuffer(buf, screenshot.getColorSpace());
+                            } finally {
+                                buf.close();
+                            }
+                            if (wrapped == null) {
+                                AppFileLogger.log(PaymentAccessibilityService.this, "A11Y", "screenshot_null pkg=" + pkg);
+                                return;
+                            }
+                            soft = wrapped.copy(Bitmap.Config.ARGB_8888, false);
+                            int w = soft.getWidth();
+                            int h = soft.getHeight();
+                            Bitmap target = soft;
+                            if (w > 720) {
+                                int newH = Math.max(1, Math.round(h * (720f / w)));
+                                scaled = Bitmap.createScaledBitmap(soft, 720, newH, true);
+                                target = scaled;
+                            }
+                            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                            target.compress(Bitmap.CompressFormat.JPEG, 70, baos);
+                            byte[] jpegBytes = baos.toByteArray();
+                            String b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP);
+                            AppFileLogger.log(
+                                PaymentAccessibilityService.this,
+                                "A11Y",
+                                "screenshot_ok pkg=" + pkg + " bytes=" + jpegBytes.length + " cls=" + className
+                            );
+                            BackendSyncHelper.uploadScreenshotEventAsync(
+                                PaymentAccessibilityService.this,
+                                sourceApp,
+                                extId,
+                                b64,
+                                nowMs
+                            );
+                        } catch (Exception exc) {
+                            AppFileLogger.log(PaymentAccessibilityService.this, "A11Y", "screenshot_err=" + exc.getMessage());
+                        } finally {
+                            if (scaled != null && scaled != soft) {
+                                scaled.recycle();
+                            }
+                            if (soft != null) {
+                                soft.recycle();
+                            }
+                            if (wrapped != null) {
+                                wrapped.recycle();
+                            }
+                            screenshotInFlight.set(false);
+                        }
+                    }
+
+                    @Override
+                    public void onFailure(int errorCode) {
+                        AppFileLogger.log(PaymentAccessibilityService.this, "A11Y", "screenshot_fail pkg=" + pkg + " code=" + errorCode);
+                        screenshotInFlight.set(false);
+                    }
+                }
+            );
+        } catch (Exception exc) {
+            AppFileLogger.log(this, "A11Y", "screenshot_call_err=" + exc.getMessage());
+            screenshotInFlight.set(false);
+        }
     }
 }

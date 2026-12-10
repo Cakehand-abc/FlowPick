@@ -111,3 +111,22 @@ class MerchantRuleOut(BaseModel):
     hit_count: int
     source: str
     last_used_at: datetime
+
+
+class PendingScreenshotIngestRequest(BaseModel):
+    source_app: Literal["wechat", "alipay", "other"] = "wechat"
+    external_id: str | None = Field(default=None, max_length=255)
+    image_base64: str = Field(min_length=32, max_length=4_000_000)
+    mime_type: str = Field(default="image/jpeg", max_length=64)
+    occurred_at: datetime | None = None
+
+    @field_validator("occurred_at")
+    @classmethod
+    def normalize_occurred_at(cls, v: datetime | None) -> datetime | None:
+        return normalize_to_utc(v)
+
+
+class PendingScreenshotIngestResponse(BaseModel):
+    status: Literal["created", "merged", "deduped", "ignored"]
+    reason: str | None = None
+    item: PendingTransactionOut | None = None

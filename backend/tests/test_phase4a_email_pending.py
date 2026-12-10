@@ -1000,3 +1000,66 @@ async def test_promo_push_notifications_excluded_from_parsing(
         )
         is None
     )
+
+
+@pytest.mark.asyncio
+async def test_ingest_payment_screenshot_vlm_success_and_ignored(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Screenshot endpoint parses receipt via VLM into pending/tx and ignores non-receipts."""
+    from app.models.account import Account
+    from app.services import email_parser
+
+    user = User(username="vlm_shot_u", password_hash="hashed", display_name="VLM")
+    db_session.add(user)
+    await db_session.flush()
+    db_session.add(Ledger(owner_id=user.id, name="默认账本", is_default=True))
+    db_session.add(Account(user_id=user.id, name="微信零钱", type="wechat", balance_cents=5000))
+    await db_session.commit()
+
+    async def _fake_vlm(image_base64: str, mime_type: str, source_app: str):
+        if image_base64.startswith("NOT_RECEIPT"):
+            return {"is_payment_receipt": False, "reject_reason": "普通聊天页面"}
+        return {
+            "is_payment_receipt": True,
+            "type": "expense",
+            "amount_yuan": 16.9,
+            "merchant": "大米先生",
+            "goods": "午餐",
+            "payment_method": "微信零钱",
+            "card_last4": None,
+            "occurred_at": "2026-12-10 11:41:23",
+        }
+
+    monkeypatch.setattr(email_parser, "parse_payment_screenshot_by_vlm", _fake_vlm)
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+
+    r_ign = await async_client.post(
+        "/api/v1/pending/ingest-screenshot",
+        headers=headers,
+        json={
+            "source_app": "wechat",
+            "image_base64": "NOT_RECEIPT_" + "A" * 40,
+            "mime_type": "image/jpeg",
+        },
+    )
+    assert r_ign.status_code == 200, r_ign.text
+    assert r_ign.json()["status"] == "ignored"
+
+    r_ok = await async_client.post(
+        "/api/v1/pending/ingest-screenshot",
+        headers=headers,
+        json={
+            "source_app": "wechat",
+            "external_id": "vlm:test:1690",
+            "image_base64": "RECEIPT_IMG_" + "A" * 40,
+            "mime_type": "image/jpeg",
+        },
+    )
+    assert r_ok.status_code == 200, r_ok.text
+    body = r_ok.json()
+    assert body["status"] == "created"
+    assert body["item"]["amount_cents"] == 1690
+    assert body["item"]["merchant"] == "大米先生"

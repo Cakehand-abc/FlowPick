@@ -143,6 +143,44 @@ public final class BackendSyncHelper {
         SYNC_EXECUTOR.execute(() -> uploadPaymentEventSync(appCtx, event));
     }
 
+    public static void uploadScreenshotEventAsync(
+        Context context,
+        String sourceApp,
+        String externalId,
+        String base64Jpeg,
+        long capturedAtMs
+    ) {
+        final Context appCtx = context.getApplicationContext();
+        SYNC_EXECUTOR.execute(() -> {
+            try {
+                JSONObject body = new JSONObject();
+                body.put("source_app", sourceApp);
+                body.put("external_id", externalId);
+                body.put("image_base64", base64Jpeg);
+                body.put("mime_type", "image/jpeg");
+                body.put("occurred_at", toIsoUtc(capturedAtMs));
+                String respText = requestWithAutoRefresh(
+                    appCtx,
+                    "POST",
+                    "/api/v1/pending/ingest-screenshot",
+                    body
+                );
+                if (respText == null) {
+                    AppFileLogger.log(appCtx, "SYNC", "upload_screenshot fail ext=" + externalId);
+                } else {
+                    JSONObject resp = new JSONObject(respText);
+                    AppFileLogger.log(
+                        appCtx,
+                        "SYNC",
+                        "upload_screenshot ok ext=" + externalId + " status=" + resp.optString("status", "")
+                    );
+                }
+            } catch (Exception exc) {
+                AppFileLogger.log(appCtx, "SYNC", "upload_screenshot error=" + exc.getMessage());
+            }
+        });
+    }
+
     public static boolean uploadPaymentEventSync(Context context, JSONObject event) {
         String externalId = event.optString("externalId", "");
         String rawTitle = event.optString("rawTitle", "");
@@ -369,7 +407,7 @@ public final class BackendSyncHelper {
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod(method);
             conn.setConnectTimeout(8000);
-            conn.setReadTimeout(10000);
+            conn.setReadTimeout(45000);
             conn.setRequestProperty("Authorization", "Bearer " + token);
             if (jsonBody != null) {
                 conn.setDoOutput(true);
