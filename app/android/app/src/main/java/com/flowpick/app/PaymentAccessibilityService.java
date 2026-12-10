@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService;
 import android.content.Intent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 
 import org.json.JSONObject;
 
@@ -36,9 +37,11 @@ public class PaymentAccessibilityService extends AccessibilityService {
     );
     private static final Pattern YEN_AMOUNT_RE = Pattern.compile("(?:¥|￥)\\s*(\\d+(?:\\.\\d{1,2})?)");
     private static final Pattern YUAN_AMOUNT_RE = Pattern.compile("(\\d+(?:\\.\\d{1,2})?)\\s*元");
+    private static final Pattern SIGNED_DECIMAL_RE = Pattern.compile("(?<![\\d.])-(\\d+\\.\\d{2})(?!\\d)");
     private static volatile boolean serviceRunning = false;
 
     private final Map<String, Long> recentDedup = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastProbeLogMs = new ConcurrentHashMap<>();
 
     public static boolean isServiceRunning() {
         return serviceRunning;
@@ -101,12 +104,54 @@ public class PaymentAccessibilityService extends AccessibilityService {
                 }
             }
         }
-        if (texts.isEmpty()) {
-            return;
+        int winCount = 0;
+        if (texts.isEmpty() || !containsAny(String.join("\n", texts), RECEIPT_MARKERS)) {
+            List<AccessibilityWindowInfo> windows = getWindows();
+            if (windows != null) {
+                winCount = windows.size();
+                List<String> winTexts = new ArrayList<>(texts);
+                for (AccessibilityWindowInfo w : windows) {
+                    if (w == null) {
+                        continue;
+                    }
+                    AccessibilityNodeInfo wRoot = w.getRoot();
+                    if (wRoot == null) {
+                        continue;
+                    }
+                    CharSequence wPkg = wRoot.getPackageName();
+                    if (wPkg != null && pkg.equals(wPkg.toString())) {
+                        List<String> part = new ArrayList<>();
+                        collectTexts(wRoot, part, 0);
+                        for (String s : part) {
+                            if (winTexts.size() >= 250) {
+                                break;
+                            }
+                            if (!winTexts.contains(s)) {
+                                winTexts.add(s);
+                            }
+                        }
+                    }
+                }
+                if (!winTexts.isEmpty()
+                    && (texts.isEmpty() || containsAny(String.join("\n", winTexts), RECEIPT_MARKERS))) {
+                    texts = winTexts;
+                }
+            }
         }
-
         String joined = String.join("\n", texts);
-        if (!containsAny(joined, RECEIPT_MARKERS)) {
+        if (texts.isEmpty() || !containsAny(joined, RECEIPT_MARKERS)) {
+            long probeNow = System.currentTimeMillis();
+            Long prevProbe = lastProbeLogMs.get(pkg);
+            if (prevProbe == null || (probeNow - prevProbe) >= 3_000L) {
+                lastProbeLogMs.put(pkg, probeNow);
+                String flat = joined.replace('\n', ' ');
+                String sample = flat.substring(0, Math.min(100, flat.length()));
+                AppFileLogger.log(
+                    this,
+                    "A11Y",
+                    "probe pkg=" + pkg + " win=" + winCount + " texts=" + texts.size() + " sample=" + sample
+                );
+            }
             return;
         }
         if (containsAny(joined, PRE_PAY_IGNORE_MARKERS)) {
@@ -234,6 +279,10 @@ public class PaymentAccessibilityService extends AccessibilityService {
         Matcher m2 = YUAN_AMOUNT_RE.matcher(text);
         if (m2.find()) {
             return m2.group(1);
+        }
+        Matcher m3 = SIGNED_DECIMAL_RE.matcher(text);
+        if (m3.find()) {
+            return m3.group(1);
         }
         return null;
     }
