@@ -28,22 +28,24 @@ const postNotifyGranted = ref(true)
 const smsGranted = ref(false)
 const batteryIgnored = ref(false)
 const accessibilityGranted = ref(false)
+const accessibilityRunning = ref(false)
 const bgUploadEnabled = ref(paymentBridge.getBgUploadEnabled())
 const uploadingLogs = ref(false)
 
 async function refreshNotifyPermission(): Promise<void> {
-  const [nGranted, pGranted, sGranted, bIgnored, aGranted] = await Promise.all([
+  const [nGranted, pGranted, sGranted, bIgnored, aStatus] = await Promise.all([
     paymentBridge.checkPermission(),
     paymentBridge.checkPostNotificationPermission(),
     paymentBridge.checkSmsPermission(),
     paymentBridge.checkBatteryOptimizationIgnored(),
-    paymentBridge.checkAccessibilityPermission(),
+    paymentBridge.checkAccessibilityStatus(),
   ])
   notifyGranted.value = nGranted
   postNotifyGranted.value = pGranted
   smsGranted.value = sGranted
   batteryIgnored.value = bIgnored
-  accessibilityGranted.value = aGranted
+  accessibilityGranted.value = aStatus.granted
+  accessibilityRunning.value = aStatus.running
 }
 
 async function handleRequestSms(): Promise<void> {
@@ -254,7 +256,7 @@ async function handleUploadClientLogs(): Promise<void> {
       <van-cell
         title="1. 支付成功页只读捕获（仅微信/支付宝）"
         label="说明：招行等银行 App 会将系统无障碍误判为「共享屏幕」而拦截；用银行卡建议关闭本项，改用下方通知/短信/QQ邮箱"
-        :value="accessibilityGranted ? '已开启' : '未开启'"
+        :value="accessibilityRunning ? '运行中' : (accessibilityGranted ? '已断开(点此重开)' : '未开启')"
         is-link
         @click="paymentBridge.openAccessibilitySettings()"
       />

@@ -87,8 +87,9 @@ public class PaymentAccessibilityService extends AccessibilityService {
         if (root != null) {
             collectTexts(root, texts, 0);
         }
+        AccessibilityNodeInfo src = null;
         if (texts.isEmpty() || !containsAny(String.join("\n", texts), RECEIPT_MARKERS)) {
-            AccessibilityNodeInfo src = event.getSource();
+            src = event.getSource();
             if (src != null) {
                 AccessibilityNodeInfo top = src;
                 for (int i = 0; i < 20; i++) {
@@ -117,7 +118,11 @@ public class PaymentAccessibilityService extends AccessibilityService {
                 AppFileLogger.log(
                     this,
                     "A11Y",
-                    "probe pkg=" + pkg + " texts=" + texts.size() + " sample=" + sample
+                    "probe pkg=" + pkg
+                        + " rootNull=" + (root == null)
+                        + " srcNull=" + (src == null)
+                        + " texts=" + texts.size()
+                        + " sample=" + sample
                 );
             }
             return;
