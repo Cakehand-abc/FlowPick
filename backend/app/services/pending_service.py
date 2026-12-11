@@ -516,6 +516,134 @@ async def ingest_candidate(
         )
         return await _to_pending_out(db, ignored_row), "skipped"
 
+    # 0c. Same-merchant a11y/vlm animation-frame / discount refinement within ±15s
+    if (
+        payload.external_id
+        and (
+            payload.external_id.startswith("a11y:")
+            or payload.external_id.startswith("vlm:")
+        )
+        and parsed.type == "expense"
+        and normalize_merchant(parsed.merchant)
+    ):
+        norm_m = normalize_merchant(parsed.merchant)
+        win15_start = parsed.occurred_at - timedelta(seconds=15)
+        win15_end = parsed.occurred_at + timedelta(seconds=15)
+        frame_cands = (
+            await db.scalars(
+                select(PendingTransaction)
+                .where(
+                    PendingTransaction.user_id == user_id,
+                    PendingTransaction.status.in_(("pending", "confirmed")),
+                    PendingTransaction.type == "expense",
+                    PendingTransaction.amount_cents != parsed.amount_cents,
+                    PendingTransaction.occurred_at >= win15_start,
+                    PendingTransaction.occurred_at <= win15_end,
+                    or_(
+                        PendingTransaction.external_id.like("a11y:%"),
+                        PendingTransaction.external_id.like("vlm:%"),
+                    ),
+                )
+                .order_by(PendingTransaction.id.asc())
+            )
+        ).all()
+        matched_frame = next(
+            (c for c in frame_cands if normalize_merchant(c.merchant) == norm_m),
+            None,
+        )
+        if matched_frame is not None:
+            is_better_discount_frame = parsed.amount_cents < matched_frame.amount_cents and (
+                matched_frame.card_last4 is None or parsed.card_last4 is not None
+            )
+            is_stale_full_frame = (
+                parsed.amount_cents > matched_frame.amount_cents
+                and matched_frame.card_last4 is not None
+                and parsed.card_last4 is None
+            )
+            if is_better_discount_frame:
+                old_amt = matched_frame.amount_cents
+                matched_frame.amount_cents = parsed.amount_cents
+                matched_frame.card_last4 = parsed.card_last4 or matched_frame.card_last4
+                matched_frame.matched_account_id = (
+                    matched_account_id or matched_frame.matched_account_id
+                )
+                matched_frame.raw_excerpt = payload.raw_text[:500]
+                if (
+                    matched_frame.status == "confirmed"
+                    and matched_frame.confirmed_tx_id is not None
+                ):
+                    tx = await db.get(Transaction, matched_frame.confirmed_tx_id)
+                    if tx is not None and not tx.is_deleted:
+                        old_acc = await db.get(Account, tx.account_id)
+                        if old_acc is not None:
+                            old_acc.balance_cents += old_amt
+                        new_acc_id = matched_account_id or tx.account_id
+                        tx.amount_cents = parsed.amount_cents
+                        tx.account_id = new_acc_id
+                        new_acc = await db.get(Account, new_acc_id)
+                        if new_acc is not None:
+                            new_acc.balance_cents -= parsed.amount_cents
+                merged_row = PendingTransaction(
+                    user_id=user_id,
+                    ledger_id=ledger_id,
+                    source=payload.source,
+                    external_id=payload.external_id,
+                    fingerprint=fingerprint,
+                    status="merged",
+                    type=parsed.type,
+                    amount_cents=parsed.amount_cents,
+                    occurred_at=parsed.occurred_at,
+                    card_last4=parsed.card_last4,
+                    matched_account_id=matched_account_id,
+                    suggested_category_id=matched_frame.suggested_category_id,
+                    merchant=parsed.merchant,
+                    raw_subject=payload.raw_subject[:255],
+                    raw_excerpt=payload.raw_text[:500],
+                    merged_into_id=matched_frame.id,
+                    confirmed_tx_id=matched_frame.confirmed_tx_id,
+                    classification_source="rule",
+                    classification_confidence=10000,
+                    classification_reason="同笔支付动画折后帧合并更新",
+                )
+                db.add(merged_row)
+                raced = await _commit_or_return_existing(
+                    db, user_id, payload.source, payload.external_id
+                )
+                if raced is not None:
+                    return await _to_pending_out(db, raced), "skipped"
+                await db.refresh(matched_frame)
+                return await _to_pending_out(db, matched_frame), "merged"
+            if is_stale_full_frame:
+                merged_row = PendingTransaction(
+                    user_id=user_id,
+                    ledger_id=ledger_id,
+                    source=payload.source,
+                    external_id=payload.external_id,
+                    fingerprint=fingerprint,
+                    status="merged",
+                    type=parsed.type,
+                    amount_cents=parsed.amount_cents,
+                    occurred_at=parsed.occurred_at,
+                    card_last4=parsed.card_last4,
+                    matched_account_id=matched_account_id,
+                    suggested_category_id=matched_frame.suggested_category_id,
+                    merchant=parsed.merchant,
+                    raw_subject=payload.raw_subject[:255],
+                    raw_excerpt=payload.raw_text[:500],
+                    merged_into_id=matched_frame.id,
+                    confirmed_tx_id=matched_frame.confirmed_tx_id,
+                    classification_source="rule",
+                    classification_confidence=10000,
+                    classification_reason="同笔支付旧原价帧自动忽略合并",
+                )
+                db.add(merged_row)
+                raced = await _commit_or_return_existing(
+                    db, user_id, payload.source, payload.external_id
+                )
+                if raced is not None:
+                    return await _to_pending_out(db, raced), "skipped"
+                return await _to_pending_out(db, matched_frame), "merged"
+
     # 1. Check if already recorded as a confirmed/manual Transaction in ±5 min (skip LLM!)
     tx_dedup_filters = [
         Transaction.user_id == user_id,

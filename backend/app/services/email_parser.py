@@ -189,6 +189,11 @@ _PROMO_EXCLUDE_KEYWORDS = (
     "即将过期",
     "红包过期",
     "优惠过期",
+    "碰一下红包",
+    "支付立减",
+    "赶快去抢",
+    "数量有限",
+    "周末到店",
 )
 
 _CATEGORY_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (

@@ -1063,3 +1063,125 @@ async def test_ingest_payment_screenshot_vlm_success_and_ignored(
     assert body["status"] == "created"
     assert body["item"]["amount_cents"] == 1690
     assert body["item"]["merchant"] == "大米先生"
+
+
+@pytest.mark.asyncio
+async def test_a11y_animation_discount_frame_refines_tx_and_blocks_touch_promo(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """碰一下红包 promo is filtered; 15.36+card frame 1s after 15.46 refines single tx."""
+    from datetime import UTC, datetime
+
+    from sqlalchemy import select
+
+    from app.models.account import Account
+    from app.models.category import Category
+    from app.models.transaction import Transaction
+    from app.schemas.pending import PendingIngestRequest
+    from app.services import email_parser, pending_service
+    from app.services.category_classifier import ClassificationResult
+    from app.services.email_parser import ParsedCandidate
+
+    monkeypatch.setattr(settings, "LLM_API_KEY", "")
+    assert (
+        await email_parser.parse_candidate(
+            "最高6元碰一下红包",
+            "周末到店碰一下支付立减，数量有限，赶快去抢～",
+        )
+        is None
+    )
+
+    user = User(username="anim_u", password_hash="hashed", display_name="Anim")
+    db_session.add(user)
+    await db_session.flush()
+    db_session.add(Ledger(owner_id=user.id, name="默认账本", is_default=True))
+    alipay = Account(user_id=user.id, name="支付宝", type="alipay", balance_cents=10_000)
+    icbc = Account(
+        user_id=user.id, name="工行卡", type="bank", card_last4="2152", balance_cents=10_000
+    )
+    dining = Category(user_id=user.id, name="餐饮", type="expense", icon="food")
+    db_session.add_all([alipay, icbc, dining])
+    await db_session.commit()
+
+    monkeypatch.setattr(settings, "AUTO_CONFIRM_PENDING_ENABLED", True)
+    t0 = datetime(2026, 12, 11, 3, 37, 20, tzinfo=UTC)
+    t1 = datetime(2026, 12, 11, 3, 37, 21, tzinfo=UTC)
+
+    async def _fake_parse(raw_subject: str, raw_text: str, occurred_at=None, **kwargs):
+        if "15.36" in raw_text:
+            return ParsedCandidate(
+                type="expense",
+                amount_cents=1536,
+                occurred_at=t1,
+                card_last4="2152",
+                merchant="大米先生",
+                suggested_category_name="餐饮",
+            )
+        return ParsedCandidate(
+            type="expense",
+            amount_cents=1546,
+            occurred_at=t0,
+            card_last4=None,
+            merchant="大米先生",
+            suggested_category_name="餐饮",
+        )
+
+    monkeypatch.setattr(pending_service, "parse_candidate", _fake_parse)
+
+    async def _fake_classify(db, user_id, tx_type, merchant, raw_subject, raw_text, amount_cents):
+        return ClassificationResult(
+            category_id=dining.id,
+            source="llm",
+            confidence=9500,
+            reason="大米先生属于餐饮消费",
+        )
+
+    monkeypatch.setattr(pending_service, "classify_transaction", _fake_classify)
+
+    p1, a1 = await pending_service.ingest_candidate(
+        db_session,
+        user.id,
+        PendingIngestRequest(
+            source="android_notify",
+            external_id="a11y:alipay:1:15.46",
+            raw_subject="支付宝付款成功页",
+            raw_text="已支付 15.46 元\n支付成功\n大米先生\n￥15.46\n完成",
+            occurred_at=t0,
+        ),
+    )
+    assert a1 == "created"
+    assert p1.status == "confirmed"
+
+    p2, a2 = await pending_service.ingest_candidate(
+        db_session,
+        user.id,
+        PendingIngestRequest(
+            source="android_notify",
+            external_id="a11y:alipay:1:15.36",
+            raw_subject="支付宝付款成功页",
+            raw_text=(
+                "已支付 15.36 元\n支付成功\n￥15.36\n大米先生\n"
+                "￥15.46\n到店支付红包\n-￥0.10\n付款方式\n工商银行信用卡(2152)"
+            ),
+            occurred_at=t1,
+        ),
+    )
+    assert a2 == "merged"
+    assert p2.amount_cents == 1536
+
+    txs = (
+        await db_session.scalars(
+            select(Transaction).where(
+                Transaction.user_id == user.id,
+                Transaction.is_deleted.is_(False),
+            )
+        )
+    ).all()
+    assert len(txs) == 1
+    assert txs[0].amount_cents == 1536
+    assert txs[0].account_id == icbc.id
+    await db_session.refresh(alipay)
+    await db_session.refresh(icbc)
+    assert alipay.balance_cents == 10_000
+    assert icbc.balance_cents == 10_000 - 1536
