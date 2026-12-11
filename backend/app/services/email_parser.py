@@ -213,7 +213,14 @@ _PROMO_EXCLUDE_KEYWORDS = (
     "赶快去抢",
     "数量有限",
     "周末到店",
+    "1分钱",
+    "一分钱",
+    "乘车券",
+    "折乘车",
+    "五折",
+    "5折",
 )
+_PROMO_COUPON_RE = re.compile(r"领\d+张.{0,12}券")
 
 _CATEGORY_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
     (
@@ -624,6 +631,7 @@ async def parse_candidate(
     if (
         any(kw in combined for kw in _RECAP_EXCLUDE_KEYWORDS)
         or any(kw in combined for kw in _PROMO_EXCLUDE_KEYWORDS)
+        or bool(_PROMO_COUPON_RE.search(combined))
         or any(kw in combined for kw in _INVEST_EXCLUDE_KEYWORDS)
         or any(kw in combined for kw in _INTERNAL_TRANSFER_EXCLUDE_KEYWORDS)
         or _is_self_transfer(combined, owned_card_last4s)

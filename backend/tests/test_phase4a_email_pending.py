@@ -1000,6 +1000,13 @@ async def test_promo_push_notifications_excluded_from_parsing(
         )
         is None
     )
+    assert (
+        await email_parser.parse_candidate(
+            "【1分钱解锁5折乘车】",
+            "支付1分钱，领4张支付宝五折乘车券。",
+        )
+        is None
+    )
 
 
 @pytest.mark.asyncio
