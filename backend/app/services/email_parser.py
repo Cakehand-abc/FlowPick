@@ -83,15 +83,34 @@ _INTERNAL_TRANSFER_EXCLUDE_KEYWORDS = (
     "余额宝转出",
     "零钱通转入",
     "零钱通转出",
+    "微信零钱提现",
+    "零钱提现",
+    "余额提现",
+    "支付宝提现",
+    "提现到银行卡",
+    "个人结汇",
+    "个人购汇",
+    "结售汇",
+    "结汇",
+    "购汇",
+    "数字人民币存入银行卡",
+    "数字人民币转入",
+    "数字人民币转出",
 )
 _SELF_TRANSFER_MARKERS = (
     "实时转至他行",
     "他行实时转入",
+    "他行汇入",
+    "本行转入",
+    "本行转出",
     "转账汇款",
     "跨行转出",
     "跨行转入",
     "转账成功",
     "收款账户",
+    "对方户名",
+    "转给",
+    "银行卡转账",
     "建行转账成功页",
 )
 _TREASURY_TRANSFER_KEYWORDS = (
@@ -331,12 +350,15 @@ def _is_self_transfer(
         return False
     owner_name = settings.OWNER_REAL_NAME.strip()
     if owner_name and re.search(
-        rf"(?:收款人|收款账户|付方|付款人)[：:\s]*{re.escape(owner_name)}",
+        rf"(?:收款人|收款账户|付方|付款人|对方户名|户名|转给|财付通-)[：:\s]*{re.escape(owner_name)}",
         combined,
     ):
         return True
     if owned_card_last4s:
-        m = re.search(r"收款账户[\s\S]{0,40}?\*{2,}(\d{4})", combined)
+        m = re.search(
+            r"(?:收款账户[\s\S]{0,40}?\*{2,}|对方账户尾号[：:\s]*)(\d{4})",
+            combined,
+        )
         if m and m.group(1) in owned_card_last4s:
             return True
     return False

@@ -1185,3 +1185,61 @@ async def test_a11y_animation_discount_frame_refines_tx_and_blocks_touch_promo(
     await db_session.refresh(icbc)
     assert alipay.balance_cents == 10_000
     assert icbc.balance_cents == 10_000 - 1536
+
+
+@pytest.mark.asyncio
+async def test_self_transfers_fx_and_wechat_cashout_filtered_but_redpacket_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Self-transfers, FX conversion, and WeChat cashout are excluded; redpacket cashout stays."""
+    from app.services import email_parser
+
+    monkeypatch.setattr(settings, "LLM_API_KEY", "")
+    monkeypatch.setattr(settings, "OWNER_REAL_NAME", "胡吉涵")
+
+    # 1. WeChat zero-change withdrawal to own bank card
+    s1_subj, s1_txt = (
+        "一卡通账户变动通知",
+        "您账户1802于12月11日14:24收款13.82元，余额13.94，备注：财付通-胡吉涵-微信零钱提现",
+    )
+    assert await email_parser.parse_candidate(s1_subj, s1_txt) is None
+    assert email_parser.extract_internal_transfer_signal(s1_subj, s1_txt) is not None
+
+    # 2. Personal FX conversion
+    assert (
+        await email_parser.parse_candidate(
+            "银行短信提醒",
+            "您尾号5416信用卡12月11日14:37手机银行支出(个人结汇)0.43美元。【工商银行】",
+        )
+        is None
+    )
+
+    # 3. Other-bank incoming transfer with 对方户名 & 对方账户尾号
+    s3_subj, s3_txt = (
+        "工商银行",
+        "您尾号5416信用卡12月11日14:39收入(他行汇入)590.45元，对方户名：胡吉涵，对方账户尾号：0453。",
+    )
+    assert await email_parser.parse_candidate(s3_subj, s3_txt, owned_card_last4s={"0453"}) is None
+    assert (
+        email_parser.extract_internal_transfer_signal(
+            s3_subj, s3_txt, owned_card_last4s={"0453"}
+        )
+        is not None
+    )
+
+    # 4. Same-bank incoming transfer (本行转入)
+    s4_subj, s4_txt = (
+        "一卡通账户变动通知",
+        "您账户0453于12月11日收到本行转入人民币40.00，余额40.00，付方胡吉涵（3752），备注：转账",
+    )
+    assert await email_parser.parse_candidate(s4_subj, s4_txt) is None
+    assert email_parser.extract_internal_transfer_signal(s4_subj, s4_txt) is not None
+
+    # 5. Activity redpacket cashout still counts as income
+    rp = await email_parser.parse_candidate(
+        "一卡通账户变动通知",
+        "您账户0453于12月09日收款0.10元，备注：活动现金红包提现",
+    )
+    assert rp is not None
+    assert rp.type == "income"
+    assert rp.amount_cents == 10
