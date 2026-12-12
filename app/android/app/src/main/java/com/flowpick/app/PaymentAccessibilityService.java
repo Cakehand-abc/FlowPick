@@ -48,6 +48,9 @@ public class PaymentAccessibilityService extends AccessibilityService {
     private static final Pattern YEN_AMOUNT_RE = Pattern.compile("(?:¥|￥)\\s*(\\d+(?:\\.\\d{1,2})?)");
     private static final Pattern YUAN_AMOUNT_RE = Pattern.compile("(\\d+(?:\\.\\d{1,2})?)\\s*元");
     private static final Pattern SIGNED_DECIMAL_RE = Pattern.compile("(?<![\\d.])-(\\d+\\.\\d{2})(?!\\d)");
+    private static final List<String> PAY_HINT_MARKERS = Arrays.asList(
+        "返回商家", "完成支付", "支付详情", "账单详情"
+    );
     private static volatile boolean serviceRunning = false;
 
     private final Map<String, Long> recentDedup = new ConcurrentHashMap<>();
@@ -139,7 +142,9 @@ public class PaymentAccessibilityService extends AccessibilityService {
                         + " sample=" + sample
                 );
             }
-            if (texts.isEmpty() || isLikelyPaymentClass(className)) {
+            if (texts.isEmpty()
+                || isLikelyPaymentClass(className)
+                || (YEN_AMOUNT_RE.matcher(joined).find() && containsAny(joined, PAY_HINT_MARKERS))) {
                 maybeCaptureScreenshotFallback(pkg, className);
             }
             return;
