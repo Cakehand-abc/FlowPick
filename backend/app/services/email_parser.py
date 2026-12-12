@@ -221,6 +221,16 @@ _PROMO_EXCLUDE_KEYWORDS = (
     "5折",
 )
 _PROMO_COUPON_RE = re.compile(r"领\d+张.{0,12}券")
+_PROMO_EXTRA_KEYWORDS = ("随机立减", "即可参与", "参与活动", "连续30天", "天天立减")
+_ACCOUNT_EVIDENCE_KEYWORDS = ("尾号", "账户", "余额", "卡号", "交易流水")
+
+
+def _is_bracket_title_promo(raw_subject: str, combined: str) -> bool:
+    """Bank-app pushes titled like 【xxx】 without any account evidence are marketing."""
+    subj = raw_subject.strip()
+    if not (subj.startswith("【") and subj.endswith("】")):
+        return False
+    return not any(kw in combined for kw in _ACCOUNT_EVIDENCE_KEYWORDS)
 
 _CATEGORY_KEYWORDS: tuple[tuple[tuple[str, ...], str], ...] = (
     (
@@ -632,6 +642,8 @@ async def parse_candidate(
         any(kw in combined for kw in _RECAP_EXCLUDE_KEYWORDS)
         or any(kw in combined for kw in _PROMO_EXCLUDE_KEYWORDS)
         or bool(_PROMO_COUPON_RE.search(combined))
+        or any(kw in combined for kw in _PROMO_EXTRA_KEYWORDS)
+        or _is_bracket_title_promo(raw_subject, combined)
         or any(kw in combined for kw in _INVEST_EXCLUDE_KEYWORDS)
         or any(kw in combined for kw in _INTERNAL_TRANSFER_EXCLUDE_KEYWORDS)
         or _is_self_transfer(combined, owned_card_last4s)

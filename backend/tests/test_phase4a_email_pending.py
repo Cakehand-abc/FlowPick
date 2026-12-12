@@ -1007,6 +1007,19 @@ async def test_promo_push_notifications_excluded_from_parsing(
         )
         is None
     )
+    assert (
+        await email_parser.parse_candidate(
+            "【享连续30天支付宝随机立减】",
+            "支付0.99元即可参与。",
+        )
+        is None
+    )
+    # bracket-titled push WITH account evidence must still parse
+    real = await email_parser.parse_candidate(
+        "【招商银行】",
+        "您账户0453于12月11日08:17银联扣款人民币3.97元，余额0.00元",
+    )
+    assert real is not None and real.amount_cents == 397
 
 
 @pytest.mark.asyncio
