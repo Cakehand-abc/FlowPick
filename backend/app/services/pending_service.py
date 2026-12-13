@@ -32,6 +32,16 @@ from app.services.email_parser import (
     parse_candidate,
 )
 
+RECEIPT_EXT_MIN_CONFIDENCE = 6000
+
+
+def auto_confirm_min_confidence(external_id: str | None) -> int:
+    """Receipt pages (a11y/vlm) carry an explicit merchant, so a looser bar is safe."""
+    if external_id and external_id.startswith(("a11y:", "vlm:")):
+        return min(settings.AUTO_CONFIRM_MIN_CONFIDENCE, RECEIPT_EXT_MIN_CONFIDENCE)
+    return settings.AUTO_CONFIRM_MIN_CONFIDENCE
+
+
 _BANK_EXT_PREFIXES = (
     "cmb.pb",
     "com.icbc",
@@ -840,7 +850,8 @@ async def ingest_candidate(
             and existing_pending.type in ("expense", "income")
             and existing_pending.suggested_category_id is not None
             and not existing_pending.suggested_new_category_name
-            and existing_pending.classification_confidence >= settings.AUTO_CONFIRM_MIN_CONFIDENCE
+            and existing_pending.classification_confidence
+            >= auto_confirm_min_confidence(payload.external_id)
         ):
             acc_id = existing_pending.matched_account_id
             if acc_id is None:
@@ -935,7 +946,7 @@ async def ingest_candidate(
         and pending.type in ("expense", "income")
         and pending.suggested_category_id is not None
         and not pending.suggested_new_category_name
-        and pending.classification_confidence >= settings.AUTO_CONFIRM_MIN_CONFIDENCE
+        and pending.classification_confidence >= auto_confirm_min_confidence(payload.external_id)
     ):
         acc_id = pending.matched_account_id
         if acc_id is None:

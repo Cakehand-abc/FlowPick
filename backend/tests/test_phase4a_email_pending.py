@@ -1022,6 +1022,16 @@ async def test_promo_push_notifications_excluded_from_parsing(
     assert real is not None and real.amount_cents == 397
 
 
+def test_auto_confirm_threshold_is_looser_for_receipt_pages() -> None:
+    from app.services.pending_service import auto_confirm_min_confidence
+
+    base = settings.AUTO_CONFIRM_MIN_CONFIDENCE
+    assert auto_confirm_min_confidence("a11y:wechat:1:2.50") == min(base, 6000)
+    assert auto_confirm_min_confidence("vlm:wechat:250:x") == min(base, 6000)
+    assert auto_confirm_min_confidence("android:com.hihonor.mms:1:2") == base
+    assert auto_confirm_min_confidence(None) == base
+
+
 @pytest.mark.asyncio
 async def test_ingest_payment_screenshot_vlm_success_and_ignored(
     async_client: AsyncClient,
