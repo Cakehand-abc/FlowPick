@@ -230,6 +230,11 @@ def _format_plan_out(state: PortfolioState, plan: RebalancePlan) -> RebalancePla
     }
     instructions_out: list[TradeInstructionOut] = []
     for inst in plan.instructions:
+        platform_label = (
+            "招行 App"
+            if (inst.account_id or "CMB").upper() == "CMB"
+            else (inst.account_id if inst.account_id.endswith("App") else f"{inst.account_id} App")
+        )
         if inst.action == "BUY":
             if inst.split_days and inst.split_days > 1:
                 limit = fund_limit_by_id.get(inst.fund_id)
@@ -238,26 +243,26 @@ def _format_plan_out(state: PortfolioState, plan: RebalancePlan) -> RebalancePla
                     tail_cents = inst.amount_cents % limit
                     if tail_cents == 0:
                         exec_note = (
-                            f"受单日限购 ¥{limit / 100:.2f} 限制：连续 {full_days} 个交易日，"
-                            f"每日买入 ¥{limit / 100:.2f}"
+                            f"请在{platform_label}连续 {full_days} 个交易日，"
+                            f"每日买入 ¥{limit / 100:.2f}（单日限购 ¥{limit / 100:.2f}）"
                         )
                     else:
                         exec_note = (
-                            f"受单日限购 ¥{limit / 100:.2f} 限制：前 {full_days} 个交易日每日买入"
-                            f" ¥{limit / 100:.2f}，最后 1 天补足 ¥{tail_cents / 100:.2f}"
-                            f"（共 {inst.split_days} 天）"
+                            f"请在{platform_label}分 {inst.split_days} 天买入："
+                            f"前 {full_days} 个交易日每日 ¥{limit / 100:.2f}，"
+                            f"最后 1 天补足 ¥{tail_cents / 100:.2f}"
                         )
                 else:
                     daily = inst.amount_cents // inst.split_days
                     exec_note = (
-                        f"受 QDII 单日限购限制，建议拆分为 {inst.split_days} 个交易日买入"
+                        f"请在{platform_label}分 {inst.split_days} 个交易日买入"
                         f"（约 {daily / 100:.2f} 元/日）"
                     )
             else:
-                exec_note = f"一次性买入 {inst.amount_cents / 100:.2f} 元"
+                exec_note = f"在{platform_label}一次性买入 {inst.amount_cents / 100:.2f} 元"
         else:
             exec_note = (
-                f"卖出 {inst.amount_cents / 100:.2f} 元（仅使用免赎回费份额）"
+                f"在{platform_label}卖出 {inst.amount_cents / 100:.2f} 元（仅使用免赎回费份额）"
             )
         instructions_out.append(
             TradeInstructionOut(
@@ -267,6 +272,7 @@ def _format_plan_out(state: PortfolioState, plan: RebalancePlan) -> RebalancePla
                 fund_id=inst.fund_id,
                 fund_code=inst.fund_code,
                 fund_name=inst.fund_name,
+                account_id=inst.account_id,
                 amount_cents=inst.amount_cents,
                 split_days=inst.split_days,
                 reason=inst.reason,
@@ -294,7 +300,10 @@ def _format_plan_out(state: PortfolioState, plan: RebalancePlan) -> RebalancePla
     elif plan.mode == "COLD_START":
         summary = f"冷启动建仓：将 {plan.new_cash_cents / 100:.2f} 元按目标权重分配买入。"
     elif plan.mode == "INCREMENTAL_REDIRECT":
-        summary = "静默期禁止卖出，建议将后续定投/新增资金向低配分组倾斜。"
+        summary = (
+            "当前偏离暂不触发卖出（低于最小卖出额或处于静默保护期），"
+            "建议后续定投/新增资金向低配分组倾斜。"
+        )
     elif plan.mode == "ZERO_SELL_SHORT_CIRCUIT":
         summary = (
             f"零卖出增量再平衡：新增 {plan.new_cash_cents / 100:.2f} 元全部注水低配资产，"
@@ -403,6 +412,9 @@ async def get_invest_overview(
                 effective_value_cents=g.effective_value_cents,
                 target_value_cents=target_val,
                 sellable_free_value_cents=g.sellable_free_value_cents,
+                is_qdii=g.is_qdii,
+                upper_threshold_bp=g.upper_threshold_bp,
+                lower_threshold_bp=g.lower_threshold_bp,
             )
         )
 
@@ -534,6 +546,7 @@ async def get_invest_overview(
                 id=f.id,
                 group_id=f.group_id,
                 group_code=group_code_by_id.get(f.group_id, "") if f.group_id else "",
+                account_id=f.account_id,
                 fund_code=f.fund_code,
                 fund_name=f.fund_name,
                 buy_fee_bp=f.buy_fee_bp,
@@ -541,6 +554,8 @@ async def get_invest_overview(
                 daily_purchase_limit_cents=f.daily_purchase_limit_cents,
                 free_redemption_days=f.free_redemption_days,
                 settle_days=f.settle_days,
+                buy_priority=f.buy_priority,
+                sell_priority=f.sell_priority,
                 ai_exposure_bp=f.ai_exposure_bp,
                 status=f.status,
                 latest_nav_1e4=nav_1e4,
@@ -610,6 +625,8 @@ async def get_invest_overview(
             rebalance_min_aum_cents=state.config.rebalance_min_aum_cents,
             weight_deviation_bp=state.config.weight_deviation_bp,
             min_trade_amount_cents=state.config.min_trade_amount_cents,
+            min_sell_amount_cents=state.config.min_sell_amount_cents,
+            qdii_sell_buffer_bp=state.config.qdii_sell_buffer_bp,
             monthly_trading_days=state.config.monthly_trading_days,
             annual_check_mmdd=state.config.annual_check_mmdd,
         ),
@@ -669,6 +686,8 @@ async def update_invest_config(
         rebalance_min_aum_cents=cfg.rebalance_min_aum_cents,
         weight_deviation_bp=cfg.weight_deviation_bp,
         min_trade_amount_cents=cfg.min_trade_amount_cents,
+        min_sell_amount_cents=cfg.min_sell_amount_cents,
+        qdii_sell_buffer_bp=cfg.qdii_sell_buffer_bp,
         monthly_trading_days=cfg.monthly_trading_days,
         annual_check_mmdd=cfg.annual_check_mmdd,
     )
@@ -740,7 +759,14 @@ async def update_group_weights(
             detail="目标权重总和必须严格等于 10000 bp (100%)",
         )
     for item in payload.weights:
-        by_id[item.group_id].target_weight_bp = item.target_weight_bp
+        grp = by_id[item.group_id]
+        grp.target_weight_bp = item.target_weight_bp
+        if item.is_qdii is not None:
+            grp.is_qdii = item.is_qdii
+        if item.upper_threshold_bp is not None:
+            grp.upper_threshold_bp = item.upper_threshold_bp
+        if item.lower_threshold_bp is not None:
+            grp.lower_threshold_bp = item.lower_threshold_bp
     await db.commit()
     return {"status": "ok"}
 
@@ -768,6 +794,9 @@ async def list_funds(
             "daily_purchase_limit_cents": f.daily_purchase_limit_cents,
             "free_redemption_days": f.free_redemption_days,
             "settle_days": f.settle_days,
+            "account_id": f.account_id,
+            "buy_priority": f.buy_priority,
+            "sell_priority": f.sell_priority,
             "ai_exposure_bp": f.ai_exposure_bp,
             "status": f.status,
         }
@@ -797,6 +826,7 @@ async def create_fund(
     fund = InvestFund(
         user_id=current_user.id,
         group_id=payload.group_id,
+        account_id=payload.account_id.strip(),
         fund_code=payload.fund_code.strip(),
         fund_name=payload.fund_name.strip(),
         buy_fee_bp=payload.buy_fee_bp,
@@ -804,6 +834,8 @@ async def create_fund(
         daily_purchase_limit_cents=payload.daily_purchase_limit_cents,
         free_redemption_days=payload.free_redemption_days,
         settle_days=payload.settle_days,
+        buy_priority=payload.buy_priority,
+        sell_priority=payload.sell_priority,
         ai_exposure_bp=payload.ai_exposure_bp,
         status=payload.status,
     )

@@ -93,6 +93,7 @@ class ClassificationResult:
     reason: str
     suggested_new_category_name: str | None = None
     suggested_new_category_icon: str | None = None
+    is_advertisement: bool = False
 
 
 async def _load_active_categories(
@@ -282,17 +283,24 @@ async def _classify_with_llm_inner(
 
     tier3_args = await _call_llm_tool(
         prompt=(
-            f"请为以下个人账单选择最匹配的分类。可选分类: {candidate_names}。"
-            f"若都不太合适，请返回 OTHER_OR_NEW。\n\n{context_text}"
+            f"请为以下个人账单选择最匹配的分类。可选分类: {candidate_names}。\n"
+            "注意：\n"
+            "1. 如果文本明显是广告推广、活动营销、领券/立减红包弹窗、购车/会员权益宣传、抽奖推送，"
+            "而非用户真实已经完成付款或收款的账单交易，请返回 AD_DROP。\n"
+            "2. 若是真实账单但现有分类都不太合适，请返回 OTHER_OR_NEW。\n\n"
+            f"{context_text}"
         ),
         tool_name="classify_transaction",
         tool_description=(
-            "Classify a bookkeeping transaction into an existing category or OTHER_OR_NEW"
+            "Classify a bookkeeping transaction into an existing category, OTHER_OR_NEW, or AD_DROP"
         ),
         parameters={
             "type": "object",
             "properties": {
-                "category_name": {"type": "string", "enum": [*candidate_names, "OTHER_OR_NEW"]},
+                "category_name": {
+                    "type": "string",
+                    "enum": [*candidate_names, "OTHER_OR_NEW", "AD_DROP"],
+                },
                 "confidence": {"type": "number", "minimum": 0, "maximum": 1},
                 "reason": {"type": "string"},
             },
@@ -306,7 +314,16 @@ async def _classify_with_llm_inner(
     conf = _safe_confidence(tier3_args.get("confidence"), 0.0)
     reason = str(tier3_args.get("reason", ""))[:255]
 
-    if chosen not in {"OTHER_OR_NEW", "其他支出", "其他收入"} and conf >= 0.65:
+    if chosen == "AD_DROP" and conf >= 0.55:
+        return ClassificationResult(
+            category_id=None,
+            source="ai_ad_dropped",
+            confidence=max(0, min(10000, round(conf * 10000))),
+            reason=reason or "AI识别为营销广告，已自动丢弃",
+            is_advertisement=True,
+        )
+
+    if chosen not in {"OTHER_OR_NEW", "AD_DROP", "其他支出", "其他收入"} and conf >= 0.65:
         cat = cats_by_name.get(chosen)
         if cat is not None:
             return ClassificationResult(
@@ -318,16 +335,24 @@ async def _classify_with_llm_inner(
 
     tier4_args = await _call_llm_tool(
         prompt=(
-            "该账单未能高置信归入常规分类，请做最终决策："
-            f"归入最贴切的已有分类 {list(cats_by_name.keys())}，"
-            f"或提议新建一个 2~6 字简洁中文自定义分类。\n\n{context_text}"
+            "该记录未能高置信归入常规分类，请做最终决策：\n"
+            "1. 若内容为广告推广、权益领取、红包弹窗、活动宣传而非真实消费/收款，"
+            "action 必须选 drop_advertisement，系统将直接丢弃不打扰用户；\n"
+            f"2. 否则可归入已有分类 {list(cats_by_name.keys())} (map_existing)，"
+            "或直接新建一个 2~6 字简洁中文自定义分类 (propose_new_category)。\n\n"
+            f"{context_text}"
         ),
         tool_name="resolve_unmatched_category",
-        tool_description="Map unmatched transaction to existing category or propose a new category",
+        tool_description=(
+            "Drop non-transaction advertisement, map to existing category, or create a new category"
+        ),
         parameters={
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["map_existing", "propose_new_category"]},
+                "action": {
+                    "type": "string",
+                    "enum": ["map_existing", "propose_new_category", "drop_advertisement"],
+                },
                 "category_name": {"type": "string"},
                 "icon_key": {"type": "string", "enum": sorted(VALID_ICON_KEYS)},
                 "confidence": {"type": "number", "minimum": 0, "maximum": 1},
@@ -347,6 +372,14 @@ async def _classify_with_llm_inner(
     )
     t4_reason = str(tier4_args.get("reason", ""))[:255]
 
+    if action == "drop_advertisement":
+        return ClassificationResult(
+            category_id=None,
+            source="ai_ad_dropped",
+            confidence=t4_conf,
+            reason=t4_reason or "AI识别为营销广告，已自动丢弃",
+            is_advertisement=True,
+        )
     if action == "map_existing":
         cat = cats_by_name.get(t4_name)
         if cat is not None:

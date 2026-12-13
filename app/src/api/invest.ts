@@ -5,6 +5,8 @@ export interface InvestConfig {
   rebalance_min_aum_cents: number
   weight_deviation_bp: number
   min_trade_amount_cents: number
+  min_sell_amount_cents?: number
+  qdii_sell_buffer_bp?: number
   monthly_trading_days: number
   annual_check_mmdd: string
 }
@@ -28,12 +30,16 @@ export interface L2Metric {
   effective_value_cents: number
   target_value_cents: number
   sellable_free_value_cents: number
+  is_qdii?: boolean
+  upper_threshold_bp?: number
+  lower_threshold_bp?: number
 }
 
 export interface InvestFundItem {
   id: number
   group_id: number | null
   group_code: string
+  account_id?: string
   fund_code: string
   fund_name: string
   buy_fee_bp: number
@@ -41,6 +47,8 @@ export interface InvestFundItem {
   daily_purchase_limit_cents: number | null
   free_redemption_days: number
   settle_days: number
+  buy_priority?: number
+  sell_priority?: number
   ai_exposure_bp: number
   status: 'ACTIVE' | 'LEGACY_HOLD'
   latest_nav_1e4: number
@@ -82,6 +90,7 @@ export interface TradeInstruction {
   fund_id: number
   fund_code: string
   fund_name: string
+  account_id?: string
   amount_cents: number
   split_days: number | null
   reason: string

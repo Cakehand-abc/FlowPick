@@ -303,3 +303,154 @@ async def test_ai_actions_dca_auto_create_missing_fund(
     assert sched is not None
     assert sched.amount_cents == 10000
     assert sched.frequency == "BIWEEKLY"
+
+
+@pytest.mark.asyncio
+async def test_ai_actions_extreme_permissions_crud_and_defaults(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    """AI creates new categories, updates txs, defaults to ICBC, and edits rules."""
+    from app.models.invest import InvestConfig, InvestGroup, InvestStrategyRule
+    from app.models.transaction import Transaction
+
+    user = User(username="ai_power_u", password_hash="hashed", display_name="Power")
+    db_session.add(user)
+    await db_session.flush()
+
+    ledger = Ledger(owner_id=user.id, name="日常账本", is_default=True)
+    acc_icbc = Account(
+        user_id=user.id,
+        name="工行卡",
+        type="bank",
+        card_last4="2152",
+        balance_cents=0,
+        sort_order=0,
+    )
+    acc_cmb = Account(
+        user_id=user.id,
+        name="储蓄卡",
+        type="bank",
+        card_last4="0453",
+        balance_cents=0,
+        sort_order=3,
+    )
+    cat_food = Category(user_id=user.id, type="expense", name="餐饮", icon="food")
+    db_session.add_all([ledger, acc_icbc, acc_cmb, cat_food])
+    await db_session.commit()
+
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+    ov = (await async_client.get("/api/v1/invest/overview", headers=headers)).json()
+    sp500_id = next(f["id"] for f in ov["funds"] if f["fund_code"] == "017641")
+
+    # 1. Create transaction without account_id & with brand new category name
+    res1 = await async_client.post(
+        "/api/v1/ai-actions/execute",
+        headers=headers,
+        json={
+            "actions": [
+                {
+                    "action_type": "create_transaction",
+                    "summary": "宠物医院体检 ¥280.00（自动新建宠物医疗分类）",
+                    "risk_level": "normal",
+                    "params": {
+                        "type": "expense",
+                        "amount_cents": 28000,
+                        "account_id": None,
+                        "category_id": None,
+                        "new_category_name": "宠物医疗",
+                        "note": "瑞鹏宠物医院",
+                    },
+                },
+                {
+                    "action_type": "upsert_strategy_rule",
+                    "summary": "通过基金名直接设置止盈规则",
+                    "risk_level": "normal",
+                    "params": {
+                        "fund_name": "摩根标普500",
+                        "rule_type": "TAKE_PROFIT",
+                        "trigger_return_bp": 2200,
+                        "action_mode": "PERCENT",
+                        "action_value": 40,
+                        "note": "高权限规则直改",
+                    },
+                },
+                {
+                    "action_type": "update_invest_config",
+                    "summary": "调低最小卖出门槛为 300 元",
+                    "risk_level": "normal",
+                    "params": {"min_sell_amount_cents": 30000},
+                },
+            ]
+        },
+    )
+    assert res1.status_code == 200
+    assert res1.json()["executed_count"] == 3
+
+    tx = await db_session.scalar(select(Transaction).where(Transaction.user_id == user.id))
+    assert tx is not None
+    assert tx.account_id == acc_icbc.id  # Defaulted to ICBC, not CMB
+    pet_cat = await db_session.scalar(
+        select(Category).where(Category.user_id == user.id, Category.name == "宠物医疗")
+    )
+    assert pet_cat is not None
+    assert tx.category_id == pet_cat.id
+
+    # 2. Update the transaction amount & note
+    res2 = await async_client.post(
+        "/api/v1/ai-actions/execute",
+        headers=headers,
+        json={
+            "actions": [
+                {
+                    "action_type": "update_transaction",
+                    "summary": "更正宠物医院金额为 ¥260.00",
+                    "risk_level": "normal",
+                    "params": {
+                        "tx_id": tx.id,
+                        "amount_cents": 26000,
+                        "note": "瑞鹏宠物医院(团购)",
+                    },
+                }
+            ]
+        },
+    )
+    assert res2.status_code == 200
+    assert res2.json()["executed_count"] == 1
+    await db_session.refresh(tx)
+    await db_session.refresh(acc_icbc)
+    assert tx.amount_cents == 26000
+    assert acc_icbc.balance_cents == -26000
+
+    rule = await db_session.scalar(
+        select(InvestStrategyRule).where(
+            InvestStrategyRule.user_id == user.id, InvestStrategyRule.fund_id == sp500_id
+        )
+    )
+    assert rule is not None and rule.trigger_return_bp == 2200
+    cfg = await db_session.scalar(select(InvestConfig).where(InvestConfig.user_id == user.id))
+    assert cfg is not None and cfg.min_sell_amount_cents == 30000
+
+    # Verify update_group_weights can update thresholds
+    groups = (
+        await db_session.scalars(select(InvestGroup).where(InvestGroup.user_id == user.id))
+    ).all()
+    ndx_grp = next(g for g in groups if g.code == "US_NDX100")
+    res3 = await async_client.post(
+        "/api/v1/ai-actions/execute",
+        headers=headers,
+        json={
+            "actions": [
+                {
+                    "action_type": "update_group_weights",
+                    "summary": "调整纳指上限为 9%",
+                    "risk_level": "normal",
+                    "params": {"groups": [{"group_id": ndx_grp.id, "upper_threshold_bp": 900}]},
+                }
+            ]
+        },
+    )
+    assert res3.status_code == 200
+    assert res3.json()["executed_count"] == 1
+    await db_session.refresh(ndx_grp)
+    assert ndx_grp.upper_threshold_bp == 900

@@ -3,7 +3,6 @@ from dataclasses import replace
 
 from app.services.invest.policy import AllocationPolicy, StaticWeightPolicy
 from app.services.invest.types import (
-    FundValuation,
     GroupMetric,
     GroupValuation,
     InvestConfigData,
@@ -33,48 +32,40 @@ def _split_buy_to_funds(
 ) -> list[TradeInstruction]:
     if buy_cents <= 0:
         return []
-    active_funds = [f for f in group.funds if f.status == "ACTIVE"]
+    active_funds = sorted(
+        (f for f in group.funds if f.status == "ACTIVE"),
+        key=lambda f: (f.buy_priority, f.annual_fee_bp, f.fund_id),
+    )
     if not active_funds:
-        return []
-
-    unlimited = [f for f in active_funds if f.daily_purchase_limit_cents is None]
-    if unlimited:
-        chosen = min(unlimited, key=lambda f: (f.annual_fee_bp, f.fund_id))
-        return [
-            TradeInstruction(
-                action="BUY",
-                group_id=group.group_id,
-                group_code=group.code,
-                fund_id=chosen.fund_id,
-                fund_code=chosen.fund_code,
-                fund_name=chosen.fund_name,
-                amount_cents=buy_cents,
-                split_days=None,
-                reason=reason,
-            )
-        ]
-
-    # All funds have daily limits: allocate proportionally to monthly cap
-    caps: list[tuple[FundValuation, int]] = [
-        (f, (f.daily_purchase_limit_cents or 0) * config.monthly_trading_days)
-        for f in active_funds
-    ]
-    total_cap = sum(c for _, c in caps)
-    if total_cap <= 0:
         return []
 
     remaining = buy_cents
     out: list[TradeInstruction] = []
-    for idx, (f, cap) in enumerate(caps):
+    for f in active_funds:
         if remaining <= 0:
             break
-        if idx == len(caps) - 1:
-            amt = min(remaining, cap)
-        else:
-            amt = min(cap, (buy_cents * cap) // total_cap, remaining)
+        if f.daily_purchase_limit_cents is None:
+            out.append(
+                TradeInstruction(
+                    action="BUY",
+                    group_id=group.group_id,
+                    group_code=group.code,
+                    fund_id=f.fund_id,
+                    fund_code=f.fund_code,
+                    fund_name=f.fund_name,
+                    amount_cents=remaining,
+                    split_days=None,
+                    reason=reason,
+                    account_id=f.account_id,
+                )
+            )
+            remaining = 0
+            break
+        daily = f.daily_purchase_limit_cents
+        monthly_cap = daily * config.monthly_trading_days
+        amt = min(remaining, monthly_cap)
         if amt <= 0:
             continue
-        daily = f.daily_purchase_limit_cents or 0
         split_days = math.ceil(amt / daily) if daily > 0 and amt > daily else None
         out.append(
             TradeInstruction(
@@ -87,6 +78,7 @@ def _split_buy_to_funds(
                 amount_cents=amt,
                 split_days=split_days,
                 reason=reason,
+                account_id=f.account_id,
             )
         )
         remaining -= amt
@@ -102,7 +94,7 @@ def _split_sell_to_funds(
         return []
     candidates = sorted(
         (f for f in group.funds if f.status == "ACTIVE" and f.sellable_free_value_cents > 0),
-        key=lambda f: (-f.annual_fee_bp, f.fund_id),
+        key=lambda f: (f.sell_priority, -f.annual_fee_bp, f.fund_id),
     )
     remaining = sell_cents
     out: list[TradeInstruction] = []
@@ -123,6 +115,7 @@ def _split_sell_to_funds(
                 amount_cents=amt,
                 split_days=None,
                 reason=reason,
+                account_id=f.account_id,
             )
         )
         remaining -= amt
@@ -301,16 +294,22 @@ def _is_balanced(
 
     l1_cur: dict[str, int] = {"EQUITY": 0, "GOLD": 0, "BOND": 0}
     l1_tgt: dict[str, int] = {"EQUITY": 0, "GOLD": 0, "BOND": 0}
+    l1_has_qdii: dict[str, bool] = {"EQUITY": False, "GOLD": False, "BOND": False}
     for g in groups:
         cur_bp = _round_bp(values_by_gid[g.group_id], total)
         tgt_bp = targets_bp[g.group_id]
-        if abs(cur_bp - tgt_bp) >= deviation_bp:
+        diff = cur_bp - tgt_bp
+        if diff >= g.upper_threshold_bp:
+            return False
+        if tgt_bp > 0 and diff <= -abs(g.lower_threshold_bp):
             return False
         l1_cur[g.asset_class] = l1_cur.get(g.asset_class, 0) + values_by_gid[g.group_id]
         l1_tgt[g.asset_class] = l1_tgt.get(g.asset_class, 0) + tgt_bp
+        if g.is_qdii:
+            l1_has_qdii[g.asset_class] = True
 
     for ac in ("EQUITY", "GOLD", "BOND"):
-        if l1_tgt[ac] == 0:
+        if l1_tgt[ac] == 0 or l1_has_qdii[ac]:
             continue
         ac_bp = _round_bp(l1_cur[ac], total)
         if abs(ac_bp - l1_tgt[ac]) >= deviation_bp:
@@ -329,16 +328,19 @@ def _has_overweight_drift(
         return False
     l1_cur: dict[str, int] = {"EQUITY": 0, "GOLD": 0, "BOND": 0}
     l1_tgt: dict[str, int] = {"EQUITY": 0, "GOLD": 0, "BOND": 0}
+    l1_has_qdii: dict[str, bool] = {"EQUITY": False, "GOLD": False, "BOND": False}
     for g in groups:
         cur_bp = _round_bp(values_by_gid[g.group_id], denominator)
         tgt_bp = targets_bp[g.group_id]
-        if cur_bp - tgt_bp >= deviation_bp:
+        if cur_bp - tgt_bp >= g.upper_threshold_bp:
             return True
         l1_cur[g.asset_class] = l1_cur.get(g.asset_class, 0) + values_by_gid[g.group_id]
         l1_tgt[g.asset_class] = l1_tgt.get(g.asset_class, 0) + tgt_bp
+        if g.is_qdii:
+            l1_has_qdii[g.asset_class] = True
 
     for ac in ("EQUITY", "GOLD", "BOND"):
-        if l1_tgt[ac] == 0:
+        if l1_tgt[ac] == 0 or l1_has_qdii[ac]:
             continue
         ac_bp = _round_bp(l1_cur[ac], denominator)
         if ac_bp - l1_tgt[ac] >= deviation_bp:
@@ -425,17 +427,21 @@ class RebalanceSolver:
                 g.code
                 for g in groups
                 if _round_bp(cur_vals[g.group_id], total_before) - targets_bp[g.group_id]
-                >= config.weight_deviation_bp
+                >= g.upper_threshold_bp
             ]
             l1_cur: dict[str, int] = {"EQUITY": 0, "GOLD": 0, "BOND": 0}
             l1_tgt: dict[str, int] = {"EQUITY": 0, "GOLD": 0, "BOND": 0}
+            l1_has_qdii: dict[str, bool] = {"EQUITY": False, "GOLD": False, "BOND": False}
             for g in groups:
                 l1_cur[g.asset_class] = l1_cur.get(g.asset_class, 0) + cur_vals[g.group_id]
                 l1_tgt[g.asset_class] = l1_tgt.get(g.asset_class, 0) + targets_bp[g.group_id]
+                if g.is_qdii:
+                    l1_has_qdii[g.asset_class] = True
             overweight_l1 = [
                 ac
                 for ac in ("EQUITY", "GOLD", "BOND")
                 if l1_tgt[ac] > 0
+                and not l1_has_qdii[ac]
                 and _round_bp(l1_cur[ac], total_before) - l1_tgt[ac] >= config.weight_deviation_bp
             ]
             if not overweight_codes and overweight_l1:
@@ -520,7 +526,7 @@ class RebalanceSolver:
             if (
                 balanced_now
                 or (park_sc == 0 and not still_any_drift)
-                or (park_sc > 0 and not still_overweight)
+                or not still_overweight
             ):
                 instructions = []
                 for g in groups:
@@ -540,22 +546,60 @@ class RebalanceSolver:
                     ),
                 )
 
-        # 4.2 Two-phase cash-conserving rebalance
+        # 4.2 Two-phase asymmetric cash-conserving rebalance
         v_new = total_before + new_cash_cents
         target_vals = _compute_target_values(groups, targets_bp, v_new)
+        l1_cur_r: dict[str, int] = {"EQUITY": 0, "GOLD": 0, "BOND": 0}
+        l1_tgt_r: dict[str, int] = {"EQUITY": 0, "GOLD": 0, "BOND": 0}
+        l1_has_qdii_r: dict[str, bool] = {"EQUITY": False, "GOLD": False, "BOND": False}
+        for g in groups:
+            l1_cur_r[g.asset_class] = l1_cur_r.get(g.asset_class, 0) + g.effective_value_cents
+            l1_tgt_r[g.asset_class] = l1_tgt_r.get(g.asset_class, 0) + targets_bp[g.group_id]
+            if g.is_qdii:
+                l1_has_qdii_r[g.asset_class] = True
+        l1_overweight_ac = {
+            ac
+            for ac in ("EQUITY", "GOLD", "BOND")
+            if l1_tgt_r[ac] > 0
+            and not l1_has_qdii_r[ac]
+            and _round_bp(l1_cur_r[ac], v_new) - l1_tgt_r[ac] >= config.weight_deviation_bp
+        }
+
         sells: dict[int, int] = {g.group_id: 0 for g in groups}
         notes: list[str] = []
+        min_sell = config.min_sell_amount_cents
         for g in groups:
-            excess = g.effective_value_cents - target_vals[g.group_id]
-            if excess >= config.min_trade_amount_cents:
+            cur_bp = _round_bp(g.effective_value_cents, v_new)
+            tgt_bp = targets_bp[g.group_id]
+            l2_overweight = (cur_bp - tgt_bp) >= g.upper_threshold_bp
+            l1_overweight = (not g.is_qdii) and (g.asset_class in l1_overweight_ac)
+            eligible_to_sell = state.is_annual_check_day or l2_overweight or l1_overweight
+            buffer_bp = config.qdii_sell_buffer_bp if g.is_qdii else 0
+            sell_target_val = (
+                (v_new * (tgt_bp + buffer_bp)) // 10000
+                if buffer_bp > 0
+                else target_vals[g.group_id]
+            )
+            excess = g.effective_value_cents - sell_target_val
+            if eligible_to_sell and excess >= min_sell:
                 sell_amt = min(excess, g.sellable_free_value_cents)
                 if sell_amt < excess:
                     notes.append(
                         f"{g.code} 受免赎回费额度限制，仅卖出 {sell_amt} 分"
                         f"（超配 {excess} 分，受阻 {excess - sell_amt} 分）"
                     )
-                if sell_amt >= config.min_trade_amount_cents:
+                if sell_amt >= min_sell:
                     sells[g.group_id] = sell_amt
+                elif sell_amt > 0:
+                    notes.append(
+                        f"{g.code} 可免赎卖出额 ¥{sell_amt / 100:.2f} 低于最小卖出阈值"
+                        f" ¥{min_sell / 100:.2f}，暂缓卖出"
+                    )
+            elif eligible_to_sell and excess > 0:
+                notes.append(
+                    f"{g.code} 超配卖出额 ¥{excess / 100:.2f} 低于最小卖出阈值"
+                    f" ¥{min_sell / 100:.2f}，暂缓卖出防微操"
+                )
 
         available_cash = sum(sells.values()) + new_cash_cents
         post_sell_groups = tuple(
@@ -576,8 +620,24 @@ class RebalanceSolver:
                 )
 
         total_after = total_before + sum(buys.values()) - sum(sells.values())
+        underweight_codes = [
+            g.code
+            for g in groups
+            if targets_bp[g.group_id] > 0
+            and (_round_bp(g.effective_value_cents, total_before) - targets_bp[g.group_id])
+            <= -abs(g.lower_threshold_bp)
+        ]
+        if not instructions and (underweight_codes or notes):
+            if underweight_codes and not notes:
+                notes.append(
+                    f"低配分组 {', '.join(underweight_codes)} 已触及下限，"
+                    "建议新增资金向低配分组倾斜"
+                )
+            fallback_mode = "INCREMENTAL_REDIRECT"
+        else:
+            fallback_mode = "REBALANCE" if instructions else "NO_OP"
         return RebalancePlan(
-            mode="REBALANCE" if instructions else "NO_OP",
+            mode=fallback_mode,
             instructions=tuple(instructions),
             park_cash_cents=park_cash,
             new_cash_cents=new_cash_cents,

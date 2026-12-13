@@ -33,6 +33,7 @@ import {
   type DcaScheduleItem,
   type InvestFundItem,
   type InvestOverview,
+  type L2Metric,
   type MilestoneSimulateResponse,
   type RebalancePlan,
   type ReconcileDiffItem,
@@ -286,17 +287,21 @@ function pnlClass(cents: number): string {
   return 'pnl-flat'
 }
 
-function barColor(deviationBp: number): string {
-  const abs = Math.abs(deviationBp)
-  if (abs >= 500) return '#ee0a24'
-  if (abs >= 300) return '#ff976a'
+function isMetricBreached(g: L2Metric): boolean {
+  const up = g.upper_threshold_bp ?? 500
+  const low = -Math.abs(g.lower_threshold_bp ?? -500)
+  return g.deviation_bp >= up || (g.target_weight_bp > 0 && g.deviation_bp <= low)
+}
+
+function barColor(g: L2Metric): string {
+  if (isMetricBreached(g)) return '#ee0a24'
+  if (Math.abs(g.deviation_bp) >= 300) return '#ff976a'
   return '#1677ff'
 }
 
-function devTagClass(deviationBp: number): string {
-  const abs = Math.abs(deviationBp)
-  if (abs >= 500) return 'dev-tag--red'
-  if (abs >= 300) return 'dev-tag--orange'
+function devTagClass(g: L2Metric): string {
+  if (isMetricBreached(g)) return 'dev-tag--red'
+  if (Math.abs(g.deviation_bp) >= 300) return 'dev-tag--orange'
   return 'dev-tag--muted'
 }
 
@@ -1308,13 +1313,22 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="alloc-list">
-            <div v-for="g in overview.l2_metrics" :key="g.group_id" class="alloc-row">
+            <div
+              v-for="g in overview.l2_metrics.filter((m) => m.target_weight_bp > 0 || m.effective_value_cents > 0)"
+              :key="g.group_id"
+              class="alloc-row"
+            >
               <div class="alloc-head">
-                <span class="alloc-name">{{ g.name }}</span>
+                <span class="alloc-name">
+                  {{ g.name }}
+                  <span class="muted small">
+                    ({{ ((g.upper_threshold_bp ?? 500) / 100).toFixed(0) }}%/-{{ (Math.abs(g.lower_threshold_bp ?? -500) / 100).toFixed(0) }}%)
+                  </span>
+                </span>
                 <div class="alloc-nums">
                   <strong class="alloc-cur">{{ formatBp(g.current_weight_bp) }}</strong>
                   <span class="muted small">/ 目标 {{ formatBp(g.target_weight_bp) }}</span>
-                  <span class="dev-pill" :class="devTagClass(g.deviation_bp)">
+                  <span class="dev-pill" :class="devTagClass(g)">
                     {{ g.deviation_bp > 0 ? '+' : '' }}{{ (g.deviation_bp / 100).toFixed(1) }}%
                   </span>
                 </div>
@@ -1324,7 +1338,7 @@ onBeforeUnmount(() => {
                   class="alloc-fill"
                   :style="{
                     width: `${Math.min(100, g.current_weight_bp / 100)}%`,
-                    backgroundColor: barColor(g.deviation_bp),
+                    backgroundColor: barColor(g),
                   }"
                 />
                 <div

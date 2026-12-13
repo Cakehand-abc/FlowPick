@@ -1014,6 +1014,13 @@ async def test_promo_push_notifications_excluded_from_parsing(
         )
         is None
     )
+    assert (
+        await email_parser.parse_candidate(
+            "支付宝购车权益专区",
+            "本月上新，限量领至高2000元购车权益，领完即止",
+        )
+        is None
+    )
     # bracket-titled push WITH account evidence must still parse
     real = await email_parser.parse_candidate(
         "【招商银行】",

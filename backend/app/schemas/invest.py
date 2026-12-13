@@ -13,6 +13,8 @@ class InvestConfigOut(BaseModel):
     rebalance_min_aum_cents: int
     weight_deviation_bp: int
     min_trade_amount_cents: int
+    min_sell_amount_cents: int = 20000
+    qdii_sell_buffer_bp: int = 200
     monthly_trading_days: int
     annual_check_mmdd: str
 
@@ -22,6 +24,8 @@ class InvestConfigUpdate(BaseModel):
     rebalance_min_aum_cents: int | None = Field(default=None, ge=0, le=9_999_999_999)
     weight_deviation_bp: int | None = Field(default=None, ge=50, le=5000)
     min_trade_amount_cents: int | None = Field(default=None, ge=100, le=100_000_000)
+    min_sell_amount_cents: int | None = Field(default=None, ge=100, le=100_000_000)
+    qdii_sell_buffer_bp: int | None = Field(default=None, ge=0, le=2000)
     monthly_trading_days: int | None = Field(default=None, ge=1, le=31)
     annual_check_mmdd: str | None = Field(default=None, pattern=r"^\d{2}-\d{2}$")
 
@@ -29,6 +33,9 @@ class InvestConfigUpdate(BaseModel):
 class GroupWeightItem(BaseModel):
     group_id: int
     target_weight_bp: int = Field(ge=0, le=10000)
+    is_qdii: bool | None = None
+    upper_threshold_bp: int | None = Field(default=None, ge=100, le=5000)
+    lower_threshold_bp: int | None = Field(default=None, ge=-5000, le=-100)
 
 
 class GroupWeightsUpdate(BaseModel):
@@ -47,6 +54,9 @@ class InvestGroupOut(BaseModel):
     code: str
     name: str
     target_weight_bp: int
+    is_qdii: bool = False
+    upper_threshold_bp: int = 500
+    lower_threshold_bp: int = -500
     sort_order: int
 
     model_config = {"from_attributes": True}
@@ -71,12 +81,16 @@ class L2MetricOut(BaseModel):
     effective_value_cents: int
     target_value_cents: int
     sellable_free_value_cents: int
+    is_qdii: bool = False
+    upper_threshold_bp: int = 500
+    lower_threshold_bp: int = -500
 
 
 class InvestFundOut(BaseModel):
     id: int
     group_id: int | None
     group_code: str
+    account_id: str = "CMB"
     fund_code: str
     fund_name: str
     buy_fee_bp: int
@@ -84,6 +98,8 @@ class InvestFundOut(BaseModel):
     daily_purchase_limit_cents: int | None
     free_redemption_days: int
     settle_days: int = 1
+    buy_priority: int = 10
+    sell_priority: int = 10
     ai_exposure_bp: int
     status: str
     latest_nav_1e4: int
@@ -129,6 +145,7 @@ class StrategyRuleOut(BaseModel):
 
 class InvestFundCreate(BaseModel):
     group_id: int | None = None
+    account_id: str = Field(default="CMB", min_length=1, max_length=32)
     fund_code: str = Field(min_length=4, max_length=16)
     fund_name: str = Field(min_length=1, max_length=100)
     buy_fee_bp: int = Field(default=12, ge=0, le=500)
@@ -136,17 +153,23 @@ class InvestFundCreate(BaseModel):
     daily_purchase_limit_cents: int | None = Field(default=None, ge=100, le=9_999_999_999)
     free_redemption_days: int = Field(default=7, ge=0, le=3650)
     settle_days: int = Field(default=1, ge=0, le=30)
+    buy_priority: int = Field(default=10, ge=1, le=999)
+    sell_priority: int = Field(default=10, ge=1, le=999)
     ai_exposure_bp: int = Field(default=0, ge=0, le=10000)
     status: Literal["ACTIVE", "LEGACY_HOLD"] = "ACTIVE"
 
 
 class InvestFundUpdate(BaseModel):
     fund_name: str | None = Field(default=None, min_length=1, max_length=100)
+    group_id: int | None = None
+    account_id: str | None = Field(default=None, min_length=1, max_length=32)
     buy_fee_bp: int | None = Field(default=None, ge=0, le=500)
     annual_fee_bp: int | None = Field(default=None, ge=0, le=500)
     daily_purchase_limit_cents: int | None = Field(default=None, ge=100, le=9_999_999_999)
     free_redemption_days: int | None = Field(default=None, ge=0, le=3650)
     settle_days: int | None = Field(default=None, ge=0, le=30)
+    buy_priority: int | None = Field(default=None, ge=1, le=999)
+    sell_priority: int | None = Field(default=None, ge=1, le=999)
     ai_exposure_bp: int | None = Field(default=None, ge=0, le=10000)
     status: Literal["ACTIVE", "LEGACY_HOLD"] | None = None
 
@@ -158,6 +181,7 @@ class TradeInstructionOut(BaseModel):
     fund_id: int
     fund_code: str
     fund_name: str
+    account_id: str = "CMB"
     amount_cents: int
     split_days: int | None = None
     reason: str

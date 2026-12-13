@@ -221,7 +221,21 @@ _PROMO_EXCLUDE_KEYWORDS = (
     "5折",
 )
 _PROMO_COUPON_RE = re.compile(r"领\d+张.{0,12}券")
-_PROMO_EXTRA_KEYWORDS = ("随机立减", "即可参与", "参与活动", "连续30天", "天天立减")
+_PROMO_HIGH_AMT_RE = re.compile(r"(?:至高|最高)(?:领|减|返|送|享)?\s*\d+(?:\.\d+)?\s*元")
+_PROMO_EXTRA_KEYWORDS = (
+    "随机立减",
+    "即可参与",
+    "参与活动",
+    "连续30天",
+    "天天立减",
+    "权益专区",
+    "购车权益",
+    "领完即止",
+    "限量领",
+    "本月上新",
+    "专享权益",
+    "惊喜福利",
+)
 _ACCOUNT_EVIDENCE_KEYWORDS = ("尾号", "账户", "余额", "卡号", "交易流水")
 
 
@@ -498,8 +512,10 @@ async def parse_by_llm_fallback(
     masked_subject = re.sub(r"\d{10,}", "***", raw_subject[:200])
     masked_body = re.sub(r"\d{10,}", "***", raw_text[:800])
     prompt = (
-        "Extract bank transaction JSON with keys: "
-        '{"type":"expense|income","amount_cents":int,"card_last4":str|null,"merchant":str}. '
+        "Extract bank/payment transaction JSON. If it is marketing/ad/promo/coupon push "
+        'rather than a completed transaction, set "is_transaction":false. Schema: '
+        '{"is_transaction":bool,"type":"expense|income","amount_cents":int,'
+        '"card_last4":str|null,"merchant":str}. '
         f"Subject: {masked_subject}\nBody: {masked_body}"
     )
     try:
@@ -517,6 +533,8 @@ async def parse_by_llm_fallback(
             resp.raise_for_status()
             content = resp.json()["choices"][0]["message"]["content"]
             data = json.loads(content)
+            if data.get("is_transaction") is False:
+                return None
             tx_type = data.get("type")
             amount_cents = int(data.get("amount_cents", 0))
             if (
@@ -642,6 +660,7 @@ async def parse_candidate(
         any(kw in combined for kw in _RECAP_EXCLUDE_KEYWORDS)
         or any(kw in combined for kw in _PROMO_EXCLUDE_KEYWORDS)
         or bool(_PROMO_COUPON_RE.search(combined))
+        or bool(_PROMO_HIGH_AMT_RE.search(combined))
         or any(kw in combined for kw in _PROMO_EXTRA_KEYWORDS)
         or _is_bracket_title_promo(raw_subject, combined)
         or any(kw in combined for kw in _INVEST_EXCLUDE_KEYWORDS)

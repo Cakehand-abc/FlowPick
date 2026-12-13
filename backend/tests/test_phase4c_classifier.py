@@ -149,7 +149,7 @@ async def test_llm_tool_calling_two_stage_and_fallback(
     assert p_a["classification_confidence"] == 9200
     assert p_a["suggested_category_name"] == "餐饮"
 
-    # Case B: Tier 3 OTHER_OR_NEW -> Tier 4 propose_new_category -> confirm creates category
+    # Case B: Tier 3 OTHER_OR_NEW -> Tier 4 propose_new_category -> auto-creates category directly
     async def _fake_two_stage(prompt, tool_name, tool_description, parameters):
         if tool_name == "classify_transaction":
             return {"category_name": "OTHER_OR_NEW", "confidence": 0.4, "reason": "精品咖啡"}
@@ -176,21 +176,49 @@ async def test_llm_tool_calling_two_stage_and_fallback(
         )
     ).json()
     assert p_b["classification_source"] == "llm_escalated"
-    assert p_b["suggested_new_category_name"] == "精品手冲"
-    assert p_b["suggested_new_category_icon"] == "food"
+    assert p_b["suggested_category_name"] == "精品手冲"
+    assert p_b["suggested_new_category_name"] is None
 
-    # Category not created yet
-    cats_before = (await async_client.get("/api/v1/categories", headers=headers)).json()
-    assert not any(c["name"] == "精品手冲" for c in cats_before)
+    # Category was created automatically without asking the user first
+    cats_after_ingest = (await async_client.get("/api/v1/categories", headers=headers)).json()
+    assert any(c["name"] == "精品手冲" for c in cats_after_ingest)
 
-    # Confirm with create_new_category=True
     c_b = await async_client.post(
         f"/api/v1/pending/{p_b['id']}/confirm",
         headers=headers,
-        json={"account_id": acc["id"], "create_new_category": True},
+        json={"account_id": acc["id"]},
     )
     assert c_b.status_code == 200
     assert c_b.json()["category_name"] == "精品手冲"
+
+    # Case D: LLM flags ad/marketing notification -> auto-dropped (status=ignored), not in pending
+    async def _fake_ad_drop(prompt, tool_name, tool_description, parameters):
+        return {
+            "category_name": "AD_DROP",
+            "confidence": 0.96,
+            "reason": "营销广告非真实消费",
+        }
+
+    monkeypatch.setattr(category_classifier, "_call_llm_tool", _fake_ad_drop)
+    p_ad_resp = await async_client.post(
+        "/api/v1/pending/ingest",
+        headers=headers,
+        json={
+            "source": "android_notify",
+            "external_id": "llm-ad-drop",
+            "raw_subject": "购车节限时礼包",
+            "raw_text": "恭喜获得2000元购车补贴，点击查看详情",
+            "occurred_at": "2026-12-12T15:00:00+08:00",
+        },
+    )
+    assert p_ad_resp.status_code == 200
+    p_ad = p_ad_resp.json()
+    assert p_ad["status"] == "ignored"
+    assert p_ad["classification_source"] == "ai_ad_dropped"
+    pending_inbox = (
+        await async_client.get("/api/v1/pending?status=pending", headers=headers)
+    ).json()["items"]
+    assert all(item["external_id"] != "llm-ad-drop" for item in pending_inbox)
 
     # Case C: llm_first mode + LLM failure graceful fallback
     monkeypatch.setattr(settings, "CLASSIFIER_MODE", "llm_first")

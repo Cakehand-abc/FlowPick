@@ -37,12 +37,16 @@ async def seed_default_invest_portfolio(db: AsyncSession, user_id: int) -> None:
 
     if not groups_by_code:
         for asset_class, code, name, weight_bp, sort_order in DEFAULT_GROUPS:
+            is_qdii = code in {"US_SP500", "US_NDX100"}
             grp = InvestGroup(
                 user_id=user_id,
                 asset_class=asset_class,
                 code=code,
                 name=name,
                 target_weight_bp=weight_bp,
+                is_qdii=is_qdii,
+                upper_threshold_bp=800 if is_qdii else 500,
+                lower_threshold_bp=-500,
                 sort_order=sort_order,
             )
             db.add(grp)

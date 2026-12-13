@@ -8,10 +8,12 @@ class InvariantViolationError(Exception):
 
 @dataclass(frozen=True)
 class InvestConfigData:
-    cold_start_min_aum_cents: int = 500_000
-    rebalance_min_aum_cents: int = 3_000_000
+    cold_start_min_aum_cents: int = 100_000
+    rebalance_min_aum_cents: int = 0
     weight_deviation_bp: int = 500
     min_trade_amount_cents: int = 10_000
+    min_sell_amount_cents: int = 20_000
+    qdii_sell_buffer_bp: int = 200
     monthly_trading_days: int = 21
     annual_check_mmdd: str = "01-01"
 
@@ -28,6 +30,9 @@ class FundValuation:
     effective_value_cents: int
     sellable_free_value_cents: int
     status: Literal["ACTIVE", "LEGACY_HOLD"] = "ACTIVE"
+    account_id: str = "CMB"
+    buy_priority: int = 10
+    sell_priority: int = 10
 
 
 @dataclass(frozen=True)
@@ -39,6 +44,9 @@ class GroupValuation:
     target_weight_bp: int
     effective_value_cents: int
     funds: tuple[FundValuation, ...] = ()
+    is_qdii: bool = False
+    upper_threshold_bp: int = 500
+    lower_threshold_bp: int = -500
 
     @property
     def sellable_free_value_cents(self) -> int:
@@ -65,6 +73,7 @@ class TradeInstruction:
     amount_cents: int
     split_days: int | None = None
     reason: str = ""
+    account_id: str = "CMB"
 
 
 @dataclass(frozen=True)

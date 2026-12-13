@@ -31,6 +31,9 @@ class ValuationProvider:
         free_shares_1e2: int,
         pending_buy_cents: int,
         pending_sell_cents: int,
+        account_id: str = "CMB",
+        buy_priority: int = 10,
+        sell_priority: int = 10,
     ) -> FundValuation:
         confirmed_cents = (confirmed_shares_1e2 * latest_nav_1e4 + 5000) // 10000
         effective_cents = max(0, confirmed_cents + pending_buy_cents - pending_sell_cents)
@@ -47,6 +50,9 @@ class ValuationProvider:
             effective_value_cents=effective_cents,
             sellable_free_value_cents=sellable_free_cents,
             status="LEGACY_HOLD" if status == "LEGACY_HOLD" else "ACTIVE",
+            account_id=account_id,
+            buy_priority=buy_priority,
+            sell_priority=sell_priority,
         )
 
     async def load_portfolio_state(
@@ -62,6 +68,8 @@ class ValuationProvider:
                 rebalance_min_aum_cents=cfg_row.rebalance_min_aum_cents,
                 weight_deviation_bp=cfg_row.weight_deviation_bp,
                 min_trade_amount_cents=cfg_row.min_trade_amount_cents,
+                min_sell_amount_cents=cfg_row.min_sell_amount_cents,
+                qdii_sell_buffer_bp=cfg_row.qdii_sell_buffer_bp,
                 monthly_trading_days=cfg_row.monthly_trading_days,
                 annual_check_mmdd=cfg_row.annual_check_mmdd,
             )
@@ -133,6 +141,9 @@ class ValuationProvider:
                 free_shares_1e2=free_shares,
                 pending_buy_cents=pending_buy,
                 pending_sell_cents=pending_sell,
+                account_id=f.account_id,
+                buy_priority=f.buy_priority,
+                sell_priority=f.sell_priority,
             )
             if fv.status == "LEGACY_HOLD":
                 legacy_aum += fv.effective_value_cents
@@ -150,6 +161,9 @@ class ValuationProvider:
                     fv.effective_value_cents for fv in funds_by_group[g.id]
                 ),
                 funds=tuple(funds_by_group[g.id]),
+                is_qdii=g.is_qdii,
+                upper_threshold_bp=g.upper_threshold_bp,
+                lower_threshold_bp=g.lower_threshold_bp,
             )
             for g in groups
         )

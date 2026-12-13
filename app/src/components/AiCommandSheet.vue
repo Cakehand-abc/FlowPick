@@ -25,7 +25,7 @@ interface ChatMessage {
 const WELCOME_MSG: ChatMessage = {
   id: 1,
   role: 'assistant',
-  text: '你好！按住下方说话或点左侧切文字，可帮你补记账、报销抵消、删除/清空收支记录、调持仓或配定投规则。',
+  text: '你好！按住下方说话或切文字，可直接帮你记账/改账/查账、自动建分类、修改止盈加仓与定投规则；删改等高危操作会先请你确认。',
 }
 
 const bookkeepingStore = useBookkeepingStore()
@@ -56,8 +56,13 @@ let webSampleRate = 16000
 function actionTypeLabel(t: ParsedAiAction['action_type']): string {
   const labels: Record<ParsedAiAction['action_type'], string> = {
     create_transaction: '记账',
+    update_transaction: '改流水',
     delete_transaction: '删流水',
     clear_transactions: '清空收支',
+    create_category: '建分类',
+    calibrate_account_balance: '校余额',
+    set_default_account: '设默认卡',
+    manage_pending: '待确认',
     delete_fund: '删基金',
     update_fund: '改基金',
     adjust_fund_holding: '调持仓',
@@ -65,7 +70,10 @@ function actionTypeLabel(t: ParsedAiAction['action_type']): string {
     delete_dca_schedule: '删定投',
     upsert_strategy_rule: '配规则',
     delete_strategy_rule: '删规则',
+    update_invest_config: '调风控',
+    update_group_weights: '调权重',
     offset_reimbursement: '报销抵消',
+    create_manual_fund_trade: '基金买卖',
   }
   return labels[t] ?? '操作'
 }
@@ -170,12 +178,17 @@ async function sendUserCommand(rawText: string): Promise<void> {
   busy.value = true
   try {
     const res = await parseAiActionsApi(text)
-    pushMessage({
+    const created = pushMessage({
       role: 'assistant',
       text: res.reply,
       actions: res.actions,
       status: res.actions.length > 0 ? 'pending' : undefined,
     })
+    if (res.actions.length > 0 && !res.actions.some((a) => a.risk_level === 'danger')) {
+      busy.value = false
+      await handleExecuteMessage(created)
+      return
+    }
   } catch (err) {
     pushMessage({
       role: 'assistant',

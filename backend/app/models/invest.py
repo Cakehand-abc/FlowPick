@@ -34,12 +34,12 @@ class InvestConfig(Base, TimestampMixin):
     cold_start_min_aum_cents: Mapped[int] = mapped_column(
         BigInteger,
         nullable=False,
-        server_default=text("500000"),
+        server_default=text("100000"),
     )
     rebalance_min_aum_cents: Mapped[int] = mapped_column(
         BigInteger,
         nullable=False,
-        server_default=text("3000000"),
+        server_default=text("0"),
     )
     weight_deviation_bp: Mapped[int] = mapped_column(
         Integer,
@@ -50,6 +50,16 @@ class InvestConfig(Base, TimestampMixin):
         BigInteger,
         nullable=False,
         server_default=text("10000"),
+    )
+    min_sell_amount_cents: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        server_default=text("20000"),
+    )
+    qdii_sell_buffer_bp: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("200"),
     )
     monthly_trading_days: Mapped[int] = mapped_column(
         Integer,
@@ -91,6 +101,21 @@ class InvestGroup(Base, TimestampMixin):
     code: Mapped[str] = mapped_column(String(32), nullable=False)
     name: Mapped[str] = mapped_column(String(64), nullable=False)
     target_weight_bp: Mapped[int] = mapped_column(Integer, nullable=False)
+    is_qdii: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        server_default=text("false"),
+    )
+    upper_threshold_bp: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("500"),
+    )
+    lower_threshold_bp: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("-500"),
+    )
     sort_order: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
@@ -153,6 +178,16 @@ class InvestFund(Base, TimestampMixin):
         Integer,
         nullable=False,
         server_default=text("1"),
+    )
+    buy_priority: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("10"),
+    )
+    sell_priority: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("10"),
     )
     status: Mapped[str] = mapped_column(
         String(16),

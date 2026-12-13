@@ -4,8 +4,13 @@ import type { BudgetAlertItem } from './bookkeeping'
 export interface ParsedAiAction {
   action_type:
     | 'create_transaction'
+    | 'update_transaction'
     | 'delete_transaction'
     | 'clear_transactions'
+    | 'create_category'
+    | 'calibrate_account_balance'
+    | 'set_default_account'
+    | 'manage_pending'
     | 'delete_fund'
     | 'update_fund'
     | 'adjust_fund_holding'
@@ -13,7 +18,10 @@ export interface ParsedAiAction {
     | 'delete_dca_schedule'
     | 'upsert_strategy_rule'
     | 'delete_strategy_rule'
+    | 'update_invest_config'
+    | 'update_group_weights'
     | 'offset_reimbursement'
+    | 'create_manual_fund_trade'
   summary: string
   risk_level: 'normal' | 'danger'
   params: Record<string, unknown>

@@ -23,7 +23,12 @@ from app.schemas.pending import (
 )
 from app.schemas.transaction import TransactionCreate, TransactionOut
 from app.services import transaction_service
-from app.services.category_classifier import VALID_ICON_KEYS, classify_transaction
+from app.services.category_classifier import (
+    VALID_ICON_KEYS,
+    ClassificationResult,
+    classify_transaction,
+    infer_icon_key_for_category,
+)
 from app.services.email_parser import (
     detect_treasury_transfer,
     extract_internal_transfer_signal,
@@ -81,6 +86,105 @@ def _infer_account_type_from_source(
     if any(k in combined_text for k in ("银行", "卡", "银联")):
         return "bank"
     return None
+
+
+async def _resolve_default_account_id(
+    db: AsyncSession,
+    user_id: int,
+    source: str,
+    external_id: str | None,
+    combined_text: str,
+) -> int | None:
+    """Resolve account by bank-name hint, source type, or user's primary account (sort_order)."""
+    bank_hints: tuple[tuple[tuple[str, ...], str], ...] = (
+        (("工商银行", "工行"), "%工行%"),
+        (("建设银行", "建行"), "%建行%"),
+        (("招商银行", "招行"), "%招行%"),
+    )
+    for kws, name_like in bank_hints:
+        if any(kw in combined_text for kw in kws):
+            acc_id = await db.scalar(
+                select(Account.id)
+                .where(
+                    Account.user_id == user_id,
+                    Account.name.ilike(name_like),
+                    Account.is_archived.is_(False),
+                )
+                .order_by(Account.sort_order.asc(), Account.id.asc())
+                .limit(1)
+            )
+            if acc_id is not None:
+                return acc_id
+
+    inferred_type = _infer_account_type_from_source(source, external_id, combined_text)
+    if inferred_type is not None:
+        acc_id = await db.scalar(
+            select(Account.id)
+            .where(
+                Account.user_id == user_id,
+                Account.type == inferred_type,
+                Account.is_archived.is_(False),
+            )
+            .order_by(Account.sort_order.asc(), Account.id.asc())
+            .limit(1)
+        )
+        if acc_id is not None:
+            return acc_id
+
+    return await db.scalar(
+        select(Account.id)
+        .where(Account.user_id == user_id, Account.is_archived.is_(False))
+        .order_by(Account.sort_order.asc(), Account.id.asc())
+        .limit(1)
+    )
+
+
+async def _autocreate_category_if_needed(
+    db: AsyncSession,
+    user_id: int,
+    tx_type: str,
+    cls_res: ClassificationResult,
+) -> ClassificationResult:
+    """Materialize an AI-proposed custom category directly without manual gating."""
+    if (
+        cls_res.is_advertisement
+        or tx_type not in {"expense", "income"}
+        or not cls_res.suggested_new_category_name
+    ):
+        return cls_res
+
+    new_name = cls_res.suggested_new_category_name.strip()[:32]
+    if not new_name:
+        return cls_res
+
+    cat = await db.scalar(
+        select(Category).where(
+            or_(Category.user_id.is_(None), Category.user_id == user_id),
+            Category.type == tx_type,
+            Category.name == new_name,
+            Category.is_archived.is_(False),
+        )
+    )
+    if cat is None:
+        icon_key = infer_icon_key_for_category(new_name, cls_res.suggested_new_category_icon)
+        cat = Category(
+            user_id=user_id,
+            type=tx_type,
+            name=new_name,
+            icon=icon_key,
+            sort_order=99,
+        )
+        db.add(cat)
+        await db.flush()
+
+    return ClassificationResult(
+        category_id=cat.id,
+        source=cls_res.source,
+        confidence=cls_res.confidence,
+        reason=cls_res.reason,
+        suggested_new_category_name=None,
+        suggested_new_category_icon=None,
+    )
 
 
 def _build_fingerprint(
@@ -809,6 +913,7 @@ async def ingest_candidate(
                 payload.raw_text,
                 parsed.amount_cents,
             )
+            cls_res = await _autocreate_category_if_needed(db, user_id, parsed.type, cls_res)
             existing_pending.suggested_category_id = cls_res.category_id
             existing_pending.classification_source = cls_res.source
             existing_pending.classification_confidence = cls_res.confidence
@@ -856,27 +961,9 @@ async def ingest_candidate(
             acc_id = existing_pending.matched_account_id
             if acc_id is None:
                 combined_text = f"{payload.raw_subject} {payload.raw_text}"
-                inferred_type = _infer_account_type_from_source(
-                    payload.source, payload.external_id, combined_text
+                acc_id = await _resolve_default_account_id(
+                    db, user_id, payload.source, payload.external_id, combined_text
                 )
-                if inferred_type is not None:
-                    acc_id = await db.scalar(
-                        select(Account.id)
-                        .where(
-                            Account.user_id == user_id,
-                            Account.type == inferred_type,
-                            Account.is_archived.is_(False),
-                        )
-                        .order_by(Account.sort_order.asc(), Account.id.asc())
-                        .limit(1)
-                    )
-                if acc_id is None:
-                    acc_id = await db.scalar(
-                        select(Account.id)
-                        .where(Account.user_id == user_id, Account.is_archived.is_(False))
-                        .order_by(Account.sort_order.asc(), Account.id.asc())
-                        .limit(1)
-                    )
             if acc_id is not None:
                 await confirm_pending(
                     db,
@@ -900,7 +987,7 @@ async def ingest_candidate(
         )
         return await _to_pending_out(db, existing_pending), "merged"
 
-    # 3. Classify and create new pending transaction
+    # 3. Classify and create new pending transaction (or drop if AI flags marketing ad)
     cls_res = await classify_transaction(
         db,
         user_id,
@@ -910,6 +997,45 @@ async def ingest_candidate(
         payload.raw_text,
         parsed.amount_cents,
     )
+    if cls_res.is_advertisement:
+        dropped = PendingTransaction(
+            user_id=user_id,
+            ledger_id=ledger_id,
+            source=payload.source,
+            external_id=payload.external_id,
+            fingerprint=fingerprint,
+            status="ignored",
+            type=parsed.type,
+            amount_cents=parsed.amount_cents,
+            occurred_at=parsed.occurred_at,
+            card_last4=parsed.card_last4,
+            matched_account_id=matched_account_id,
+            suggested_category_id=None,
+            merchant=parsed.merchant,
+            raw_subject=payload.raw_subject[:255],
+            raw_excerpt=payload.raw_text[:500],
+            classification_source=cls_res.source,
+            classification_confidence=cls_res.confidence,
+            classification_reason=cls_res.reason,
+        )
+        db.add(dropped)
+        raced = await _commit_or_return_existing(db, user_id, payload.source, payload.external_id)
+        if raced is not None:
+            return await _to_pending_out(db, raced), "skipped"
+        await db.refresh(dropped)
+        log_event(
+            "pending",
+            "ingest",
+            outcome="ai_ad_dropped",
+            source=payload.source,
+            external_id=payload.external_id,
+            amount_cents=parsed.amount_cents,
+            merchant=parsed.merchant,
+            reason=cls_res.reason,
+        )
+        return await _to_pending_out(db, dropped), "ignored"
+
+    cls_res = await _autocreate_category_if_needed(db, user_id, parsed.type, cls_res)
     suggested_category_id = cls_res.category_id
     pending = PendingTransaction(
         user_id=user_id,
@@ -951,27 +1077,9 @@ async def ingest_candidate(
         acc_id = pending.matched_account_id
         if acc_id is None:
             combined_text = f"{payload.raw_subject} {payload.raw_text}"
-            inferred_type = _infer_account_type_from_source(
-                payload.source, payload.external_id, combined_text
+            acc_id = await _resolve_default_account_id(
+                db, user_id, payload.source, payload.external_id, combined_text
             )
-            if inferred_type is not None:
-                acc_id = await db.scalar(
-                    select(Account.id)
-                    .where(
-                        Account.user_id == user_id,
-                        Account.type == inferred_type,
-                        Account.is_archived.is_(False),
-                    )
-                    .order_by(Account.sort_order.asc(), Account.id.asc())
-                    .limit(1)
-                )
-            if acc_id is None:
-                acc_id = await db.scalar(
-                    select(Account.id)
-                    .where(Account.user_id == user_id, Account.is_archived.is_(False))
-                    .order_by(Account.sort_order.asc(), Account.id.asc())
-                    .limit(1)
-                )
         if acc_id is not None:
             confirmed_tx = await confirm_pending(
                 db,

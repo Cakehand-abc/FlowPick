@@ -32,7 +32,7 @@ def _sanitize_value(val: Any) -> Any:
         return mask_sensitive(val)
     if isinstance(val, dict):
         return {str(k): _sanitize_value(v) for k, v in val.items()}
-    if isinstance(val, (list, tuple)):
+    if isinstance(val, list | tuple):
         return [_sanitize_value(item) for item in val]
     return val
 
