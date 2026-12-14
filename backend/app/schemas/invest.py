@@ -102,6 +102,7 @@ class InvestFundOut(BaseModel):
     sell_priority: int = 10
     ai_exposure_bp: int
     status: str
+    dividend_mode: str = "REINVEST"
     latest_nav_1e4: int
     latest_nav_date: date | None
     confirmed_shares_1e2: int
@@ -157,6 +158,7 @@ class InvestFundCreate(BaseModel):
     sell_priority: int = Field(default=10, ge=1, le=999)
     ai_exposure_bp: int = Field(default=0, ge=0, le=10000)
     status: Literal["ACTIVE", "LEGACY_HOLD"] = "ACTIVE"
+    dividend_mode: Literal["REINVEST", "CASH"] = "REINVEST"
 
 
 class InvestFundUpdate(BaseModel):
@@ -172,6 +174,7 @@ class InvestFundUpdate(BaseModel):
     sell_priority: int | None = Field(default=None, ge=1, le=999)
     ai_exposure_bp: int | None = Field(default=None, ge=0, le=10000)
     status: Literal["ACTIVE", "LEGACY_HOLD"] | None = None
+    dividend_mode: Literal["REINVEST", "CASH"] | None = None
 
 
 class TradeInstructionOut(BaseModel):

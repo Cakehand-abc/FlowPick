@@ -176,6 +176,15 @@ def _match_builtin_keyword(
         return None
     cat = cats_by_name.get(cat_name)
     if cat is None:
+        if cat_name == "投资分红":
+            return ClassificationResult(
+                category_id=None,
+                source="builtin_keyword",
+                confidence=9000,
+                reason=f"命中内置关键词并自动建分类：{cat_name}",
+                suggested_new_category_name=cat_name,
+                suggested_new_category_icon=infer_icon_key_for_category(cat_name),
+            )
         return None
     return ClassificationResult(
         category_id=cat.id,
@@ -286,8 +295,11 @@ async def _classify_with_llm_inner(
             f"请为以下个人账单选择最匹配的分类。可选分类: {candidate_names}。\n"
             "注意：\n"
             "1. 如果文本明显是广告推广、活动营销、领券/立减红包弹窗、购车/会员权益宣传、抽奖推送，"
-            "而非用户真实已经完成付款或收款的账单交易，请返回 AD_DROP。\n"
-            "2. 若是真实账单但现有分类都不太合适，请返回 OTHER_OR_NEW。\n\n"
+            "而非真实已经发生的资金收付，请返回 AD_DROP；"
+            "注意像‘现金分红/分红资金已划入/利息到账/工资奖金到账’是真实资金入账，"
+            "严禁判为 AD_DROP。\n"
+            "2. 若是真实账单但现有分类中缺少贴切类别，请返回 OTHER_OR_NEW"
+            "（下一步将直接自动新建分类）。\n\n"
             f"{context_text}"
         ),
         tool_name="classify_transaction",
@@ -336,10 +348,13 @@ async def _classify_with_llm_inner(
     tier4_args = await _call_llm_tool(
         prompt=(
             "该记录未能高置信归入常规分类，请做最终决策：\n"
-            "1. 若内容为广告推广、权益领取、红包弹窗、活动宣传而非真实消费/收款，"
-            "action 必须选 drop_advertisement，系统将直接丢弃不打扰用户；\n"
-            f"2. 否则可归入已有分类 {list(cats_by_name.keys())} (map_existing)，"
-            "或直接新建一个 2~6 字简洁中文自定义分类 (propose_new_category)。\n\n"
+            "1. 若内容为纯广告推广、权益领取弹窗、优惠券营销而非真实资金收付，"
+            "action 选 drop_advertisement；\n"
+            "2. 严禁因懒惰而勉强塞入「其他支出」或「其他收入」！"
+            f"若已有分类 {list(cats_by_name.keys())} 中没有精准匹配项，"
+            "请优先选 propose_new_category 直接新建一个 2~6 字简洁中文分类"
+            "（如“投资理财”“宠物医疗”“家政维修”）并给出高置信度（>=0.85），"
+            "系统已全权授权直接自动创建该分类并入账。\n\n"
             f"{context_text}"
         ),
         tool_name="resolve_unmatched_category",

@@ -1280,3 +1280,57 @@ async def test_self_transfers_fx_and_wechat_cashout_filtered_but_redpacket_kept(
     assert rp is not None
     assert rp.type == "income"
     assert rp.amount_cents == 10
+
+
+@pytest.mark.asyncio
+async def test_fund_purchase_internal_exclusion_and_cash_dividend_income(
+    async_client: AsyncClient,
+    db_session,
+) -> None:
+    """南方现金通视作内部理财划转；现金分红解析为收入并自动新建投资分红分类。"""
+    from app.models.account import Account
+    from app.services import email_parser
+
+    # 1. Fund sweep SMS matches 储蓄卡0453 & excludes as internal fund purchase
+    s_subj = "银行短信提醒"
+    s_txt = (
+        "【招商银行】您的招商银行储蓄卡0453于12月14日08:53，"
+        "在南方基金-南方现金通货币E一网通支付人民币10.00元。"
+    )
+    assert await email_parser.parse_candidate(s_subj, s_txt) is None
+    sig = email_parser.extract_internal_transfer_signal(s_subj, s_txt)
+    assert sig is not None
+    assert sig.card_last4 == "0453"
+    assert sig.amount_cents == 1000
+
+    # 2. Cash dividend notification parses as income & auto-creates 投资分红
+    user = User(username="div_inc_u", password_hash="hashed", display_name="Div")
+    db_session.add(user)
+    await db_session.flush()
+    ledger = Ledger(owner_id=user.id, name="日常", is_default=True)
+    acc = Account(user_id=user.id, name="储蓄卡", type="bank", card_last4="0453", balance_cents=0)
+    db_session.add_all([ledger, acc])
+    await db_session.commit()
+
+    headers = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+    res = await async_client.post(
+        "/api/v1/pending/ingest",
+        headers=headers,
+        json={
+            "source": "email_imap",
+            "external_id": "div-020602-1",
+            "raw_subject": "一卡通账户变动通知",
+            "raw_text": (
+                "【招商银行】到账通知：「易方达中证红利低波动ETF联接发起式A」"
+                "现金分红资金0.89元已划入您尾号为0453的账户。"
+            ),
+        },
+    )
+    assert res.status_code == 201
+    out = res.json()
+    assert out["type"] == "income"
+    assert out["amount_cents"] == 89
+    assert out["card_last4"] == "0453"
+    assert out["matched_account_id"] == acc.id
+    assert out["suggested_category_name"] == "投资分红"
+    assert out["suggested_new_category_name"] is None

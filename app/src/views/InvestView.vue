@@ -152,7 +152,7 @@ const ruleNote = ref('')
 interface FundSheetAction {
   name: string
   color?: string
-  key: 'limit' | 'toggle' | 'dca' | 'delete'
+  key: 'limit' | 'dividend' | 'toggle' | 'dca' | 'delete'
 }
 const selectedFundForSheet = ref<InvestFundItem | null>(null)
 const showFundActionSheet = ref(false)
@@ -204,6 +204,10 @@ const fundActionSheetActions = computed<FundSheetAction[]>(() => {
   if (!f) return []
   return [
     { name: '修改费率与限购', key: 'limit' },
+    {
+      name: f.dividend_mode === 'CASH' ? '分红方式：现金分红（点此改红利再投）' : '分红方式：红利再投（点此改现金分红）',
+      key: 'dividend',
+    },
     { name: f.status === 'ACTIVE' ? '切换为遗留隔离' : '恢复主仓参与', key: 'toggle' },
     { name: '为该基金新增定投', key: 'dca' },
     { name: '删除该基金', color: '#ee0a24', key: 'delete' },
@@ -327,6 +331,12 @@ function onSelectFundAction(action: FundSheetAction): void {
     openFundLimitEdit(f)
   } else if (action.key === 'toggle') {
     void handleToggleFundStatus(f)
+  } else if (action.key === 'dividend') {
+    const nextMode = f.dividend_mode === 'CASH' ? 'REINVEST' : 'CASH'
+    void updateFund(f.id, { dividend_mode: nextMode }).then(() => {
+      showSuccessToast(`已切换为 ${nextMode === 'CASH' ? '现金分红' : '红利再投'}`)
+      return loadAll()
+    })
   } else if (action.key === 'dca') {
     dcaFundId.value = f.id
     dcaKeyword.value = f.fund_name.slice(0, 6)
@@ -1245,6 +1255,7 @@ onBeforeUnmount(() => {
                 <span class="fund-title">{{ f.fund_name }}</span>
                 <span v-if="dcaFundIdSet.has(f.id)" class="pill-dca">定投</span>
                 <span v-if="f.status === 'LEGACY_HOLD'" class="pill-muted">遗留隔离</span>
+                <span v-if="f.dividend_mode === 'CASH'" class="pill-muted">现金分红</span>
                 <span v-if="!f.latest_nav_date" class="pill-warn">待同步净值</span>
                 <span v-if="f.daily_purchase_limit_cents !== null" class="pill-muted">
                   限{{ (f.daily_purchase_limit_cents / 100).toFixed(0) }}元/日

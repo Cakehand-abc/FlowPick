@@ -134,6 +134,8 @@ async def apply_reinvested_dividends(
     added = 0
     for rec in div_recs:
         for f in funds_by_code.get(rec.fund_code, []):
+            if f.dividend_mode != "REINVEST":
+                continue
             existing = await db.scalar(
                 select(InvestLot.id).where(
                     InvestLot.user_id == f.user_id,

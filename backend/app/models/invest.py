@@ -132,6 +132,10 @@ class InvestFund(Base, TimestampMixin):
             "status IN ('ACTIVE', 'LEGACY_HOLD')",
             name="ck_invest_funds_status",
         ),
+        CheckConstraint(
+            "dividend_mode IN ('REINVEST', 'CASH')",
+            name="ck_invest_funds_dividend_mode",
+        ),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
@@ -193,6 +197,11 @@ class InvestFund(Base, TimestampMixin):
         String(16),
         nullable=False,
         server_default=text("'ACTIVE'"),
+    )
+    dividend_mode: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        server_default=text("'REINVEST'"),
     )
     ai_exposure_bp: Mapped[int] = mapped_column(
         Integer,

@@ -385,7 +385,8 @@ async def parse_natural_language_actions(
         '9. "delete_fund": {"fund_id":整数} (risk_level=danger)\n'
         '10. "update_fund": {"fund_id":整数或null,"fund_name":"基金名(可替代fund_id)",'
         '"fund_code":"6位代码或null","group_id":整数或null,"account_id":"平台如CMB/南方基金或null",'
-        '"status":"ACTIVE"|"LEGACY_HOLD"|null,"buy_priority":整数或null,"sell_priority":整数或null,'
+        '"status":"ACTIVE"|"LEGACY_HOLD"|null,"dividend_mode":"REINVEST"|"CASH"|null,'
+        '"buy_priority":整数或null,"sell_priority":整数或null,'
         '"daily_purchase_limit_cents":正整数分或null,"clear_limit":布尔值,'
         '"buy_fee_bp":整数或null,"annual_fee_bp":整数或null,'
         '"free_redemption_days":整数或null,"settle_days":整数或null}\n'
@@ -775,6 +776,8 @@ async def execute_ai_actions(
                         fund.account_id = str(p["account_id"]).strip()[:32]
                     if p.get("status") in {"ACTIVE", "LEGACY_HOLD"}:
                         fund.status = p["status"]
+                    if p.get("dividend_mode") in {"REINVEST", "CASH"}:
+                        fund.dividend_mode = p["dividend_mode"]
                     if p.get("buy_priority") is not None:
                         fund.buy_priority = max(1, int(p["buy_priority"]))
                     if p.get("sell_priority") is not None:

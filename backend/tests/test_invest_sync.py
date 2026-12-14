@@ -536,3 +536,88 @@ async def test_dca_prebook_deducts_and_failed_webhook_refunds_zhaozhaobao(db_ses
     assert wh.new_status == "FAILED"
     await db_session.refresh(zzb)
     assert zzb.balance_cents == 50_000
+
+
+@pytest.mark.asyncio
+async def test_cash_dividend_skips_share_reinvest_and_nanfang_dca_deducts_debit_card(
+    db_session,
+) -> None:
+    """CASH dividend funds skip share minting; 南方基金 DCA deducts 储蓄卡 rather than 朝朝宝."""
+    from app.models.account import Account
+    from app.services.invest.nav_sync import NavRecord, apply_reinvested_dividends
+
+    user = User(username="div_dca_u", password_hash="hashed", display_name="DivDCA")
+    db_session.add(user)
+    await db_session.flush()
+    await seed_default_invest_portfolio(db_session, user.id)
+
+    zzb = Account(user_id=user.id, name="朝朝宝", type="other", balance_cents=50_000)
+    chk = Account(
+        user_id=user.id, name="储蓄卡", type="bank", card_last4="0453", balance_cents=50_000
+    )
+    db_session.add_all([zzb, chk])
+
+    div_fund = await db_session.scalar(
+        select(InvestFund).where(InvestFund.user_id == user.id, InvestFund.fund_code == "020602")
+    )
+    assert div_fund is not None
+    div_fund.dividend_mode = "CASH"
+    db_session.add(
+        InvestLot(
+            user_id=user.id,
+            fund_id=div_fund.id,
+            source="CALIBRATION",
+            trade_date=date(2026, 12, 1),
+            confirm_date=date(2026, 12, 2),
+            amount_cents=10_000,
+            shares_1e2=10_000,
+            remaining_shares_1e2=10_000,
+            nav_1e4=10_000,
+            status="CONFIRMED",
+        )
+    )
+
+    nf_fund = InvestFund(
+        user_id=user.id,
+        group_id=div_fund.group_id,
+        account_id="南方基金",
+        fund_code="021000",
+        fund_name="南方纳斯达克100指数发起(QDII)I",
+        status="ACTIVE",
+    )
+    db_session.add(nf_fund)
+    await db_session.flush()
+    db_session.add(
+        InvestDcaSchedule(
+            user_id=user.id,
+            fund_id=nf_fund.id,
+            amount_cents=1_000,
+            frequency="TRADING_DAILY",
+            schedule_days=[],
+            match_keyword="南方纳斯达克",
+            is_active=True,
+        )
+    )
+    await db_session.commit()
+
+    # Cash dividend fund does not mint bonus shares on FHSP
+    added = await apply_reinvested_dividends(
+        db_session,
+        [
+            NavRecord(
+                fund_code="020602",
+                nav_date=date(2026, 12, 14),
+                nav_1e4=10_000,
+                dividend_per_share_1e4=500,
+            )
+        ],
+    )
+    assert added == 0
+
+    # 南方基金 DCA prebook deducts 储蓄卡 instead of 朝朝宝
+    res = await run_dca_prebooking(db_session, date(2026, 12, 14), user_id=user.id)
+    assert res.created_count == 1
+    await db_session.refresh(chk)
+    await db_session.refresh(zzb)
+    assert chk.balance_cents == 49_000
+    assert zzb.balance_cents == 50_000

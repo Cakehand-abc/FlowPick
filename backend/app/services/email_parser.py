@@ -23,7 +23,9 @@ _AMOUNT_RE = re.compile(
     r"|[+-]?\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?|[0-9]+(?:\.[0-9]{1,2})?)\s*元",
     re.IGNORECASE,
 )
-_CARD_LAST4_RE = re.compile(r"(?:尾号(?:为)?|\*{2,}|卡号[^\d]{0,6}|账户[^\d]{0,4})(\d{4})")
+_CARD_LAST4_RE = re.compile(
+    r"(?:尾号(?:为)?|\*{2,}|卡号[^\d]{0,6}|账户[^\d]{0,4}|(?:储蓄卡|信用卡|借记卡|一卡通))(\d{4})"
+)
 _DATETIME_RE = re.compile(
     r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})[日\sT]*(\d{1,2})[:时](\d{2})(?:[:分](\d{2})秒?|分)?"
 )
@@ -53,6 +55,7 @@ GENERIC_MERCHANT_TITLES = frozenset(
         "消费提醒",
         "入账通知",
         "余额变动提醒",
+        "银行短信提醒",
         "微信支付",
         "支付宝",
         "服务通知",
@@ -71,11 +74,15 @@ _STRONG_INCOME_KEYWORDS = (
     "鼓励金",
     "红包提现",
     "现金红包",
+    "现金分红",
+    "分红资金",
+    "分红到账",
+    "红利发放",
     "成功入账",
     "代发工资",
     "工资存入",
 )
-_INCOME_KEYWORDS = ("存入", "入账", "收入", "转入", "工资", "奖金", "代发")
+_INCOME_KEYWORDS = ("存入", "入账", "收入", "转入", "划入", "工资", "奖金", "代发")
 _EXPENSE_KEYWORDS = ("消费", "支出", "扣款", "付款", "支付", "转出", "取现", "快捷支付")
 _INTERNAL_TRANSFER_EXCLUDE_KEYWORDS = (
     "小荷包",
@@ -150,11 +157,22 @@ def detect_treasury_transfer(raw_subject: str, raw_text: str) -> tuple[str, str]
             if f"{product}{verb}" in combined:
                 return product, "out"
     return None
+_FUND_PURCHASE_KEYWORDS = (
+    "南方基金",
+    "南方现金通",
+    "现金通货币",
+    "货币E",
+    "现金宝",
+    "活钱宝",
+    "天天基金",
+    "基金销售",
+)
 _INVEST_EXCLUDE_KEYWORDS = (
     "基金申购",
     "基金定投",
     "定投扣款",
     "基金买入",
+    *_FUND_PURCHASE_KEYWORDS,
     *_TREASURY_TRANSFER_KEYWORDS,
     "理财产品认购",
     "理财申购",
@@ -334,6 +352,8 @@ def suggest_category_name(tx_type: str, text: str) -> str:
     if tx_type == "income":
         if any(kw in text for kw in ("工资", "代发", "薪资", "发薪")):
             return "工资"
+        if any(kw in text for kw in ("现金分红", "分红资金", "分红到账", "红利发放")):
+            return "投资分红"
         if any(
             kw in text
             for kw in (
@@ -406,6 +426,7 @@ def extract_internal_transfer_signal(
     combined = f"{raw_subject}\n{raw_text}"
     is_internal = (
         any(kw in combined for kw in _TREASURY_TRANSFER_KEYWORDS)
+        or any(kw in combined for kw in _FUND_PURCHASE_KEYWORDS)
         or any(kw in combined for kw in _INTERNAL_TRANSFER_EXCLUDE_KEYWORDS)
         or _is_self_transfer(combined, owned_card_last4s)
     )

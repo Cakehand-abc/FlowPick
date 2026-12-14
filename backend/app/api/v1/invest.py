@@ -558,6 +558,7 @@ async def get_invest_overview(
                 sell_priority=f.sell_priority,
                 ai_exposure_bp=f.ai_exposure_bp,
                 status=f.status,
+                dividend_mode=f.dividend_mode,
                 latest_nav_1e4=nav_1e4,
                 latest_nav_date=nav_date,
                 confirmed_shares_1e2=confirmed_shares,
@@ -799,6 +800,7 @@ async def list_funds(
             "sell_priority": f.sell_priority,
             "ai_exposure_bp": f.ai_exposure_bp,
             "status": f.status,
+            "dividend_mode": f.dividend_mode,
         }
         for f in funds
     ]
@@ -838,6 +840,7 @@ async def create_fund(
         sell_priority=payload.sell_priority,
         ai_exposure_bp=payload.ai_exposure_bp,
         status=payload.status,
+        dividend_mode=payload.dividend_mode,
     )
     db.add(fund)
     await db.commit()

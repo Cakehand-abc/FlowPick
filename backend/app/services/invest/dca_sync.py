@@ -45,23 +45,26 @@ async def _adjust_dca_funding_account(
     db: AsyncSession,
     user_id: int,
     delta_cents: int,
+    fund_account_id: str = "CMB",
 ) -> None:
-    """Adjust 朝朝宝 (fallback 储蓄卡) balance when a DCA lot is booked or fails."""
+    """Adjust 朝朝宝 (for CMB DCA) or 储蓄卡 (for external fund apps) on DCA book/fail."""
     if delta_cents == 0:
         return
-    acct = await db.scalar(
-        select(Account)
-        .where(Account.user_id == user_id, Account.name == "朝朝宝")
-        .order_by(Account.id.asc())
-        .limit(1)
+    preferred_order = (
+        ("储蓄卡", "朝朝宝")
+        if (fund_account_id or "CMB").upper() != "CMB"
+        else ("朝朝宝", "储蓄卡")
     )
-    if acct is None:
+    acct = None
+    for name in preferred_order:
         acct = await db.scalar(
             select(Account)
-            .where(Account.user_id == user_id, Account.name == "储蓄卡")
+            .where(Account.user_id == user_id, Account.name == name)
             .order_by(Account.id.asc())
             .limit(1)
         )
+        if acct is not None:
+            break
     if acct is not None:
         acct.balance_cents += delta_cents
 
@@ -213,7 +216,9 @@ async def run_dca_prebooking(
             skipped_existing += 1
         else:
             created += 1
-            await _adjust_dca_funding_account(db, sched.user_id, -sched.amount_cents)
+            await _adjust_dca_funding_account(
+                db, sched.user_id, -sched.amount_cents, fund.account_id
+            )
 
     if created > 0:
         await db.commit()
@@ -333,9 +338,13 @@ async def handle_dca_webhook(
     if prev_status != target_status:
         matched_lot.status = target_status
         if prev_status in ("PENDING_BUY", "DEDUCTED") and target_status == "FAILED":
-            await _adjust_dca_funding_account(db, user_id, matched_lot.amount_cents)
+            await _adjust_dca_funding_account(
+                db, user_id, matched_lot.amount_cents, matched_fund.account_id
+            )
         elif prev_status == "FAILED" and target_status == "DEDUCTED":
-            await _adjust_dca_funding_account(db, user_id, -matched_lot.amount_cents)
+            await _adjust_dca_funding_account(
+                db, user_id, -matched_lot.amount_cents, matched_fund.account_id
+            )
         await db.commit()
 
     alert_title: str | None = None

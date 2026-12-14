@@ -51,6 +51,7 @@ export interface InvestFundItem {
   sell_priority?: number
   ai_exposure_bp: number
   status: 'ACTIVE' | 'LEGACY_HOLD'
+  dividend_mode?: 'REINVEST' | 'CASH'
   latest_nav_1e4: number
   latest_nav_date: string | null
   confirmed_shares_1e2: number
@@ -296,6 +297,7 @@ export async function updateFund(
       | 'annual_fee_bp'
       | 'ai_exposure_bp'
       | 'status'
+      | 'dividend_mode'
     >
   >,
 ): Promise<void> {
