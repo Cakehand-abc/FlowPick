@@ -600,7 +600,7 @@ async def test_cash_dividend_skips_share_reinvest_and_nanfang_dca_deducts_debit_
     )
     await db_session.commit()
 
-    # Cash dividend fund does not mint bonus shares on FHSP
+    # Cash dividend fund does not mint bonus shares; it records a negative cost-offset lot
     added = await apply_reinvested_dividends(
         db_session,
         [
@@ -612,7 +612,16 @@ async def test_cash_dividend_skips_share_reinvest_and_nanfang_dca_deducts_debit_
             )
         ],
     )
-    assert added == 0
+    assert added == 1
+    div_offset_lot = await db_session.scalar(
+        select(InvestLot).where(
+            InvestLot.user_id == user.id,
+            InvestLot.fund_id == div_fund.id,
+            InvestLot.shares_1e2 == 0,
+            InvestLot.amount_cents < 0,
+        )
+    )
+    assert div_offset_lot is not None and div_offset_lot.amount_cents == -500
 
     # 南方基金 DCA prebook deducts 储蓄卡 instead of 朝朝宝
     res = await run_dca_prebooking(db_session, date(2026, 12, 14), user_id=user.id)
@@ -621,3 +630,37 @@ async def test_cash_dividend_skips_share_reinvest_and_nanfang_dca_deducts_debit_
     await db_session.refresh(zzb)
     assert chk.balance_cents == 49_000
     assert zzb.balance_cents == 50_000
+
+    # Held LEGACY_HOLD fund (005623 with confirmed shares > 0) still syncs NAV
+    from app.services.invest.nav_sync import sync_active_fund_navs
+
+    bond_fund = await db_session.scalar(
+        select(InvestFund).where(InvestFund.user_id == user.id, InvestFund.fund_code == "005623")
+    )
+    assert bond_fund is not None
+    bond_fund.status = "LEGACY_HOLD"
+    db_session.add(
+        InvestLot(
+            user_id=user.id,
+            fund_id=bond_fund.id,
+            source="CALIBRATION",
+            trade_date=date(2026, 12, 1),
+            confirm_date=date(2026, 12, 2),
+            amount_cents=10_000,
+            shares_1e2=9720,
+            remaining_shares_1e2=9720,
+            nav_1e4=10288,
+            status="CONFIRMED",
+        )
+    )
+    await db_session.commit()
+
+    class _FakeNavFetcher:
+        async def fetch_recent(self, code: str, page_size: int = 10):
+            return [NavRecord(fund_code=code, nav_date=date(2026, 12, 14), nav_1e4=10301)]
+
+        async def fetch_latest(self, code: str):
+            return None
+
+    sync_res = await sync_active_fund_navs(db_session, fetcher=_FakeNavFetcher())  # type: ignore[arg-type]
+    assert sync_res.synced_count >= 1

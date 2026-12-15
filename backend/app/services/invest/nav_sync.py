@@ -10,7 +10,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import exists, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -117,7 +117,7 @@ async def apply_reinvested_dividends(
     db: AsyncSession,
     recs: list[NavRecord],
 ) -> int:
-    """Idempotently credit reinvested dividend shares when Eastmoney FHSP reports cash dividend."""
+    """Idempotently credit reinvested shares (or CASH dividend cost offset) on Eastmoney FHSP."""
     div_recs = [r for r in recs if r.dividend_per_share_1e4 > 0 and r.nav_1e4 > 0]
     if not div_recs:
         return 0
@@ -134,16 +134,16 @@ async def apply_reinvested_dividends(
     added = 0
     for rec in div_recs:
         for f in funds_by_code.get(rec.fund_code, []):
-            if f.dividend_mode != "REINVEST":
-                continue
             existing = await db.scalar(
                 select(InvestLot.id).where(
                     InvestLot.user_id == f.user_id,
                     InvestLot.fund_id == f.id,
                     InvestLot.source == "CALIBRATION",
                     InvestLot.trade_date == rec.nav_date,
-                    InvestLot.amount_cents == 0,
-                    InvestLot.shares_1e2 > 0,
+                    or_(
+                        (InvestLot.amount_cents == 0) & (InvestLot.shares_1e2 > 0),
+                        (InvestLot.amount_cents < 0) & (InvestLot.shares_1e2 == 0),
+                    ),
                 )
             )
             if existing is not None:
@@ -163,6 +163,25 @@ async def apply_reinvested_dividends(
             if eligible_shares_1e2 <= 0:
                 continue
             div_cents = (eligible_shares_1e2 * rec.dividend_per_share_1e4) // 10000
+            if div_cents <= 0:
+                continue
+            if f.dividend_mode != "REINVEST":
+                db.add(
+                    InvestLot(
+                        user_id=f.user_id,
+                        fund_id=f.id,
+                        source="CALIBRATION",
+                        trade_date=rec.nav_date,
+                        confirm_date=rec.nav_date,
+                        amount_cents=-div_cents,
+                        shares_1e2=0,
+                        remaining_shares_1e2=0,
+                        nav_1e4=rec.nav_1e4,
+                        status="CONFIRMED",
+                    )
+                )
+                added += 1
+                continue
             bonus_shares_1e2 = (div_cents * 10000) // rec.nav_1e4
             if bonus_shares_1e2 <= 0:
                 continue
@@ -207,11 +226,22 @@ async def sync_active_fund_navs(
     db: AsyncSession,
     fetcher: NavFetcher | None = None,
 ) -> NavSyncResult:
-    """Fetch latest NAVs for all distinct ACTIVE fund codes and upsert into invest_nav_history."""
+    """Fetch latest NAVs for all ACTIVE or held fund codes and upsert into invest_nav_history."""
+    held_exists = exists(
+        select(1).where(
+            InvestLot.fund_id == InvestFund.id,
+            or_(
+                (InvestLot.status == "CONFIRMED") & (InvestLot.remaining_shares_1e2 > 0),
+                InvestLot.status.in_(("PENDING_BUY", "DEDUCTED")),
+            ),
+        )
+    )
     codes = list(
         (
             await db.scalars(
-                select(InvestFund.fund_code).where(InvestFund.status == "ACTIVE").distinct()
+                select(InvestFund.fund_code)
+                .where(or_(InvestFund.status == "ACTIVE", held_exists))
+                .distinct()
             )
         ).all()
     )

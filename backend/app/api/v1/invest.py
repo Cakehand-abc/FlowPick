@@ -465,6 +465,7 @@ async def get_invest_overview(
     today_sh = datetime.now(SHANGHAI_TZ).date()
     yesterday_sh = today_sh - timedelta(days=1)
     pnl_bp_by_fund: dict[int, tuple[int, int]] = {}
+    heal_funds: list[InvestFund] = []
     for f in db_funds:
         f_lots = [lt for lt in lots if lt.fund_id == f.id]
         confirmed_shares = sum(
@@ -474,11 +475,17 @@ async def get_invest_overview(
             lt.amount_cents for lt in f_lots if lt.status in ("PENDING_BUY", "DEDUCTED")
         )
         pending_sell = sum(lt.amount_cents for lt in f_lots if lt.status == "PENDING_SELL")
-        confirmed_cost = sum(
+        gross_confirmed_cost = sum(
             (lt.amount_cents * lt.remaining_shares_1e2) // lt.shares_1e2
             for lt in f_lots
             if lt.status == "CONFIRMED" and (lt.shares_1e2 or 0) > 0
         )
+        cash_div_offset = sum(
+            -lt.amount_cents
+            for lt in f_lots
+            if lt.status == "CONFIRMED" and (lt.shares_1e2 or 0) == 0 and lt.amount_cents < 0
+        )
+        confirmed_cost = max(0, gross_confirmed_cost - cash_div_offset)
         cost_cents = confirmed_cost + pending_buy
         nav_1e4, nav_date = nav_info.get(f.fund_code, (10000, None))
         fv = fund_val_by_id.get(f.id)
@@ -531,6 +538,8 @@ async def get_invest_overview(
                 if raw_daily >= 0
                 else -((-raw_daily + 5000) // 10000)
             )
+        if f.status == "ACTIVE" or confirmed_shares > 0 or pending_buy > 0:
+            heal_funds.append(f)
         if f.status == "ACTIVE":
             total_cost_cents += cost_cents
             total_pnl_cents += pnl_cents
@@ -598,7 +607,7 @@ async def get_invest_overview(
         ai_weighted_sum // state.total_aum_cents if state.total_aum_cents > 0 else 0
     )
     _maybe_schedule_nav_self_heal(
-        [f for f in db_funds if f.status == "ACTIVE"],
+        heal_funds,
         nav_info,
         now_sh,
     )

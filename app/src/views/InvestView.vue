@@ -238,18 +238,47 @@ const emergencyBucketReached = computed(() =>
   ),
 )
 
+const totalHoldingsCents = computed(() => {
+  if (!overview.value) return 0
+  return (overview.value.total_active_aum_cents ?? 0) + (overview.value.legacy_ignored_aum_cents ?? 0)
+})
+
+const totalHeldDailyPnlCents = computed(() => {
+  if (!overview.value) return 0
+  return (overview.value.funds ?? []).reduce((acc, f) => acc + (f.daily_pnl_cents ?? 0), 0)
+})
+
+const totalHeldUnrealizedPnlCents = computed(() => {
+  if (!overview.value) return 0
+  return (overview.value.funds ?? []).reduce((acc, f) => acc + (f.unrealized_pnl_cents ?? 0), 0)
+})
+
+const platformBreakdownText = computed(() => {
+  const funds = overview.value?.funds ?? []
+  const byAcc: Record<string, number> = {}
+  for (const f of funds) {
+    if (f.effective_value_cents <= 0) continue
+    const label = (f.account_id || 'CMB').toUpperCase() === 'CMB' ? '招行' : f.account_id!
+    byAcc[label] = (byAcc[label] ?? 0) + f.effective_value_cents
+  }
+  const entries = Object.entries(byAcc)
+  if (entries.length <= 1) return ''
+  return entries.map(([k, v]) => `${k} ¥${formatCents(v)}`).join(' · ')
+})
+
 const overallReturnPct = computed(() => {
   if (!overview.value) {
     return null
   }
-  const activePendingBuy = (overview.value.funds ?? [])
-    .filter((f) => f.status === 'ACTIVE')
-    .reduce((acc, f) => acc + (f.pending_buy_cents ?? 0), 0)
-  const confirmedCost = overview.value.total_cost_cents - activePendingBuy
+  const funds = overview.value.funds ?? []
+  const confirmedCost = funds.reduce(
+    (acc, f) => acc + Math.max(0, (f.cost_cents ?? 0) - (f.pending_buy_cents ?? 0)),
+    0,
+  )
   if (confirmedCost <= 0) {
     return null
   }
-  return ((overview.value.total_unrealized_pnl_cents * 100) / confirmedCost).toFixed(2)
+  return ((totalHeldUnrealizedPnlCents.value * 100) / confirmedCost).toFixed(2)
 })
 
 const statusBadge = computed(() => {
@@ -1066,8 +1095,8 @@ onBeforeUnmount(() => {
       <div v-if="overview" class="cmb-hero-card">
         <div class="cmb-hero-head">
           <div>
-            <div class="cmb-hero-label">总金额(元)</div>
-            <div class="cmb-aum-value">{{ formatCents(overview.total_active_aum_cents) }}</div>
+            <div class="cmb-hero-label">总持有金额(元)</div>
+            <div class="cmb-aum-value">{{ formatCents(totalHoldingsCents) }}</div>
           </div>
           <span class="cmb-status-pill" :class="`cmb-status-pill--${statusBadge.type}`">
             {{ statusBadge.text }}
@@ -1075,8 +1104,9 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="cmb-transit-pill">
-          <span v-if="totalPendingCents > 0">包含在途资金 ¥{{ formatCents(totalPendingCents) }}</span>
+          <span v-if="totalPendingCents > 0">含在途 ¥{{ formatCents(totalPendingCents) }}</span>
           <span v-else>在持 {{ overview.funds.length }} 只基金</span>
+          <span v-if="platformBreakdownText"> · {{ platformBreakdownText }}</span>
           <span v-if="overview.legacy_ignored_aum_cents > 0">
             · 遗留隔离 ¥{{ formatCents(overview.legacy_ignored_aum_cents) }}
           </span>
@@ -1086,9 +1116,9 @@ onBeforeUnmount(() => {
           <div class="cmb-metric-cell">
             <strong
               class="cmb-metric-val"
-              :class="pnlClass(overview.total_daily_pnl_cents ?? 0)"
+              :class="pnlClass(totalHeldDailyPnlCents)"
             >
-              {{ formatSignedCents(overview.total_daily_pnl_cents ?? 0) }}
+              {{ formatSignedCents(totalHeldDailyPnlCents) }}
             </strong>
             <span class="cmb-metric-label">
               <span :class="{ 'cmb-hero-today-pill': overview.total_daily_pnl_is_today }">
@@ -1097,15 +1127,15 @@ onBeforeUnmount(() => {
             </span>
           </div>
           <div class="cmb-metric-cell">
-            <strong class="cmb-metric-val" :class="pnlClass(overview.total_unrealized_pnl_cents)">
-              {{ formatSignedCents(overview.total_unrealized_pnl_cents) }}
+            <strong class="cmb-metric-val" :class="pnlClass(totalHeldUnrealizedPnlCents)">
+              {{ formatSignedCents(totalHeldUnrealizedPnlCents) }}
             </strong>
             <span class="cmb-metric-label">持仓收益</span>
           </div>
           <div class="cmb-metric-cell cmb-metric-cell--right">
             <strong
               class="cmb-metric-val"
-              :class="pnlClass(overview.total_unrealized_pnl_cents)"
+              :class="pnlClass(totalHeldUnrealizedPnlCents)"
             >
               {{ overallReturnPct !== null ? `${Number(overallReturnPct) > 0 ? '+' : ''}${overallReturnPct}%` : '--' }}
             </strong>

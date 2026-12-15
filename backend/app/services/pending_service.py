@@ -9,9 +9,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.constants import SHANGHAI_TZ
 from app.core.logging_config import log_event
 from app.models.account import Account
 from app.models.category import Category
+from app.models.invest import InvestFund, InvestLot
 from app.models.merchant_rule import MerchantCategoryRule
 from app.models.pending_transaction import PendingTransaction
 from app.models.transaction import Transaction
@@ -1244,6 +1246,54 @@ async def confirm_pending(
     )
     pending.status = "confirmed"
     pending.confirmed_tx_id = tx_out.id
+
+    combined_div = f"{pending.merchant} {pending.raw_subject} {pending.raw_excerpt}"
+    if tx_type == "income" and any(
+        kw in combined_div for kw in ("现金分红", "分红资金", "红利发放", "分红到账")
+    ):
+        from app.services.invest.reconcile import _fuzzy_match_fund
+
+        user_funds = list(
+            (await db.scalars(select(InvestFund).where(InvestFund.user_id == user_id))).all()
+        )
+        matched_fund = _fuzzy_match_fund(pending.raw_excerpt or pending.merchant, user_funds)
+        if matched_fund is None:
+            import re
+
+            m_title = re.search(r"[「《]([^」》]{4,40})[」》]", pending.raw_excerpt or "")
+            if m_title:
+                matched_fund = _fuzzy_match_fund(m_title.group(1), user_funds)
+        if matched_fund is not None:
+            div_date = (
+                tx_out.occurred_at.astimezone(SHANGHAI_TZ).date()
+                if tx_out.occurred_at.tzinfo
+                else tx_out.occurred_at.date()
+            )
+            existing_div = await db.scalar(
+                select(InvestLot.id).where(
+                    InvestLot.user_id == user_id,
+                    InvestLot.fund_id == matched_fund.id,
+                    InvestLot.source == "CALIBRATION",
+                    InvestLot.trade_date == div_date,
+                    InvestLot.shares_1e2 == 0,
+                    InvestLot.amount_cents < 0,
+                )
+            )
+            if existing_div is None:
+                db.add(
+                    InvestLot(
+                        user_id=user_id,
+                        fund_id=matched_fund.id,
+                        source="CALIBRATION",
+                        trade_date=div_date,
+                        confirm_date=div_date,
+                        amount_cents=-tx_out.amount_cents,
+                        shares_1e2=0,
+                        remaining_shares_1e2=0,
+                        nav_1e4=None,
+                        status="CONFIRMED",
+                    )
+                )
 
     norm_merchant = normalize_merchant(pending.merchant)
     if (
